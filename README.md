@@ -1,3 +1,225 @@
 # mcp-cordon
 
-Zero-dependency security, secret-redaction, and path-confinement middleware for Model Context Protocol (MCP) servers.
+**`helmet.js` for MCP servers** — zero-dependency, fail-closed secret redaction, symlink-safe path confinement, and tool-policy middleware for Model Context Protocol (MCP) servers, backed by a language-agnostic rule and test corpus.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](./packages/ts/package.json)
+
+---
+
+## Why `mcp-cordon`?
+
+MCP servers routinely read local files, query APIs, and return rich text or error traces directly into an LLM context window. One unguarded `read_file` traversal (`../../.ssh/id_rsa`), one accidental `.env` dump, or one upstream `Error` containing a Bearer header can exfiltrate production credentials into model logs.
+
+`mcp-cordon` gives MCP server authors and operators a **drop-in, zero-dependency, fail-closed security layer**:
+
+- **32 ReDoS-safe secret detectors** (`spec/rules.v1.json`) with Shannon entropy checks, false-positive allowlists, and deterministic `[REDACTED:<ruleId>]` scrubbing across inbound args, outbound results, and thrown `Error` stack traces.
+- **Symlink-safe path confinement** (`fs.realpathSync` + dangling-symlink & nearest-ancestor resolution), null-byte rejection, default sensitive dotfile deny globs (`.env`, `.ssh`, `.aws`, `.gnupg`, `.git/config`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`), and **segment-exact `excludeProjects`** (`corp` blocks `work/corp/notes.md` and `corp.md` without ever false-positiving on `memory/incorporate.md`).
+- **Tool allow/deny globs & payload size caps** (`deny` always beats `allow`, plus UTF-8-safe `maxResponseBytes` truncation or `-32001` blocking).
+- **Zero-secret telemetry**: `ViolationEvent` callbacks report rule IDs, categories, directions, field paths, and match counts — **never** the raw secret.
+- **Zero runtime dependencies**: `"dependencies": {}`, ships dual ESM + CJS + `.d.ts` + standalone CLI binary with the ruleset bundled in.
+
+---
+
+## Quickstart
+
+### Install
+
+```bash
+npm install mcp-cordon
+```
+
+### 1. Wrap any MCP `Transport` (3 lines)
+
+Works with `StdioServerTransport`, `InMemoryTransport`, Streamable HTTP/SSE transports, or any custom `@modelcontextprotocol/sdk` transport:
+
+```ts
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { guardTransport } from 'mcp-cordon';
+
+const server = new McpServer({ name: 'my-server', version: '1.0.0' });
+const transport = guardTransport(new StdioServerTransport(), {
+  secrets: { mode: 'redact' },
+  paths: { allowRoots: [process.cwd()], excludeProjects: ['private-client'] },
+  tools: { deny: ['delete_*'], maxResponseBytes: 64 * 1024 },
+  onViolation: (ev) => console.error('[mcp-cordon]', JSON.stringify(ev)),
+});
+
+await server.connect(transport);
+```
+
+### 2. Guard an individual tool handler (`guardTool`)
+
+```ts
+import { z } from 'zod';
+import { guardTool } from 'mcp-cordon';
+
+server.tool(
+  'read_note',
+  { path: z.string() },
+  guardTool(
+    'read_note',
+    async ({ path }) => {
+      const text = await fs.promises.readFile(path, 'utf8');
+      return { content: [{ type: 'text', text }] };
+    },
+    {
+      paths: { allowRoots: ['/srv/workspace'], excludeProjects: ['corp'] },
+      secrets: { mode: 'redact' },
+    }
+  )
+);
+```
+
+### 3. Wrap any third-party stdio MCP server with zero code changes
+
+Use `mcp-cordon wrap` directly inside Claude Desktop, Cursor, or any MCP client config:
+
+```bash
+npx mcp-cordon wrap --allow-root "$PWD" --exclude-project corp --deny-tool "delete_*" -- npx -y @modelcontextprotocol/server-filesystem "$PWD"
+```
+
+Scan or redact files / stdin in CI or local hooks:
+
+```bash
+# Exit 1 on secret findings (never prints raw secret values)
+npx mcp-cordon check --json ./payload.json
+
+# Stream redacted output cleanly to stdout
+cat response.txt | npx mcp-cordon check --redact
+```
+
+---
+
+## SDK Middleware vs. External Proxy Firewalls
+
+| Capability | `mcp-cordon` (In-Process Middleware + Zero-Daemon CLI) | External MCP Proxy / Gateway Daemon |
+| --- | --- | --- |
+| **Deployment footprint** | 0 daemons, 0 sidecars, 0 runtime deps (~77 KB packed / ~349 KB unpacked) | Separate reverse proxy / container / network hop |
+| **Per-call latency (4 KB)** | **~25–42 µs** (p50) in-process | Milliseconds (extra IPC/HTTP serialization + proxy hops) |
+| **Fail-closed before handler runs** | Blocks disallowed tools, paths, and projects with `-32001` before `tools/call`, `resources/read`, `resources/subscribe`, or `prompts/get` executes | Can inspect JSON-RPC, but cannot wrap individual in-process tool callbacks (`guardTool`) |
+| **Error & stack-trace scrubbing** | Scrubs thrown Errors/objects, tool `isError: true` results, and JSON-RPC `error` payloads automatically (even in `audit` mode) | Only sees wire-level errors after server serialization |
+| **Third-party servers** | `npx mcp-cordon wrap -- <cmd>` wraps any stdio server transparently | Supported via proxy routing |
+| **Org-wide centralized auth / SIEM** | Emits structured zero-secret `ViolationEvent`s to your logger | Built-in central control plane & multi-tenant auth |
+
+`mcp-cordon` complements (or replaces for local/embedded servers) external gateways the same way `helmet.js` complements a WAF.
+
+---
+
+## Policy Configuration Reference
+
+All options in `GuardOptions` (passed to `guardTransport`, `guardTool`, or via `--config policy.json`):
+
+```ts
+interface GuardOptions {
+  /**
+   * Secret scanning & redaction. Defaults to `{ mode: 'redact' }`.
+   * Set to `false` to disable secret scanning explicitly.
+   */
+  secrets?:
+    | false
+    | {
+        mode?: 'redact' | 'block' | 'audit'; // default: 'redact'
+        extraRules?: SecretRuleSpec[];       // append custom regex rules
+        disableRules?: string[];             // disable built-in rule IDs
+        allowPatterns?: Array<RegExp | string>; // suppress matching candidate tokens
+      };
+
+  /**
+   * Path confinement, sensitive dotfile deny globs, and project exclusions.
+   * Defaults to `{ useDefaultDenyGlobs: true }`. Set to `false` to disable.
+   */
+  paths?:
+    | false
+    | {
+        allowRoots?: string[];               // resolved realpaths must stay inside >= 1 root
+        denyGlobs?: string[];                // additional POSIX globs to block
+        useDefaultDenyGlobs?: boolean;       // default: true (.env, .ssh, .aws, .gnupg, .git/config, *.pem, *.key, id_rsa*, id_ed25519*)
+        caseSensitiveGlobs?: boolean;        // default: false (case-insensitive deny globs for macOS/Windows safety)
+        excludeProjects?: string[];          // exact case-insensitive segment or basename-stem match
+        baseDir?: string;                    // base dir for relative paths (default: process.cwd())
+      };
+
+  /** Top-level shorthand merged into `paths.excludeProjects`. */
+  excludeProjects?: string[];
+
+  /** Tool allow/deny globs and outbound payload caps. */
+  tools?: {
+    allow?: string[];                        // permitted tool name globs (e.g. ['read_*'])
+    deny?: string[];                         // blocked tool name globs (always overrides allow)
+    maxResponseBytes?: number;               // UTF-8 byte cap on outbound tool/resource results
+    onOversize?: 'truncate' | 'block';       // default: 'truncate'
+  };
+
+  /** Zero-secret telemetry callback invoked on every finding or enforcement action. */
+  onViolation?: (event: ViolationEvent) => void;
+}
+```
+
+### Blocked JSON-RPC Error Contract
+
+When `mcp-cordon` blocks a request or response, it returns JSON-RPC error code **`-32001`**:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "error": {
+    "code": -32001,
+    "message": "Blocked by mcp-cordon policy (rule: denied_glob:**/.ssh/**)"
+  }
+}
+```
+
+Error messages and `ViolationEvent` payloads only ever name the `ruleId` — never the matched secret string.
+
+---
+
+## Benchmarks
+
+Measured with `npm run bench` (`benchmarks/bench.ts`) on **Node v24.15.0 · Linux x64 · AMD Ryzen 7 5700X3D 8-Core Processor**:
+
+| Benchmark | Payload | Iterations | Throughput (ops/s) | p50 (µs) | p99 (µs) | Mean (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scanText` (clean 4 KB) | 4.0 KB | 3,000 | 37,670 | 25.5 | 43.5 | 26.4 |
+| `redactText` (dirty 4 KB, 4 secrets) | 3.9 KB | 3,000 | 28,414 | 31.9 | 63.0 | 35.1 |
+| `scanText` (clean 32 KB) | 32.0 KB | 1,000 | 5,031 | 194.7 | 278.3 | 198.7 |
+| `redactText` (dirty 32 KB, 4 secrets) | 31.9 KB | 1,000 | 4,797 | 200.9 | 336.9 | 208.4 |
+| `guard.inspectOutbound` (dirty 4 KB JSON-RPC) | 4.1 KB | 2,000 | 22,896 | 41.8 | 75.7 | 43.6 |
+
+---
+
+## Threat Model & Non-Goals
+
+See [SECURITY.md](./SECURITY.md) for full details and vulnerability reporting instructions.
+
+**What `mcp-cordon` protects against:**
+- Accidental secret leakage in MCP tool arguments, tool responses, resource contents, and thrown `Error` messages/stacks.
+- Path traversal (`../`), null-byte injection (`\0` / `%00`), symlink escapes (including dangling symlinks and sibling prefix tricks like `/app-secret` vs `/app`), and accidental reads of sensitive dotfiles or excluded projects.
+- Unintended invocation of destructive tools (`tools.deny`) and context-window flooding (`maxResponseBytes`).
+
+**Non-goals (use complementary controls for these):**
+- OS-level sandboxing / container isolation for untrusted code execution (use containers, seccomp, or OS namespaces).
+- Detecting obfuscated/encrypted exfiltration (e.g., a malicious tool deliberately base64-encoding or splitting a secret across multiple calls).
+- Prompt-injection semantic classification (use policy/model-level defenses alongside `mcp-cordon`).
+
+---
+
+## Roadmap (`v0.2+`)
+
+`spec/rules.v1.json` and `spec/corpus/` are deliberately **language-agnostic** so every SDK shares identical detection semantics and 100% recall / 0% false-positive conformance tests:
+
+- **v0.1 (current):** TypeScript/Node.js (`mcp-cordon` on npm), shared `spec/rules.v1.json` + corpus, `guardTransport`, `guardTool`, and `mcp-cordon wrap` / `check` CLI.
+- **v0.2:** Python package (`mcp-cordon` on PyPI for FastMCP / official Python MCP SDK) and Go middleware (`mcp-cordon-go` for `mcp-go`), both validated directly against `spec/rules.v1.json` and `spec/corpus/`.
+
+---
+
+## Contributing
+
+Want to add a new secret detector rule? It takes less than 5 minutes — see [CONTRIBUTING.md](./CONTRIBUTING.md).
+
+## License
+
+[MIT](./LICENSE)

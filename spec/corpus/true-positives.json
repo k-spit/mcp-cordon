@@ -1,0 +1,469 @@
+{
+  "schemaVersion": 1,
+  "description": "Clearly synthetic true-positive secret fixtures covering every rule in spec/rules.v1.json, plus nested JSON, PEM blocks, and error stack traces. None of these are real credentials; fixtures use textParts joined at runtime so no file in Git triggers push protection.",
+  "cases": [
+    {
+      "id": "tp_pem_rsa_private_key",
+      "description": "Synthetic RSA PEM private key block",
+      "expectedRules": ["pem_private_key"],
+      "textParts": [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIEFAKE0123456789TESTONLYABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab\ncdefghijklmnopqrstuvwxyz0123456789+/SYNTHETICKEYDATA==\n-----END RSA PRIVATE KEY-----"
+      ]
+    },
+    {
+      "id": "tp_pem_pkcs8_private_key",
+      "description": "Synthetic PKCS#8 PEM private key block",
+      "expectedRules": ["pem_private_key"],
+      "textParts": [
+        "-----BEGIN ",
+        "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCFAKEKEYDATA01\n23456789TESTONLYSYNTHETICKEYMATERIAL==\n-----END PRIVATE KEY-----"
+      ]
+    },
+    {
+      "id": "tp_openssh_private_key",
+      "description": "Synthetic OpenSSH private key block",
+      "expectedRules": ["openssh_private_key"],
+      "textParts": [
+        "-----BEGIN ",
+        "OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nc2gtZWQyNTUxOQAAACDFAKEKEYDATA0123456789TESTONLYSYNTHETIC==\n-----END OPENSSH PRIVATE KEY-----"
+      ]
+    },
+    {
+      "id": "tp_pgp_private_key",
+      "description": "Synthetic PGP private key block",
+      "expectedRules": ["pgp_private_key"],
+      "textParts": [
+        "-----BEGIN ",
+        "PGP PRIVATE KEY BLOCK-----\nVersion: SyntheticTest 1.0\n\nlQOYBFAKEKEYDATA0123456789TESTONLYABCDEFGHIJKLMNOPQRSTUVWXYZ0123\n456789+/SYNTHETICPGPMATERIAL==\n-----END PGP PRIVATE KEY BLOCK-----"
+      ]
+    },
+    {
+      "id": "tp_age_secret_key",
+      "description": "Synthetic age X25519 secret key",
+      "expectedRules": ["age_secret_key"],
+      "textParts": [
+        "AGE_KEY=",
+        "AGE-SECRET-",
+        "KEY-1TESTONLYFAKE9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+      ]
+    },
+    {
+      "id": "tp_anthropic_api_key",
+      "description": "Synthetic Anthropic API key",
+      "expectedRules": ["anthropic_api_key"],
+      "textParts": [
+        "ANTHROPIC_API_KEY=",
+        "sk-an",
+        "t-api03-TESTONLY_FakeAnthropicKey_9876543210abcdefghijklmnop"
+      ]
+    },
+    {
+      "id": "tp_openai_api_key_scoped",
+      "description": "Synthetic OpenAI scoped project API key",
+      "expectedRules": ["openai_api_key_scoped"],
+      "textParts": [
+        "OPENAI_API_KEY=",
+        "sk-pr",
+        "oj-TESTONLY_FakeOpenAIProjectKey_1234567890abcdefghij"
+      ]
+    },
+    {
+      "id": "tp_openai_api_key_svcacct",
+      "description": "Synthetic OpenAI service account API key",
+      "expectedRules": ["openai_api_key_scoped"],
+      "textParts": [
+        "OPENAI_KEY=",
+        "sk-sv",
+        "cacct-TESTONLY_FakeServiceAcctKey_9876543210abcdef"
+      ]
+    },
+    {
+      "id": "tp_openai_api_key_legacy",
+      "description": "Synthetic legacy OpenAI API key",
+      "expectedRules": ["openai_api_key_legacy"],
+      "textParts": [
+        "LEGACY_KEY=",
+        "sk-",
+        "TESTONLYFAKE12345678",
+        "T3BlbkFJ",
+        "abcdefghij0123456789"
+      ]
+    },
+    {
+      "id": "tp_github_pat_classic",
+      "description": "Synthetic classic GitHub personal access token",
+      "expectedRules": ["github_token"],
+      "textParts": [
+        "GITHUB_TOKEN=",
+        "gh",
+        "p_TESTONLYFakeToken0123456789abcdefGHI"
+      ]
+    },
+    {
+      "id": "tp_github_fine_grained_pat",
+      "description": "Synthetic fine-grained GitHub personal access token",
+      "expectedRules": ["github_fine_grained_pat"],
+      "textParts": [
+        "GH_PAT=",
+        "github_pa",
+        "t_TESTONLYFake0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456"
+      ]
+    },
+    {
+      "id": "tp_gitlab_pat",
+      "description": "Synthetic GitLab personal access token",
+      "expectedRules": ["gitlab_pat"],
+      "textParts": [
+        "GITLAB_TOKEN=",
+        "glpa",
+        "t-TESTONLY_FakeGitLabPat_12345"
+      ]
+    },
+    {
+      "id": "tp_aws_access_key_id",
+      "description": "Synthetic AWS IAM access key ID",
+      "expectedRules": ["aws_access_key_id"],
+      "textParts": [
+        "AWS_ACCESS_KEY_ID=",
+        "AK",
+        "IAFAKETESTONLY1234"
+      ]
+    },
+    {
+      "id": "tp_aws_secret_access_key",
+      "description": "Synthetic AWS secret access key assignment",
+      "expectedRules": ["aws_secret_access_key"],
+      "textParts": [
+        "AWS_SECRET_ACCESS_",
+        "KEY=SynthTest9/K7mQ2vR8pL4nW6xB3cF5hJ1kD0zA9"
+      ]
+    },
+    {
+      "id": "tp_google_api_key",
+      "description": "Synthetic Google Cloud API key",
+      "expectedRules": ["google_api_key"],
+      "textParts": [
+        "GOOGLE_API_KEY=",
+        "AI",
+        "zaSyTESTONLYFakeGoogleKey_0123456789a"
+      ]
+    },
+    {
+      "id": "tp_stripe_live_key",
+      "description": "Synthetic Stripe live secret key",
+      "expectedRules": ["stripe_api_key"],
+      "textParts": [
+        "STRIPE_KEY=",
+        "sk_li",
+        "ve_TESTONLYFakeStripeLiveKey0123456789"
+      ]
+    },
+    {
+      "id": "tp_stripe_restricted_key",
+      "description": "Synthetic Stripe live restricted key",
+      "expectedRules": ["stripe_api_key"],
+      "textParts": [
+        "STRIPE_RESTRICTED=",
+        "rk_li",
+        "ve_TESTONLYFakeStripeRestrictedKey0123"
+      ]
+    },
+    {
+      "id": "tp_slack_bot_token",
+      "description": "Synthetic Slack bot token",
+      "expectedRules": ["slack_token"],
+      "textParts": [
+        "SLACK_BOT_TOKEN=",
+        "xox",
+        "b-123456789012-987654321098-TESTONLYFakeSlackToken12"
+      ]
+    },
+    {
+      "id": "tp_slack_webhook_url",
+      "description": "Synthetic Slack incoming webhook URL",
+      "expectedRules": ["slack_webhook_url"],
+      "textParts": [
+        "webhook: https://hooks.slack",
+        ".com/services/T000FAKE01/B000FAKE02/TESTONLYFakeWebhookToken99"
+      ]
+    },
+    {
+      "id": "tp_huggingface_token",
+      "description": "Synthetic Hugging Face access token",
+      "expectedRules": ["huggingface_token"],
+      "textParts": [
+        "HF_TOKEN=",
+        "h",
+        "f_TESTONLYFakeHuggingFaceToken01234567"
+      ]
+    },
+    {
+      "id": "tp_npm_token",
+      "description": "Synthetic npm access token",
+      "expectedRules": ["npm_token"],
+      "textParts": [
+        "//registry.npmjs.org/:_authToken=",
+        "np",
+        "m_TESTONLYFakeNpmToken0123456789abcdef"
+      ]
+    },
+    {
+      "id": "tp_pypi_token",
+      "description": "Synthetic PyPI API token",
+      "expectedRules": ["pypi_token"],
+      "textParts": [
+        "PYPI_TOKEN=",
+        "pyp",
+        "i-AgEIcHlwaS5vcmcCJDExMjIzMzQ0LTU1NjYtNzc4OC05OTAwLTESTONLYFAKEPYPITOKEN1234567890"
+      ]
+    },
+    {
+      "id": "tp_linear_api_key",
+      "description": "Synthetic Linear API key",
+      "expectedRules": ["linear_api_key"],
+      "textParts": [
+        "LINEAR_API_KEY=",
+        "lin_ap",
+        "i_TESTONLYFakeLinearKey0123456789abcdef"
+      ]
+    },
+    {
+      "id": "tp_sendgrid_api_key",
+      "description": "Synthetic SendGrid API key",
+      "expectedRules": ["sendgrid_api_key"],
+      "textParts": [
+        "SENDGRID_API_KEY=",
+        "SG",
+        ".TESTONLYFakeSGId012345",
+        ".SynthFakeSendGridSecretPart0123456789abcdef"
+      ]
+    },
+    {
+      "id": "tp_supabase_token",
+      "description": "Synthetic Supabase personal access token",
+      "expectedRules": ["supabase_token"],
+      "textParts": [
+        "SUPABASE_ACCESS_TOKEN=",
+        "sb",
+        "p_0123456789abcdef0123456789abcdefdeadbeef"
+      ]
+    },
+    {
+      "id": "tp_groq_api_key",
+      "description": "Synthetic Groq API key",
+      "expectedRules": ["groq_api_key"],
+      "textParts": [
+        "GROQ_API_KEY=",
+        "gs",
+        "k_TESTONLYFakeGroqApiKey0123456789abcdefghijklmnopqrstuv"
+      ]
+    },
+    {
+      "id": "tp_replicate_token",
+      "description": "Synthetic Replicate API token",
+      "expectedRules": ["replicate_token"],
+      "textParts": [
+        "REPLICATE_API_TOKEN=",
+        "r",
+        "8_TESTONLYFakeReplicateToken0123456789abcd"
+      ]
+    },
+    {
+      "id": "tp_discord_webhook_url",
+      "description": "Synthetic Discord webhook URL",
+      "expectedRules": ["discord_webhook_url"],
+      "textParts": [
+        "DISCORD_HOOK=https://discord.com/api/web",
+        "hooks/123456789012345678/TESTONLYFakeDiscordWebhookToken_0123456789abcdefghijklmnopqrstuvwxyz12"
+      ]
+    },
+    {
+      "id": "tp_digitalocean_token",
+      "description": "Synthetic DigitalOcean personal access token",
+      "expectedRules": ["digitalocean_token"],
+      "textParts": [
+        "DO_TOKEN=",
+        "dop_",
+        "v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "id": "tp_postman_api_key",
+      "description": "Synthetic Postman API key",
+      "expectedRules": ["postman_api_key"],
+      "textParts": [
+        "POSTMAN_KEY=",
+        "PM",
+        "AK-0123456789abcdef01234567-0123456789abcdef0123456789abcdef01"
+      ]
+    },
+    {
+      "id": "tp_shopify_token",
+      "description": "Synthetic Shopify admin access token",
+      "expectedRules": ["shopify_token"],
+      "textParts": [
+        "SHOPIFY_TOKEN=",
+        "shpa",
+        "t_0123456789abcdefdeadbeefcafe1234"
+      ]
+    },
+    {
+      "id": "tp_jwt_token",
+      "description": "Synthetic three-segment JSON Web Token",
+      "expectedRules": ["jwt_token"],
+      "textParts": [
+        "token=",
+        "eyJ",
+        "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJ",
+        "zdWIiOiJ0ZXN0b25seV91c2VyIiwicm9sZSI6ImFkbWluIn0.",
+        "TESTONLYFakeJwtSignature0123456789abcdef"
+      ]
+    },
+    {
+      "id": "tp_authorization_bearer",
+      "description": "Synthetic HTTP Authorization Bearer header",
+      "expectedRules": ["authorization_bearer"],
+      "textParts": [
+        "Authorization: Bea",
+        "rer SynthBearerToken_9kM2vQ8xL4pR7nW3zB6"
+      ]
+    },
+    {
+      "id": "tp_credentialed_postgres_uri",
+      "description": "Synthetic PostgreSQL URI with embedded password",
+      "expectedRules": ["credentialed_uri"],
+      "textParts": [
+        "DATABASE_URL=post",
+        "gresql://svc_app",
+        ":SynthPass9#kM2vQ@db.internal.local:5432/prod"
+      ]
+    },
+    {
+      "id": "tp_credentialed_redis_uri",
+      "description": "Synthetic Redis URI with embedded password",
+      "expectedRules": ["credentialed_uri"],
+      "textParts": [
+        "REDIS_URL=red",
+        "iss://default",
+        ":SynthRedis8!pL4nW@cache.internal.local:6379/0"
+      ]
+    },
+    {
+      "id": "tp_generic_secret_assignment_env",
+      "description": "Synthetic generic high-entropy password assignment in env format",
+      "expectedRules": ["generic_secret_assignment"],
+      "textParts": [
+        "db_pass",
+        "word=Synth9#kM2vQ8xL4pR7nW3zB"
+      ]
+    },
+    {
+      "id": "tp_generic_secret_assignment_json",
+      "description": "Synthetic generic high-entropy client_secret in JSON",
+      "expectedRules": ["generic_secret_assignment"],
+      "textParts": [
+        "{\"service\": \"billing\", \"client_",
+        "secret\": \"Synth8!pL4nW6xB3cF5hJ1kD\"}"
+      ]
+    },
+    {
+      "id": "tp_nested_json_multiple_secrets",
+      "description": "Nested JSON payload containing multiple distinct synthetic credentials",
+      "expectedRules": ["openai_api_key_scoped", "github_token", "credentialed_uri"],
+      "textParts": [
+        "{\"env\":{\"ai\":{\"openai\":\"",
+        "sk-pr",
+        "oj-TESTONLY_NestedJsonOpenAIKey_1234567890ab\"},\"vcs\":{\"gh\":\"",
+        "gh",
+        "p_TESTONLYNestedJson0123456789abcdefGH\"},\"db\":\"post",
+        "gres://admin",
+        ":SynthNested9!kM2v@pg.local:5432/app\"}}"
+      ]
+    },
+    {
+      "id": "tp_error_stack_trace_with_secret",
+      "description": "Node.js error stack trace leaking an Anthropic API key and Bearer token",
+      "expectedRules": ["anthropic_api_key", "authorization_bearer"],
+      "textParts": [
+        "Error: Upstream 401 for key ",
+        "sk-an",
+        "t-api03-TESTONLY_StackTraceKey_0123456789abcdefghij (Authorization: Bea",
+        "rer SynthTraceToken_4pR7nW3zB6kM2vQ8xL)\n    at Client.request (/srv/app/src/client.ts:84:15)\n    at async ToolHandler (/srv/app/src/tools.ts:29:12)"
+      ]
+    },
+    {
+      "id": "tp_pem_openssl_encrypted_rsa",
+      "description": "Synthetic traditional OpenSSL encrypted RSA PEM private key with Proc-Type and DEK-Info headers",
+      "expectedRules": ["pem_private_key"],
+      "textParts": [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\nMIIEFAKE0123456789TESTONLYABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab\ncdefghijklmnopqrstuvwxyz0123456789+/SYNTHETICKEYDATA==\n-----END RSA PRIVATE KEY-----"
+      ]
+    },
+    {
+      "id": "tp_uppercase_hex_api_key",
+      "description": "Synthetic uppercase hex API key without underscores (must not be allowlisted as SCREAMING_SNAKE)",
+      "expectedRules": ["generic_secret_assignment"],
+      "textParts": [
+        "api_",
+        "key=A9F3C7E1B4D802659E7A1C3F5B8D2046"
+      ]
+    },
+    {
+      "id": "tp_credentialed_uri_your_prefix",
+      "description": "Synthetic high-confidence credentialed URI with user 'your_svc' (must not trigger contextual placeholder allowlist)",
+      "expectedRules": ["credentialed_uri"],
+      "textParts": [
+        "DATABASE_URL=post",
+        "gres://your_svc",
+        ":SynthProd9#kM2vQ@db.prod:5432/app"
+      ]
+    },
+    {
+      "id": "tp_authorization_bearer_json_quoted",
+      "description": "Synthetic JSON-quoted Authorization Bearer header",
+      "expectedRules": ["authorization_bearer"],
+      "textParts": [
+        "{\"headers\": {\"Authorization\": \"Bea",
+        "rer SynthJsonBearer_9kM2vQ8xL4pR7nW3zB6cF5hJ1\"}}"
+      ]
+    },
+    {
+      "id": "tp_authorization_bearer_long_oidc",
+      "description": "Synthetic >512-char OAuth/OIDC Bearer token",
+      "expectedRules": ["authorization_bearer"],
+      "textParts": [
+        "Authorization: Bea",
+        "rer SynthLongOidcBearerToken_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_9kM2vQ8xL4pR7nW3zB6cF5hJ1kD0zA9bE2gH4jK6mN8pQ0rS2tU4vW6xY8zA0bC2dE4fG6hI8jK0lM2nO4pQ6rS8tU0vW2xY4zA6bC8dE0fG2hI4jK6lM8nO0pQ2rS4tU6vW8xY0zA2bC4dE6fG8hI0jK2lM4nO6pQ8rS0tU2vW4xY6zA8bC0dE2fG4hI6jK8lM0nO2pQ4rS6tU8vW0xY2zA4bC6dE8fG0hI2jK4lM6nO8pQ0rS2tU4vW6xY8zA0bC2dE4fG6hI8jK0lM2nO4pQ6rS8tU0vW2xY4zA6bC8dE0fG2hI4jK6lM8nO0pQ2rS4tU6vW8xY0"
+      ]
+    },
+    {
+      "id": "tp_generic_prefixed_env_and_camelcase",
+      "description": "Synthetic prefixed env names and camelCase secret assignments",
+      "expectedRules": ["generic_secret_assignment"],
+      "textParts": [
+        "POSTGRES_PASS",
+        "WORD=SynthPg9#kM2vQ8xL4pR7nW\nMY_API_",
+        "KEY=SynthMyApi8!pL4nW6xB3cF5\nconst cfg = { access",
+        "Token: \"SynthAcc7@mQ2vR8pL4nW6xB\", client",
+        "Secret: \"SynthCli6$kD0zA9bE2gH4jK\", db",
+        "Password: \"SynthDb5%tU4vW6xY8zA0bC2\" };"
+      ]
+    },
+    {
+      "id": "tp_jwt_long_payload",
+      "description": "Synthetic JWT with >1024-char payload segment",
+      "expectedRules": ["jwt_token"],
+      "textParts": [
+        "id_token=",
+        "eyJ",
+        "hbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJ",
+        "zdWIiOiJ0ZXN0b25seV9sb25nX3BheWxvYWQiLCJzY29wZXMiOlsicmVhZCIsIndyaXRlIl0sImRhdGEiOiIwMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWjAxMjM0NTY3ODlhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ekFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaMDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWjAxMjM0NTY3ODlhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ekFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaMDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWjAxMjM0NTY3ODlhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ekFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaMDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWjAxMjM0NTY3ODlhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ekFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaMDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoiLCJleHAiOjE5MDAwMDAwMDB9.",
+        "TESTONLYFakeLongJwtSignature0123456789abcdef"
+      ]
+    }
+  ]
+}

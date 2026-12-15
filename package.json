@@ -1,0 +1,19 @@
+{
+  "name": "mcp-cordon-monorepo",
+  "private": true,
+  "workspaces": [
+    "packages/ts"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "npm --workspace=packages/ts run typecheck",
+    "build": "npm --workspace=packages/ts run build",
+    "test": "npm --workspace=packages/ts run test",
+    "bench": "npx tsx benchmarks/bench.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2"
+  }
+}

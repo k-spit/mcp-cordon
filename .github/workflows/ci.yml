@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22, 24]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck (src, test, benchmarks)
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Benchmark smoke check
+        run: npm run bench
+
+      - name: Verify npm tarball contents and zero runtime dependencies
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const pkg = require("./packages/ts/package.json");
+            if (Object.keys(pkg.dependencies || {}).length !== 0) {
+              throw new Error("Expected zero runtime dependencies");
+            }
+            const raw = execFileSync("npm", ["--workspace=packages/ts", "pack", "--dry-run", "--json", "--ignore-scripts"], { encoding: "utf8" });
+            const [info] = JSON.parse(raw);
+            const paths = info.files.map((f) => f.path);
+            for (const req of ["README.md", "LICENSE", "dist/index.js", "dist/index.cjs", "dist/cli.js"]) {
+              if (!paths.includes(req)) {
+                throw new Error(`Missing required tarball file: ${req}`);
+              }
+            }
+            if (paths.some((p) => p.endsWith(".map"))) {
+              throw new Error("Tarball should not contain .map sourcemap files");
+            }
+            console.log("Tarball verified:", info.entryCount, "files,", info.size, "bytes packed");
+          '
+
+      - name: Isolated ESM, CJS, and CLI load test outside repository
+        run: |
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cp -r packages/ts/dist "$TMPDIR/dist"
+          cp packages/ts/package.json "$TMPDIR/package.json"
+          (
+            cd "$TMPDIR"
+            node --input-type=module -e '
+              import { loadBuiltinRulesSpec, redactText } from "./dist/index.js";
+              const spec = loadBuiltinRulesSpec();
+              if (spec.rules.length < 25) throw new Error("ESM rules load failed");
+              const res = redactText(["OPENAI_API_KEY=", "sk-pr", "oj-TESTONLY_IsoEsmCheck_0123456789abcdef"].join(""));
+              if (!res.matched) throw new Error("ESM redactText failed");
+            '
+            node -e '
+              const { loadBuiltinRulesSpec, redactText } = require("./dist/index.cjs");
+              const spec = loadBuiltinRulesSpec();
+              if (spec.rules.length < 25) throw new Error("CJS rules load failed");
+              const res = redactText(["OPENAI_API_KEY=", "sk-pr", "oj-TESTONLY_IsoCjsCheck_0123456789abcdef"].join(""));
+              if (!res.matched) throw new Error("CJS redactText failed");
+            '
+            node ./dist/cli.js --version
+          )

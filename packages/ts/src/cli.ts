@@ -1,0 +1,862 @@
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { constants as osConstants } from 'node:os';
+import { StringDecoder } from 'node:string_decoder';
+import {
+  createBlockedJsonRpcError,
+  type GuardOptions,
+} from './policy.js';
+import {
+  redactText,
+  scanText,
+  type SecretActionMode,
+  type SecretMatch,
+  type SecretScanOptions,
+} from './secrets.js';
+import {
+  createMessageGuard,
+  type JsonRpcMessageLike,
+  type JsonRpcPayload,
+} from './transport.js';
+
+declare const __MCP_CORDON_VERSION__: string | undefined;
+
+const VERSION =
+  typeof __MCP_CORDON_VERSION__ === 'string' ? __MCP_CORDON_VERSION__ : '0.1.0';
+
+const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+function printHelp(): void {
+  const help = `mcp-cordon v${VERSION} - Fail-closed security middleware & stdio guard for MCP servers
+
+Usage:
+  mcp-cordon wrap [options] -- <command> [args...]
+  mcp-cordon check [options] [--] [file | -]
+
+Wrap options:
+  --mode <redact|block|audit>     Secret handling mode (default: redact)
+  --allow-root <dir>              Allowed filesystem root (repeatable)
+  --deny-glob <glob>              Additional denied path glob (repeatable)
+  --exclude-project <name>        Exclude exact project path segment (repeatable)
+  --allow-tool <glob>             Allow tool name/glob (repeatable)
+  --deny-tool <glob>              Deny tool name/glob (repeatable; overrides allow)
+  --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
+  --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: ${DEFAULT_MAX_LINE_BYTES})
+  --on-oversize <truncate|block>  Oversize response action (default: truncate)
+  --config <file.json>            Load GuardOptions from a JSON config file
+
+Check options:
+  --redact                        Print redacted text to stdout and exit 0 (mutually exclusive with --json)
+  --json                          Emit machine-readable JSON findings (never raw secrets)
+  --config <file.json>            Load secret rule options from a JSON config file
+
+General options:
+  -h, --help                      Show this help message
+  -v, --version                   Show version
+`;
+  process.stdout.write(help);
+}
+
+function loadConfigFile(configPath: string): GuardOptions {
+  const raw = readFileSync(configPath, 'utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid config JSON in ${configPath}: expected an object.`);
+  }
+  return parsed as GuardOptions;
+}
+
+function readAllStdin(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    process.stdin.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+    });
+    process.stdin.on('end', () => {
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    process.stdin.on('error', reject);
+  });
+}
+
+interface EnrichedMatch {
+  ruleId: string;
+  category: string;
+  confidence: string;
+  start: number;
+  end: number;
+  line: number;
+  column: number;
+}
+
+/**
+ * Computes 1-based line and column offsets for all sorted matches in a single O(N) pass.
+ */
+function enrichMatchesWithLineCol(
+  text: string,
+  matches: SecretMatch[]
+): EnrichedMatch[] {
+  const out: EnrichedMatch[] = [];
+  let cursor = 0;
+  let line = 1;
+  let lastNewline = -1;
+
+  for (const m of matches) {
+    const target = Math.min(m.start, text.length);
+    while (cursor < target) {
+      if (text.charCodeAt(cursor) === 10) {
+        line++;
+        lastNewline = cursor;
+      }
+      cursor++;
+    }
+    out.push({
+      ruleId: m.ruleId,
+      category: m.category,
+      confidence: m.confidence,
+      start: m.start,
+      end: m.end,
+      line,
+      column: m.start - lastNewline,
+    });
+  }
+
+  return out;
+}
+
+function parseStrictPositiveInt(raw: string, flagName: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid ${flagName}: expected a positive integer.`);
+  }
+  const val = Number(raw);
+  if (!Number.isSafeInteger(val) || val <= 0) {
+    throw new Error(`Invalid ${flagName}: expected a positive integer.`);
+  }
+  return val;
+}
+
+/**
+ * Splits `--flag=value` into `{ flag, inlineValue }`, leaving `--flag` with `inlineValue: undefined`.
+ */
+function splitLongFlag(arg: string): { flag: string; inlineValue?: string } {
+  if (arg.startsWith('--')) {
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx !== -1) {
+      return {
+        flag: arg.slice(0, eqIdx),
+        inlineValue: arg.slice(eqIdx + 1),
+      };
+    }
+  }
+  return { flag: arg };
+}
+
+function consumeOptionValue(
+  argv: string[],
+  index: number,
+  flag: string,
+  inlineValue?: string
+): { value: string; nextIndex: number } {
+  if (inlineValue !== undefined) {
+    return { value: inlineValue, nextIndex: index };
+  }
+  const val = argv[index + 1];
+  if (val === undefined) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return { value: val, nextIndex: index + 1 };
+}
+
+type ParsedWrapResult =
+  | { help: true }
+  | {
+      help: false;
+      options: GuardOptions;
+      maxLineBytes: number;
+      command: string;
+      commandArgs: string[];
+    };
+
+function parseWrapArgs(argv: string[]): ParsedWrapResult {
+  const separatorIdx = argv.indexOf('--');
+  const flagArgs = separatorIdx === -1 ? argv : argv.slice(0, separatorIdx);
+  const cmdPart = separatorIdx === -1 ? [] : argv.slice(separatorIdx + 1);
+
+  let configPath: string | undefined;
+  let mode: SecretActionMode | undefined;
+  const allowRoots: string[] = [];
+  const denyGlobs: string[] = [];
+  const excludeProjects: string[] = [];
+  const allowTools: string[] = [];
+  const denyTools: string[] = [];
+  let maxResponseBytes: number | undefined;
+  let maxLineBytes = DEFAULT_MAX_LINE_BYTES;
+  let onOversize: 'truncate' | 'block' | undefined;
+
+  for (let i = 0; i < flagArgs.length; i++) {
+    const rawArg = flagArgs[i]!;
+    const { flag, inlineValue } = splitLongFlag(rawArg);
+
+    switch (flag) {
+      case '--config': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        configPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--mode': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        if (res.value !== 'redact' && res.value !== 'block' && res.value !== 'audit') {
+          throw new Error(`Invalid --mode "${res.value}". Expected redact, block, or audit.`);
+        }
+        mode = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-root': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        allowRoots.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--deny-glob': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        denyGlobs.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--exclude-project': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        excludeProjects.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-tool': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        allowTools.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--deny-tool': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        denyTools.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--max-response-bytes': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        maxResponseBytes = parseStrictPositiveInt(res.value, '--max-response-bytes');
+        i = res.nextIndex;
+        break;
+      }
+      case '--max-line-bytes': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        maxLineBytes = parseStrictPositiveInt(res.value, '--max-line-bytes');
+        i = res.nextIndex;
+        break;
+      }
+      case '--on-oversize': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        if (res.value !== 'truncate' && res.value !== 'block') {
+          throw new Error(`Invalid --on-oversize "${res.value}". Expected truncate or block.`);
+        }
+        onOversize = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '-h':
+      case '--help':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        return { help: true };
+      default:
+        throw new Error(`Unknown wrap option: ${rawArg}`);
+    }
+  }
+
+  if (cmdPart.length === 0) {
+    throw new Error(
+      'Missing child command. Usage: mcp-cordon wrap [options] -- <cmd> [args...]'
+    );
+  }
+
+  const baseConfig: GuardOptions = configPath ? loadConfigFile(configPath) : {};
+
+  const mergedSecrets: GuardOptions['secrets'] =
+    baseConfig.secrets === false && !mode
+      ? false
+      : {
+          ...(baseConfig.secrets && typeof baseConfig.secrets === 'object'
+            ? baseConfig.secrets
+            : {}),
+          ...(mode ? { mode } : {}),
+        };
+
+  const basePaths =
+    baseConfig.paths && typeof baseConfig.paths === 'object'
+      ? baseConfig.paths
+      : undefined;
+
+  const hasCliPaths =
+    allowRoots.length > 0 || denyGlobs.length > 0 || excludeProjects.length > 0;
+
+  let mergedPaths: GuardOptions['paths'];
+  let topLevelExcludeProjects: string[] | undefined;
+
+  if (baseConfig.paths === false && !hasCliPaths) {
+    mergedPaths = false;
+    // Preserve top-level baseConfig.excludeProjects so resolveEffectivePathOptions honors it.
+    if (baseConfig.excludeProjects && baseConfig.excludeProjects.length > 0) {
+      topLevelExcludeProjects = [...baseConfig.excludeProjects];
+    }
+  } else {
+    const combinedExclude = [
+      ...(basePaths?.excludeProjects ?? []),
+      ...(baseConfig.excludeProjects ?? []),
+      ...excludeProjects,
+    ];
+    mergedPaths = {
+      useDefaultDenyGlobs: baseConfig.paths === false ? false : true,
+      ...(basePaths ?? {}),
+      ...(allowRoots.length > 0
+        ? { allowRoots: [...(basePaths?.allowRoots ?? []), ...allowRoots] }
+        : {}),
+      ...(denyGlobs.length > 0
+        ? { denyGlobs: [...(basePaths?.denyGlobs ?? []), ...denyGlobs] }
+        : {}),
+      ...(combinedExclude.length > 0 ? { excludeProjects: combinedExclude } : {}),
+    };
+  }
+
+  const mergedTools: GuardOptions['tools'] = {
+    ...(baseConfig.tools ?? {}),
+    ...(allowTools.length > 0
+      ? { allow: [...(baseConfig.tools?.allow ?? []), ...allowTools] }
+      : {}),
+    ...(denyTools.length > 0
+      ? { deny: [...(baseConfig.tools?.deny ?? []), ...denyTools] }
+      : {}),
+    ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
+    ...(onOversize !== undefined ? { onOversize } : {}),
+  };
+
+  return {
+    help: false,
+    options: {
+      secrets: mergedSecrets,
+      paths: mergedPaths,
+      ...(topLevelExcludeProjects ? { excludeProjects: topLevelExcludeProjects } : {}),
+      tools: mergedTools,
+    },
+    maxLineBytes,
+    command: cmdPart[0]!,
+    commandArgs: cmdPart.slice(1),
+  };
+}
+
+interface LineSplitterOptions {
+  maxLineBytes?: number;
+  onOversizeLine?: () => void;
+}
+
+/**
+ * UTF-8 streaming NDJSON line splitter using StringDecoder to avoid corrupting
+ * multi-byte UTF-8 sequences split across chunks, and enforcing `maxLineBytes`
+ * to prevent unbounded buffer OOM DoS.
+ */
+function createLineSplitter(
+  onLine: (line: string) => void,
+  opts?: LineSplitterOptions
+): {
+  push: (chunk: Buffer | string) => void;
+  flush: () => void;
+} {
+  const maxLineBytes = opts?.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+  let bufferedBytes = 0;
+  let droppingOversize = false;
+
+  function emitLine(raw: string): void {
+    let line = raw;
+    if (line.endsWith('\r')) {
+      line = line.slice(0, -1);
+    }
+    onLine(line);
+  }
+
+  function processDecodedText(text: string): void {
+    if (!text) return;
+
+    let offset = 0;
+    while (offset < text.length) {
+      const nlIdx = text.indexOf('\n', offset);
+      if (nlIdx === -1) {
+        const tail = text.slice(offset);
+        if (!droppingOversize) {
+          const tailBytes = Buffer.byteLength(tail, 'utf8');
+          if (bufferedBytes + tailBytes > maxLineBytes) {
+            buffer = '';
+            bufferedBytes = 0;
+            droppingOversize = true;
+            opts?.onOversizeLine?.();
+          } else {
+            buffer += tail;
+            bufferedBytes += tailBytes;
+          }
+        }
+        return;
+      }
+
+      const segment = text.slice(offset, nlIdx);
+      offset = nlIdx + 1;
+
+      if (droppingOversize) {
+        // Oversize line terminated; resume clean framing on the next line.
+        droppingOversize = false;
+        buffer = '';
+        bufferedBytes = 0;
+        continue;
+      }
+
+      const segBytes = Buffer.byteLength(segment, 'utf8');
+      if (bufferedBytes + segBytes > maxLineBytes) {
+        buffer = '';
+        bufferedBytes = 0;
+        opts?.onOversizeLine?.();
+        continue;
+      }
+
+      const completeLine = buffer + segment;
+      buffer = '';
+      bufferedBytes = 0;
+      emitLine(completeLine);
+    }
+  }
+
+  return {
+    push(chunk: Buffer | string) {
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      processDecodedText(text);
+    },
+    flush() {
+      const trailing = decoder.end();
+      if (trailing) {
+        processDecodedText(trailing);
+      }
+      if (!droppingOversize && buffer.length > 0) {
+        const remaining = buffer;
+        buffer = '';
+        bufferedBytes = 0;
+        emitLine(remaining);
+      } else {
+        buffer = '';
+        bufferedBytes = 0;
+        droppingOversize = false;
+      }
+    },
+  };
+}
+
+function signalToExitCode(signal: NodeJS.Signals): number {
+  const signalsMap = osConstants.signals as Record<string, number | undefined>;
+  const sigNum = signalsMap[signal];
+  return typeof sigNum === 'number' ? 128 + sigNum : 128;
+}
+
+async function runWrap(argv: string[]): Promise<number> {
+  const parsedArgs = parseWrapArgs(argv);
+  if (parsedArgs.help) {
+    printHelp();
+    return 0;
+  }
+
+  const { options, maxLineBytes, command, commandArgs } = parsedArgs;
+  const engine = createMessageGuard(options);
+  const secretOpts: SecretScanOptions | undefined =
+    options.secrets === false ? undefined : { mode: 'redact', ...(options.secrets ?? {}) };
+
+  const child = spawn(command, commandArgs, {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+
+  if (!child.stdin || !child.stdout) {
+    throw new Error('Failed to attach stdio pipes to child process.');
+  }
+
+  const childStdin = child.stdin;
+  const childStdout = child.stdout;
+
+  // Handle EPIPE / stream teardown cleanly if child closes stdin or exits early.
+  childStdin.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') {
+      return;
+    }
+    process.stderr.write(`mcp-cordon child stdin error: ${err.message}\n`);
+  });
+
+  const safeWriteChild = (payload: string): void => {
+    if (!childStdin.destroyed && childStdin.writable) {
+      childStdin.write(payload);
+    }
+  };
+
+  // Forward termination signals cleanly to the child process.
+  const forwardSignal = (signal: NodeJS.Signals) => {
+    if (!child.killed) {
+      child.kill(signal);
+    }
+  };
+  const onSigInt = () => forwardSignal('SIGINT');
+  const onSigTerm = () => forwardSignal('SIGTERM');
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
+
+  const MAX_PENDING_MIXED_BATCHES = 1000;
+  const pendingMixedBatches: Array<{
+    expectedIds: Set<string | number>;
+    blockedErrors: JsonRpcMessageLike[];
+  }> = [];
+
+  const inboundSplitter = createLineSplitter(
+    (line) => {
+      if (!line.trim()) {
+        return;
+      }
+      let parsed: JsonRpcPayload;
+      try {
+        parsed = JSON.parse(line) as JsonRpcPayload;
+      } catch {
+        // Fail closed on malformed non-JSON inbound lines instead of forwarding raw input.
+        const parseErr = {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32700,
+            message: 'Parse error: invalid JSON',
+          },
+        };
+        process.stdout.write(`${JSON.stringify(parseErr)}\n`);
+        return;
+      }
+
+      const decision = engine.inspectInbound(parsed);
+      if (
+        decision.action === 'forward' &&
+        Array.isArray(decision.message) &&
+        Array.isArray(decision.errorResponse) &&
+        decision.errorResponse.length > 0
+      ) {
+        const expectedIds = new Set<string | number>();
+        for (const item of decision.message) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            (typeof item.id === 'string' ||
+              (typeof item.id === 'number' && Number.isFinite(item.id)))
+          ) {
+            expectedIds.add(item.id);
+          }
+        }
+        if (expectedIds.size > 0) {
+          if (pendingMixedBatches.length >= MAX_PENDING_MIXED_BATCHES) {
+            const oldest = pendingMixedBatches.shift();
+            if (oldest) {
+              process.stdout.write(`${JSON.stringify(oldest.blockedErrors)}\n`);
+            }
+          }
+          pendingMixedBatches.push({
+            expectedIds,
+            blockedErrors: decision.errorResponse,
+          });
+          safeWriteChild(`${JSON.stringify(decision.message)}\n`);
+          return;
+        }
+      }
+
+      if (decision.errorResponse) {
+        process.stdout.write(`${JSON.stringify(decision.errorResponse)}\n`);
+      }
+      if (decision.action === 'block' || decision.action === 'drop') {
+        return;
+      }
+      safeWriteChild(`${JSON.stringify(decision.message ?? parsed)}\n`);
+    },
+    {
+      maxLineBytes,
+      onOversizeLine: () => {
+        const oversizeErr = {
+          jsonrpc: '2.0',
+          id: null,
+          error: createBlockedJsonRpcError('max_line_bytes'),
+        };
+        process.stdout.write(`${JSON.stringify(oversizeErr)}\n`);
+      },
+    }
+  );
+
+  const outboundSplitter = createLineSplitter(
+    (line) => {
+      if (!line.trim()) {
+        return;
+      }
+      let parsed: JsonRpcPayload;
+      try {
+        parsed = JSON.parse(line) as JsonRpcPayload;
+      } catch {
+        // Non-JSON line on child stdout: scrub secrets before emitting.
+        const outLine = secretOpts ? redactText(line, secretOpts).text : line;
+        process.stdout.write(`${outLine}\n`);
+        return;
+      }
+
+      const inspected = engine.inspectOutbound(parsed);
+      if (Array.isArray(inspected) && pendingMixedBatches.length > 0) {
+        const matchIdx = pendingMixedBatches.findIndex((entry) =>
+          inspected.some(
+            (item) =>
+              item &&
+              typeof item === 'object' &&
+              (typeof item.id === 'string' || typeof item.id === 'number') &&
+              entry.expectedIds.has(item.id)
+          )
+        );
+        if (matchIdx !== -1) {
+          const [matched] = pendingMixedBatches.splice(matchIdx, 1);
+          process.stdout.write(
+            `${JSON.stringify([...inspected, ...matched!.blockedErrors])}\n`
+          );
+          return;
+        }
+      }
+      process.stdout.write(`${JSON.stringify(inspected)}\n`);
+    },
+    {
+      maxLineBytes,
+      onOversizeLine: () => {
+        const oversizeErr = {
+          jsonrpc: '2.0',
+          id: null,
+          error: createBlockedJsonRpcError('max_line_bytes'),
+        };
+        process.stdout.write(`${JSON.stringify(oversizeErr)}\n`);
+      },
+    }
+  );
+
+  const onStdinData = (chunk: Buffer) => {
+    inboundSplitter.push(chunk);
+  };
+  const onStdinEnd = () => {
+    inboundSplitter.flush();
+    if (!childStdin.destroyed) {
+      childStdin.end();
+    }
+  };
+
+  process.stdin.on('data', onStdinData);
+  process.stdin.on('end', onStdinEnd);
+
+  childStdout.on('data', (chunk: Buffer) => {
+    outboundSplitter.push(chunk);
+  });
+  childStdout.on('end', () => {
+    outboundSplitter.flush();
+  });
+
+  const cleanup = () => {
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+    process.stdin.off('data', onStdinData);
+    process.stdin.off('end', onStdinEnd);
+    process.stdin.pause();
+    const stdinWithUnref = process.stdin as NodeJS.ReadStream & {
+      unref?: () => void;
+    };
+    if (typeof stdinWithUnref.unref === 'function') {
+      stdinWithUnref.unref();
+    }
+  };
+
+  return new Promise<number>((resolve, reject) => {
+    child.on('error', (err) => {
+      cleanup();
+      reject(err);
+    });
+
+    child.on('close', (code, signal) => {
+      outboundSplitter.flush();
+      while (pendingMixedBatches.length > 0) {
+        const remaining = pendingMixedBatches.shift()!;
+        process.stdout.write(`${JSON.stringify(remaining.blockedErrors)}\n`);
+      }
+      cleanup();
+      if (code !== null) {
+        resolve(code);
+      } else if (signal) {
+        resolve(signalToExitCode(signal));
+      } else {
+        resolve(0);
+      }
+    });
+  });
+}
+
+async function runCheck(argv: string[]): Promise<number> {
+  let redactMode = false;
+  let jsonMode = false;
+  let configPath: string | undefined;
+  let targetFile: string | undefined;
+  let positionalOnly = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const rawArg = argv[i]!;
+
+    if (positionalOnly) {
+      if (targetFile !== undefined) {
+        throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+      }
+      targetFile = rawArg;
+      continue;
+    }
+
+    if (rawArg === '--') {
+      positionalOnly = true;
+      continue;
+    }
+
+    if (rawArg === '-') {
+      if (targetFile !== undefined) {
+        throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+      }
+      targetFile = '-';
+      continue;
+    }
+
+    const { flag, inlineValue } = splitLongFlag(rawArg);
+
+    switch (flag) {
+      case '--redact':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        redactMode = true;
+        break;
+      case '--json':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        jsonMode = true;
+        break;
+      case '--config': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        configPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '-h':
+      case '--help':
+        printHelp();
+        return 0;
+      default:
+        if (rawArg.startsWith('-')) {
+          throw new Error(`Unknown check option: ${rawArg}`);
+        }
+        if (targetFile !== undefined) {
+          throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+        }
+        targetFile = rawArg;
+        break;
+    }
+  }
+
+  if (redactMode && jsonMode) {
+    throw new Error('Options --redact and --json are mutually exclusive.');
+  }
+
+  let secretOptions: SecretScanOptions | undefined;
+  if (configPath) {
+    const cfg = loadConfigFile(configPath);
+    if (cfg.secrets && typeof cfg.secrets === 'object') {
+      secretOptions = cfg.secrets;
+    }
+  }
+
+  const sourceLabel = !targetFile || targetFile === '-' ? 'stdin' : targetFile;
+  const inputText =
+    !targetFile || targetFile === '-'
+      ? await readAllStdin()
+      : readFileSync(targetFile, 'utf8');
+
+  if (redactMode) {
+    const res = redactText(inputText, secretOptions);
+    process.stdout.write(res.text);
+    return 0;
+  }
+
+  const scanRes = scanText(inputText, secretOptions);
+  const enrichedMatches = enrichMatchesWithLineCol(inputText, scanRes.matches);
+
+  if (jsonMode) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          source: sourceLabel,
+          matched: scanRes.matched,
+          matchCount: enrichedMatches.length,
+          matches: enrichedMatches,
+        },
+        null,
+        2
+      )}\n`
+    );
+  } else if (!scanRes.matched) {
+    process.stdout.write(`OK: no secrets detected (${sourceLabel}).\n`);
+  } else {
+    process.stdout.write(
+      `FOUND ${enrichedMatches.length} secret(s) in ${sourceLabel}:\n`
+    );
+    for (const m of enrichedMatches) {
+      process.stdout.write(
+        `  ${m.line}:${m.column} [${m.confidence}] ${m.ruleId} (${m.category})\n`
+      );
+    }
+  }
+
+  return scanRes.matched ? 1 : 0;
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const [command, ...rest] = argv;
+
+  if (!command || command === '-h' || command === '--help') {
+    printHelp();
+    return 0;
+  }
+
+  if (command === '-v' || command === '--version') {
+    process.stdout.write(`${VERSION}\n`);
+    return 0;
+  }
+
+  if (command === 'wrap') {
+    return runWrap(rest);
+  }
+
+  if (command === 'check') {
+    return runCheck(rest);
+  }
+
+  throw new Error(`Unknown command "${command}". Run "mcp-cordon --help" for usage.`);
+}
+
+main()
+  .then((exitCode) => {
+    process.exitCode = exitCode;
+  })
+  .catch((err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`mcp-cordon error: ${msg}\n`);
+    process.exitCode = 2;
+  });

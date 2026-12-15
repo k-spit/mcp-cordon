@@ -1,0 +1,78 @@
+{
+  "name": "mcp-cordon",
+  "version": "0.1.0",
+  "description": "Zero-dependency, fail-closed security, secret-redaction, path-confinement, and tool-policy middleware for Model Context Protocol (MCP) servers.",
+  "author": "k-spit",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/k-spit/mcp-cordon.git",
+    "directory": "packages/ts"
+  },
+  "homepage": "https://github.com/k-spit/mcp-cordon#readme",
+  "bugs": {
+    "url": "https://github.com/k-spit/mcp-cordon/issues"
+  },
+  "type": "module",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "security",
+    "middleware",
+    "secret-scanning",
+    "redaction",
+    "dlp",
+    "path-traversal",
+    "ai-security"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "bin": {
+    "mcp-cordon": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "!dist/*.map",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "build": "tsup",
+    "prepack": "npm run build",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@modelcontextprotocol/sdk": ">=1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@types/node": "^22.15.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4",
+    "zod": "^3.24.2"
+  }
+}

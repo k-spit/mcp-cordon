@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "description": "Realistic non-secret code, configuration, identifiers, hashes, docs, and path strings that must produce zero secret matches.",
+  "cases": [
+    {
+      "id": "fp_ts_process_env_openai",
+      "description": "TypeScript reading OPENAI_API_KEY from process.env",
+      "text": "const api_key = process.env.OPENAI_API_KEY;\nif (!api_key) throw new Error('Missing OPENAI_API_KEY');"
+    },
+    {
+      "id": "fp_ts_process_env_github",
+      "description": "TypeScript reading GITHUB_TOKEN from process.env",
+      "text": "export function getAuthHeaders() {\n  const access_token = process.env.GITHUB_TOKEN;\n  return { 'X-Client': 'mcp-cordon', hasToken: Boolean(access_token) };\n}"
+    },
+    {
+      "id": "fp_ts_config_property_access",
+      "description": "TypeScript reading secret from typed config object",
+      "text": "const client_secret = config.oauth.clientSecretKey;\nconst auth_token = this.settings.authTokenValue;"
+    },
+    {
+      "id": "fp_python_os_environ",
+      "description": "Python os.environ.get lookup",
+      "text": "import os\napi_key = os.environ.get(\"ANTHROPIC_API_KEY\")\npassword = os.environ[\"DB_PASSWORD\"]"
+    },
+    {
+      "id": "fp_go_os_getenv",
+      "description": "Go os.Getenv lookup and struct definition",
+      "text": "type Config struct {\n\tAPIKey string `json:\"api_key\"`\n\tPassword string `json:\"password\"`\n}\nfunc Load() Config { return Config{APIKey: os.Getenv(\"OPENAI_API_KEY\")} }"
+    },
+    {
+      "id": "fp_shell_env_interpolation",
+      "description": "Shell script with env variable interpolation",
+      "text": "export API_KEY=\"${OPENAI_API_KEY}\"\nexport DB_PASSWORD=\"$POSTGRES_PASSWORD\""
+    },
+    {
+      "id": "fp_github_actions_template",
+      "description": "GitHub Actions workflow referencing secrets context",
+      "text": "env:\n  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}\n  api_key: ${{ vars.PUBLIC_ENDPOINT }}"
+    },
+    {
+      "id": "fp_markdown_docs_placeholders",
+      "description": "Markdown documentation with placeholder API keys",
+      "text": "Set `OPENAI_API_KEY=YOUR_API_KEY_HERE` and `password=changeme` or `api_key=example_key_12345678` in your local `.env.example`."
+    },
+    {
+      "id": "fp_placeholder_dummy_values",
+      "description": "Unit test config with explicit dummy/placeholder strings",
+      "text": "{\"api_key\": \"placeholder_api_key_value\", \"client_secret\": \"dummy_secret_value_123\", \"password\": \"your_password_here\"}"
+    },
+    {
+      "id": "fp_repeated_x_placeholder",
+      "description": "Documentation example with repeated x filler characters",
+      "textParts": [
+        "OPENAI_API_KEY=",
+        "sk-pr",
+        "oj-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+        "GITHUB_TOKEN=",
+        "gh",
+        "p_000000000000000000000000000000000000"
+      ]
+    },
+    {
+      "id": "fp_uuid_v4",
+      "description": "Standard RFC 4122 UUIDs in JSON payload",
+      "text": "{\"requestId\": \"550e8400-e29b-41d4-a716-446655440000\", \"api_key\": \"f47ac10b-58cc-4372-a567-0e02b2c3d479\"}"
+    },
+    {
+      "id": "fp_git_sha1_commits",
+      "description": "40-character hexadecimal Git commit hashes",
+      "text": "commit dae33ff1234567890abcdef1234567890abcdef1\nparent 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+    },
+    {
+      "id": "fp_sha256_digests",
+      "description": "64-character hexadecimal SHA-256 checksums",
+      "text": "sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nintegrity_digest=2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+    },
+    {
+      "id": "fp_sha256_assigned_to_secret_field",
+      "description": "SHA-256 checksum value assigned to a field named signing_secret",
+      "text": "signing_secret=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "fp_ordinary_https_urls",
+      "description": "Ordinary HTTPS URLs without embedded credentials",
+      "text": "Visit https://github.com/modelcontextprotocol/typescript-sdk and https://docs.example.com/v1/guides/mcp-security?ref=readme"
+    },
+    {
+      "id": "fp_mailto_and_git_ssh_url",
+      "description": "Email addresses and SSH git clone URL without password",
+      "text": "Contact security@example.com or clone git@github.com:org/mcp-cordon.git"
+    },
+    {
+      "id": "fp_normal_json_package",
+      "description": "Typical package.json metadata",
+      "text": "{\"name\":\"mcp-cordon\",\"version\":\"0.1.0\",\"license\":\"MIT\",\"engines\":{\"node\":\">=20\"},\"dependencies\":{}}"
+    },
+    {
+      "id": "fp_incorporate_md_path",
+      "description": "Workspace markdown path containing substring 'corp' (memory/incorporate.md)",
+      "text": "Reading notes from memory/incorporate.md and docs/my-corps.ts without any credentials."
+    },
+    {
+      "id": "fp_short_sk_identifier",
+      "description": "Short hyphenated SKU or identifier starting with sk-",
+      "text": "product_code: sk-item-2026-01, variant: sk-blue-large"
+    },
+    {
+      "id": "fp_public_ssh_key_fingerprint",
+      "description": "SSH public key comment and fingerprint (not a private key)",
+      "text": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@example.com"
+    },
+    {
+      "id": "fp_pem_public_certificate",
+      "description": "PEM public certificate header (not a private key)",
+      "text": "-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJALa8EXAMPLECERTDATA0123456789==\n-----END CERTIFICATE-----"
+    },
+    {
+      "id": "fp_bearer_placeholder_docs",
+      "description": "OpenAPI documentation showing placeholder Bearer header",
+      "text": "curl -H \"Authorization: Bearer YOUR_ACCESS_TOKEN_HERE\" https://api.example.com/v1/tools"
+    },
+    {
+      "id": "fp_json_rpc_initialize",
+      "description": "Standard MCP JSON-RPC initialize request",
+      "text": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"1.0.0\"}}}"
+    },
+    {
+      "id": "fp_stripe_publishable_key",
+      "description": "Stripe publishable key (pk_test_ is intentionally public)",
+      "text": "NEXT_PUBLIC_STRIPE_KEY=pk_test_51NotASecretPublishableKey0123456789abcdef"
+    },
+    {
+      "id": "fp_uppercase_env_mapping",
+      "description": "YAML mapping secret config keys to uppercase env var names",
+      "text": "secrets:\n  api_key: OPENAI_API_KEY\n  access_token: GITHUB_ACCESS_TOKEN\n  db_password: PROD_DB_PASSWORD"
+    },
+    {
+      "id": "fp_low_entropy_password_example",
+      "description": "Low-entropy non-secret password in documentation",
+      "text": "password = \"aaaaaaaaaaaa\"\nsecret_key = \"123412341234\""
+    },
+    {
+      "id": "fp_typescript_interface_definitions",
+      "description": "TypeScript interface declaring secret-named fields",
+      "text": "export interface AuthOptions {\n  api_key?: string;\n  client_secret?: string;\n  access_token?: string;\n  password?: string;\n}"
+    },
+    {
+      "id": "fp_sql_schema_migration",
+      "description": "SQL schema referencing password and token columns",
+      "text": "CREATE TABLE users (id UUID PRIMARY KEY, password_hash TEXT NOT NULL, api_key_prefix VARCHAR(16));"
+    }
+  ]
+}

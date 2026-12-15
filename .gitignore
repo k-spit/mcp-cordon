@@ -6,3 +6,5 @@ node_modules/
 dist/
 coverage/
 .vitest/
+packages/ts/README.md
+packages/ts/LICENSE
