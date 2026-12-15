@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/k-spit/mcp-cordon.git",
+    "url": "git+https://github.com/k-spit/mcp-cordon.git",
     "directory": "packages/ts"
   },
   "homepage": "https://github.com/k-spit/mcp-cordon#readme",
@@ -44,7 +44,7 @@
     }
   },
   "bin": {
-    "mcp-cordon": "./dist/cli.js"
+    "mcp-cordon": "dist/cli.js"
   },
   "files": [
     "dist",

@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run build, tests, tarball checks, and npm publish --dry-run without publishing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish mcp-cordon to npm (OIDC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 (npm 11+ native OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const ver = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+            console.log("npm version:", ver);
+            const [maj, min, pat] = ver.split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              throw new Error(`npm >= 11.5.1 required for OIDC Trusted Publishing, got ${ver}`);
+            }
+          '
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Verify release tag matches package.json version
+        if: github.event_name == 'release'
+        run: |
+          node -e '
+            const pkg = require("./packages/ts/package.json");
+            const expectedTag = `v${pkg.version}`;
+            const actualTag = process.env.GITHUB_REF_NAME;
+            if (actualTag !== expectedTag) {
+              throw new Error(`Release tag ${actualTag} does not match packages/ts/package.json version (${expectedTag})`);
+            }
+            if (Object.keys(pkg.dependencies || {}).length !== 0) {
+              throw new Error("Expected zero runtime dependencies");
+            }
+            console.log("Verified release tag:", actualTag);
+          '
+
+      - name: Verify tarball contents from package directory
+        working-directory: packages/ts
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const raw = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { encoding: "utf8" });
+            const [info] = JSON.parse(raw);
+            const paths = info.files.map((f) => f.path);
+            for (const req of ["README.md", "LICENSE", "dist/index.js", "dist/index.cjs", "dist/cli.js"]) {
+              if (!paths.includes(req)) {
+                throw new Error(`Missing required tarball file: ${req}`);
+              }
+            }
+            if (paths.some((p) => p.endsWith(".map"))) {
+              throw new Error("Tarball should not contain .map sourcemap files");
+            }
+            console.log("Tarball verified:", info.entryCount, "files,", info.size, "bytes packed");
+          '
+
+      - name: Publish dry-run (workflow_dispatch with dry_run=true)
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        working-directory: packages/ts
+        run: npm publish --dry-run --access public --ignore-scripts
+
+      - name: Publish to npm with OIDC Trusted Publishing & SLSA provenance
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        working-directory: packages/ts
+        run: npm publish --provenance --access public --ignore-scripts
