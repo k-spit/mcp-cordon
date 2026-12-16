@@ -1,6 +1,6 @@
 {
   "name": "mcp-cordon",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency, fail-closed security, secret-redaction, path-confinement, and tool-policy middleware for Model Context Protocol (MCP) servers.",
   "author": "k-spit",
   "license": "MIT",

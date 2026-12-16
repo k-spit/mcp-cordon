@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-cordon",
+        "wrap",
+        "--mode",
+        "redact",
+        "--allow-root",
+        "/path/to/workspace",
+        "--exclude-project",
+        "corp",
+        "--deny-tool",
+        "delete_*",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/path/to/workspace"
+      ]
+    }
+  }
+}

@@ -2,6 +2,9 @@
 
 **`helmet.js` for MCP servers** — zero-dependency, fail-closed secret redaction, symlink-safe path confinement, and tool-policy middleware for Model Context Protocol (MCP) servers, backed by a language-agnostic rule and test corpus.
 
+[![npm version](https://img.shields.io/npm/v/mcp-cordon)](https://www.npmjs.com/package/mcp-cordon)
+[![npm downloads](https://img.shields.io/npm/dw/mcp-cordon)](https://www.npmjs.com/package/mcp-cordon)
+[![CI](https://github.com/k-spit/mcp-cordon/actions/workflows/ci.yml/badge.svg)](https://github.com/k-spit/mcp-cordon/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](./packages/ts/package.json)
@@ -90,6 +93,15 @@ npx mcp-cordon check --json ./payload.json
 # Stream redacted output cleanly to stdout
 cat response.txt | npx mcp-cordon check --redact
 ```
+
+---
+
+## Examples
+
+Runnable examples live in [`examples/`](./examples/):
+
+- [`examples/sdk-stdio-server.ts`](./examples/sdk-stdio-server.ts) — Minimal stdio `McpServer` combining fail-closed `guardTransport` (secret redaction, `excludeProjects`, `tools.deny`, `maxResponseBytes`, and zero-secret stderr telemetry) with a `guardTool`-wrapped file reader under `process.cwd()`.
+- [`examples/claude-desktop-config.json`](./examples/claude-desktop-config.json) — Ready-to-use Claude Desktop `mcpServers` config wrapping `@modelcontextprotocol/server-filesystem` via `npx -y mcp-cordon wrap`.
 
 ---
 

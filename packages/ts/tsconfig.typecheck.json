@@ -2,12 +2,17 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": "../..",
-    "noEmit": true
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "mcp-cordon": ["./src/index.ts"]
+    }
   },
   "include": [
     "src/**/*.ts",
     "test/**/*.ts",
-    "../../benchmarks/**/*.ts"
+    "../../benchmarks/**/*.ts",
+    "../../examples/**/*.ts"
   ],
   "exclude": [
     "dist",
