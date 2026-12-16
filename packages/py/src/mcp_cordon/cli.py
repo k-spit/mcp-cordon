@@ -1,0 +1,885 @@
+"""Command-line interface for mcp-cordon (`wrap` stdio proxy and `check` secret scanner)."""
+
+from __future__ import annotations
+
+import codecs
+import json
+import math
+import os
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+from . import __version__ as VERSION
+from .guard import create_message_guard
+from .policy import create_blocked_jsonrpc_error
+from .secrets import SecretActionMode, SecretMatch, redact_text, scan_text
+
+DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB
+_MAX_PENDING_MIXED_BATCHES = 1000
+
+
+def _print_help() -> None:
+    help_text = f"""mcp-cordon v{VERSION} - Fail-closed security middleware & stdio guard for MCP servers
+
+Usage:
+  mcp-cordon wrap [options] -- <command> [args...]
+  mcp-cordon check [options] [--] [file | -]
+
+Wrap options:
+  --mode <redact|block|audit>     Secret handling mode (default: redact)
+  --allow-root <dir>              Allowed filesystem root (repeatable)
+  --deny-glob <glob>              Additional denied path glob (repeatable)
+  --exclude-project <name>        Exclude exact project path segment (repeatable)
+  --allow-tool <glob>             Allow tool name/glob (repeatable)
+  --deny-tool <glob>              Deny tool name/glob (repeatable; overrides allow)
+  --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
+  --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: {DEFAULT_MAX_LINE_BYTES})
+  --on-oversize <truncate|block>  Oversize response action (default: truncate)
+  --config <file.json>            Load GuardOptions from a JSON config file
+
+Check options:
+  --redact                        Print redacted text to stdout and exit 0 (mutually exclusive with --json)
+  --json                          Emit machine-readable JSON findings (never raw secrets)
+  --config <file.json>            Load secret rule options from a JSON config file
+
+General options:
+  -h, --help                      Show this help message
+  -v, --version                   Show version
+"""
+    sys.stdout.write(help_text)
+    sys.stdout.flush()
+
+
+def _load_config_file(config_path: str) -> dict[str, Any]:
+    with open(config_path, encoding="utf-8") as fh:
+        parsed = json.load(fh)
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Invalid config JSON in {config_path}: expected an object."
+        )
+    return parsed
+
+
+def _enrich_matches_with_line_col(
+    text: str, matches: Sequence[SecretMatch]
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    cursor = 0
+    line = 1
+    last_newline = -1
+
+    for m in matches:
+        target = min(m.start, len(text))
+        while cursor < target:
+            if text[cursor] == "\n":
+                line += 1
+                last_newline = cursor
+            cursor += 1
+        out.append(
+            {
+                "ruleId": m.rule_id,
+                "category": m.category,
+                "confidence": m.confidence,
+                "start": m.start,
+                "end": m.end,
+                "line": line,
+                "column": m.start - last_newline,
+            }
+        )
+    return out
+
+
+def _parse_strict_positive_int(raw: str, flag_name: str) -> int:
+    if not re.fullmatch(r"\d+", raw):
+        raise ValueError(f"Invalid {flag_name}: expected a positive integer.")
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"Invalid {flag_name}: expected a positive integer.")
+    return val
+
+
+def _split_long_flag(arg: str) -> tuple[str, str | None]:
+    if arg.startswith("--") and "=" in arg:
+        flag, inline_val = arg.split("=", 1)
+        return flag, inline_val
+    return arg, None
+
+
+def _consume_option_value(
+    argv: Sequence[str], index: int, flag: str, inline_value: str | None
+) -> tuple[str, int]:
+    if inline_value is not None:
+        return inline_value, index
+    if index + 1 >= len(argv):
+        raise ValueError(f"Missing value for {flag}")
+    return argv[index + 1], index + 1
+
+
+@dataclass(frozen=True)
+class _ParsedWrapArgs:
+    help: bool
+    options: dict[str, Any] | None = None
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
+    command: str = ""
+    command_args: tuple[str, ...] = ()
+
+
+def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
+    try:
+        sep_idx = list(argv).index("--")
+    except ValueError:
+        sep_idx = -1
+
+    flag_args = argv if sep_idx == -1 else argv[:sep_idx]
+    cmd_part = () if sep_idx == -1 else tuple(argv[sep_idx + 1 :])
+
+    config_path: str | None = None
+    mode: SecretActionMode | None = None
+    allow_roots: list[str] = []
+    deny_globs: list[str] = []
+    exclude_projects: list[str] = []
+    allow_tools: list[str] = []
+    deny_tools: list[str] = []
+    max_response_bytes: int | None = None
+    max_line_bytes = DEFAULT_MAX_LINE_BYTES
+    on_oversize: str | None = None
+
+    i = 0
+    while i < len(flag_args):
+        raw_arg = flag_args[i]
+        flag, inline_val = _split_long_flag(raw_arg)
+
+        if flag == "--config":
+            config_path, i = _consume_option_value(flag_args, i, flag, inline_val)
+        elif flag == "--mode":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            if val not in ("redact", "block", "audit"):
+                raise ValueError(
+                    f'Invalid --mode "{val}". Expected redact, block, or audit.'
+                )
+            mode = val  # type: ignore[assignment]
+        elif flag == "--allow-root":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            allow_roots.append(val)
+        elif flag == "--deny-glob":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            deny_globs.append(val)
+        elif flag == "--exclude-project":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            exclude_projects.append(val)
+        elif flag == "--allow-tool":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            allow_tools.append(val)
+        elif flag == "--deny-tool":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            deny_tools.append(val)
+        elif flag == "--max-response-bytes":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            max_response_bytes = _parse_strict_positive_int(val, "--max-response-bytes")
+        elif flag == "--max-line-bytes":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            max_line_bytes = _parse_strict_positive_int(val, "--max-line-bytes")
+        elif flag == "--on-oversize":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            if val not in ("truncate", "block"):
+                raise ValueError(
+                    f'Invalid --on-oversize "{val}". Expected truncate or block.'
+                )
+            on_oversize = val
+        elif flag in ("-h", "--help"):
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            return _ParsedWrapArgs(help=True)
+        else:
+            raise ValueError(f"Unknown wrap option: {raw_arg}")
+
+        i += 1
+
+    if not cmd_part:
+        raise ValueError(
+            "Missing child command. Usage: mcp-cordon wrap [options] -- <cmd> [args...]"
+        )
+
+    base_config = _load_config_file(config_path) if config_path else {}
+
+    base_secrets = base_config.get("secrets")
+    if base_secrets is False and mode is None:
+        merged_secrets: Any = False
+    else:
+        merged_secrets = dict(base_secrets) if isinstance(base_secrets, dict) else {}
+        if mode is not None:
+            merged_secrets["mode"] = mode
+
+    raw_base_paths = base_config.get("paths")
+    base_paths = raw_base_paths if isinstance(raw_base_paths, dict) else None
+    base_top_excl = base_config.get(
+        "exclude_projects", base_config.get("excludeProjects", [])
+    )
+    has_cli_paths = bool(allow_roots or deny_globs or exclude_projects)
+
+    merged_paths: Any
+    top_level_exclude: list[str] | None = None
+
+    if raw_base_paths is False and not has_cli_paths:
+        merged_paths = False
+        if base_top_excl:
+            top_level_exclude = list(base_top_excl)
+    else:
+        base_paths_excl = (
+            base_paths.get("exclude_projects", base_paths.get("excludeProjects", []))
+            if base_paths is not None
+            else []
+        )
+        combined_exclude = [*base_paths_excl, *base_top_excl, *exclude_projects]
+        default_use_deny = False if raw_base_paths is False else True
+        base_use_deny = (
+            base_paths.get(
+                "use_default_deny_globs",
+                base_paths.get("useDefaultDenyGlobs", default_use_deny),
+            )
+            if base_paths is not None
+            else default_use_deny
+        )
+        merged_paths = {
+            **(base_paths or {}),
+            "use_default_deny_globs": bool(base_use_deny),
+        }
+        merged_paths.pop("useDefaultDenyGlobs", None)
+        if allow_roots:
+            existing_roots = (
+                base_paths.get("allow_roots", base_paths.get("allowRoots", []))
+                if base_paths is not None
+                else []
+            )
+            merged_paths["allow_roots"] = [*existing_roots, *allow_roots]
+            merged_paths.pop("allowRoots", None)
+        if deny_globs:
+            existing_globs = (
+                base_paths.get("deny_globs", base_paths.get("denyGlobs", []))
+                if base_paths is not None
+                else []
+            )
+            merged_paths["deny_globs"] = [*existing_globs, *deny_globs]
+            merged_paths.pop("denyGlobs", None)
+        if combined_exclude:
+            merged_paths["exclude_projects"] = combined_exclude
+            merged_paths.pop("excludeProjects", None)
+
+    base_tools = base_config.get("tools")
+    merged_tools: dict[str, Any] = dict(base_tools) if isinstance(base_tools, dict) else {}
+    if allow_tools:
+        merged_tools["allow"] = [*merged_tools.get("allow", []), *allow_tools]
+    if deny_tools:
+        merged_tools["deny"] = [*merged_tools.get("deny", []), *deny_tools]
+    if max_response_bytes is not None:
+        merged_tools["max_response_bytes"] = max_response_bytes
+        merged_tools.pop("maxResponseBytes", None)
+    if on_oversize is not None:
+        merged_tools["on_oversize"] = on_oversize
+        merged_tools.pop("onOversize", None)
+
+    merged_options: dict[str, Any] = {
+        "secrets": merged_secrets,
+        "paths": merged_paths,
+        "tools": merged_tools,
+    }
+    if top_level_exclude:
+        merged_options["exclude_projects"] = top_level_exclude
+
+    return _ParsedWrapArgs(
+        help=False,
+        options=merged_options,
+        max_line_bytes=max_line_bytes,
+        command=cmd_part[0],
+        command_args=cmd_part[1:],
+    )
+
+
+class _BoundedLineSplitter:
+    """Streaming UTF-8 NDJSON line splitter with bounded line length (OOM protection)."""
+
+    def __init__(
+        self,
+        on_line: Callable[[str], None],
+        *,
+        max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+        on_oversize_line: Callable[[], None] | None = None,
+    ) -> None:
+        self._on_line = on_line
+        self._max_line_bytes = max_line_bytes
+        self._on_oversize_line = on_oversize_line
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._parts: list[str] = []
+        self._buffered_bytes = 0
+        self._dropping_oversize = False
+
+    def _emit_line(self, raw: str) -> None:
+        line = raw[:-1] if raw.endswith("\r") else raw
+        self._on_line(line)
+
+    def _process_text(self, text: str) -> None:
+        if not text:
+            return
+        offset = 0
+        length = len(text)
+        while offset < length:
+            nl_idx = text.find("\n", offset)
+            if nl_idx == -1:
+                tail = text[offset:]
+                if not self._dropping_oversize:
+                    tail_bytes = len(tail.encode("utf-8", errors="replace"))
+                    if self._buffered_bytes + tail_bytes > self._max_line_bytes:
+                        self._parts.clear()
+                        self._buffered_bytes = 0
+                        self._dropping_oversize = True
+                        if self._on_oversize_line is not None:
+                            self._on_oversize_line()
+                    else:
+                        self._parts.append(tail)
+                        self._buffered_bytes += tail_bytes
+                return
+
+            segment = text[offset:nl_idx]
+            offset = nl_idx + 1
+
+            if self._dropping_oversize:
+                self._dropping_oversize = False
+                self._parts.clear()
+                self._buffered_bytes = 0
+                continue
+
+            seg_bytes = len(segment.encode("utf-8", errors="replace"))
+            if self._buffered_bytes + seg_bytes > self._max_line_bytes:
+                self._parts.clear()
+                self._buffered_bytes = 0
+                if self._on_oversize_line is not None:
+                    self._on_oversize_line()
+                continue
+
+            if self._parts:
+                self._parts.append(segment)
+                complete_line = "".join(self._parts)
+                self._parts.clear()
+            else:
+                complete_line = segment
+            self._buffered_bytes = 0
+            self._emit_line(complete_line)
+
+    def push(self, chunk: bytes) -> None:
+        decoded = self._decoder.decode(chunk, final=False)
+        self._process_text(decoded)
+
+    def flush(self) -> None:
+        trailing = self._decoder.decode(b"", final=True)
+        if trailing:
+            self._process_text(trailing)
+        if not self._dropping_oversize and self._parts:
+            remaining = "".join(self._parts)
+            self._parts.clear()
+            self._buffered_bytes = 0
+            self._emit_line(remaining)
+        else:
+            self._parts.clear()
+            self._buffered_bytes = 0
+            self._dropping_oversize = False
+
+
+def _read_chunk(stream: Any) -> bytes:
+    if hasattr(stream, "read1"):
+        return stream.read1(65536)
+    return stream.read(4096)
+
+
+def _compact_json_line(obj: Any) -> bytes:
+    try:
+        return (
+            json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        return (
+            json.dumps(obj, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("ascii")
+
+
+def _run_wrap(argv: Sequence[str]) -> int:
+    parsed = _parse_wrap_args(argv)
+    if parsed.help:
+        _print_help()
+        return 0
+
+    assert parsed.options is not None
+    options = parsed.options
+    max_line_bytes = parsed.max_line_bytes
+    engine = create_message_guard(options)
+    raw_secrets = options.get("secrets")
+    secret_opts: dict[str, Any] | None = (
+        None
+        if raw_secrets is False
+        else {"mode": "redact", **(raw_secrets if isinstance(raw_secrets, dict) else {})}
+    )
+
+    child = subprocess.Popen(
+        [parsed.command, *parsed.command_args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=None,
+    )
+    assert child.stdin is not None and child.stdout is not None
+    child_stdin = child.stdin
+    child_stdout = child.stdout
+
+    stdout_lock = threading.Lock()
+    state_lock = threading.Lock()
+    pending_mixed_batches: list[tuple[set[Any], list[dict[str, Any]]]] = []
+
+    def safe_write_stdout(data: bytes) -> None:
+        with stdout_lock:
+            try:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            except (BrokenPipeError, OSError):
+                pass
+
+    def safe_write_child(data: bytes) -> None:
+        try:
+            child_stdin.write(data)
+            child_stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    def emit_oversize_error() -> None:
+        oversize_err = {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": create_blocked_jsonrpc_error("max_line_bytes"),
+        }
+        safe_write_stdout(_compact_json_line(oversize_err))
+
+    def handle_inbound_line(line: str) -> None:
+        if not line.strip():
+            return
+        try:
+            payload = json.loads(line)
+        except Exception:
+            parse_err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32700,
+                    "message": "Parse error: invalid JSON",
+                },
+            }
+            safe_write_stdout(_compact_json_line(parse_err))
+            return
+
+        evicted_errs: list[dict[str, Any]] | None = None
+        is_coalesced_mixed = False
+        with state_lock:
+            decision = engine.inspect_inbound(payload)
+            if (
+                decision.action == "forward"
+                and isinstance(decision.message, list)
+                and isinstance(decision.error_response, list)
+                and len(decision.error_response) > 0
+            ):
+                expected_ids: set[Any] = set()
+                for item in decision.message:
+                    if isinstance(item, dict):
+                        item_id = item.get("id")
+                        if isinstance(item_id, str) or (
+                            isinstance(item_id, (int, float))
+                            and not isinstance(item_id, bool)
+                            and math.isfinite(item_id)
+                        ):
+                            expected_ids.add(item_id)
+                if expected_ids:
+                    if len(pending_mixed_batches) >= _MAX_PENDING_MIXED_BATCHES:
+                        _, evicted_errs = pending_mixed_batches.pop(0)
+                    pending_mixed_batches.append((expected_ids, decision.error_response))
+                    is_coalesced_mixed = True
+
+        # Perform all pipe/stdout writes strictly outside state_lock to prevent
+        # bidirectional pipe deadlocks when OS pipe buffers fill.
+        if evicted_errs is not None:
+            safe_write_stdout(_compact_json_line(evicted_errs))
+        if is_coalesced_mixed:
+            safe_write_child(_compact_json_line(decision.message))
+            return
+
+        if decision.error_response is not None:
+            safe_write_stdout(_compact_json_line(decision.error_response))
+        if decision.action in ("block", "drop"):
+            return
+        out_msg = decision.message if decision.message is not None else payload
+        safe_write_child(_compact_json_line(out_msg))
+
+    def handle_outbound_line(line: str) -> None:
+        if not line.strip():
+            return
+        try:
+            payload = json.loads(line)
+        except Exception:
+            out_line = (
+                redact_text(line, secret_opts).text if secret_opts is not None else line
+            )
+            safe_write_stdout((out_line + "\n").encode("utf-8", errors="replace"))
+            return
+
+        to_send: Any
+        with state_lock:
+            inspected = engine.inspect_outbound(payload)
+            to_send = inspected
+            if isinstance(inspected, list) and pending_mixed_batches:
+                match_idx = -1
+                for idx, (expected_ids, _) in enumerate(pending_mixed_batches):
+                    if any(
+                        isinstance(item, dict) and item.get("id") in expected_ids
+                        for item in inspected
+                    ):
+                        match_idx = idx
+                        break
+                if match_idx != -1:
+                    _, blocked_errors = pending_mixed_batches.pop(match_idx)
+                    to_send = [*inspected, *blocked_errors]
+
+        safe_write_stdout(_compact_json_line(to_send))
+
+    inbound_splitter = _BoundedLineSplitter(
+        handle_inbound_line,
+        max_line_bytes=max_line_bytes,
+        on_oversize_line=emit_oversize_error,
+    )
+    outbound_splitter = _BoundedLineSplitter(
+        handle_outbound_line,
+        max_line_bytes=max_line_bytes,
+        on_oversize_line=emit_oversize_error,
+    )
+
+    stop_event = threading.Event()
+    wake_r: int | None = None
+    wake_w: int | None = None
+    if os.name == "posix":
+        try:
+            wake_r, wake_w = os.pipe()
+        except OSError:
+            wake_r = wake_w = None
+
+    def _safe_push(splitter: _BoundedLineSplitter, chunk: bytes) -> None:
+        try:
+            splitter.push(chunk)
+        except Exception:
+            pass
+
+    def _safe_flush(splitter: _BoundedLineSplitter) -> None:
+        try:
+            splitter.flush()
+        except Exception:
+            pass
+
+    def pump_stdin() -> None:
+        try:
+            stdin_fd: int | None = None
+            try:
+                stdin_fd = sys.stdin.fileno()
+            except (OSError, ValueError, AttributeError):
+                stdin_fd = None
+
+            if stdin_fd is not None and wake_r is not None:
+                sel = selectors.DefaultSelector()
+                use_selector = False
+                try:
+                    sel.register(stdin_fd, selectors.EVENT_READ, "stdin")
+                    sel.register(wake_r, selectors.EVENT_READ, "wake")
+                    use_selector = True
+                except (OSError, ValueError):
+                    sel.close()
+
+                if use_selector:
+                    try:
+                        while not stop_event.is_set():
+                            try:
+                                events = sel.select()
+                            except (OSError, ValueError):
+                                break
+                            ready_tags = {key.data for key, _ in events}
+                            if "wake" in ready_tags or stop_event.is_set():
+                                break
+                            if "stdin" in ready_tags:
+                                chunk = os.read(stdin_fd, 65536)
+                                if not chunk:
+                                    _safe_flush(inbound_splitter)
+                                    break
+                                _safe_push(inbound_splitter, chunk)
+                    finally:
+                        sel.close()
+                else:
+                    while not stop_event.is_set():
+                        chunk = os.read(stdin_fd, 65536)
+                        if not chunk:
+                            _safe_flush(inbound_splitter)
+                            break
+                        _safe_push(inbound_splitter, chunk)
+            elif stdin_fd is not None:
+                while not stop_event.is_set():
+                    chunk = os.read(stdin_fd, 65536)
+                    if not chunk:
+                        _safe_flush(inbound_splitter)
+                        break
+                    _safe_push(inbound_splitter, chunk)
+            else:
+                stdin_buf = sys.stdin.buffer
+                while not stop_event.is_set():
+                    try:
+                        chunk = _read_chunk(stdin_buf)
+                    except ValueError:
+                        break
+                    if not chunk:
+                        _safe_flush(inbound_splitter)
+                        break
+                    _safe_push(inbound_splitter, chunk)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                child_stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    def pump_stdout() -> None:
+        try:
+            stdout_fd: int | None = None
+            try:
+                stdout_fd = child_stdout.fileno()
+            except (OSError, ValueError, AttributeError):
+                stdout_fd = None
+
+            if stdout_fd is not None:
+                while True:
+                    chunk = os.read(stdout_fd, 65536)
+                    if not chunk:
+                        break
+                    _safe_push(outbound_splitter, chunk)
+            else:
+                while True:
+                    try:
+                        chunk = _read_chunk(child_stdout)
+                    except ValueError:
+                        break
+                    if not chunk:
+                        break
+                    _safe_push(outbound_splitter, chunk)
+            _safe_flush(outbound_splitter)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                child_stdout.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    # Forward SIGINT and SIGTERM cleanly to child when on main thread.
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _forward_sig(signum: int, _frame: Any) -> None:
+            if child.poll() is None:
+                try:
+                    child.send_signal(signum)
+                except OSError:
+                    pass
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig_val = getattr(signal, sig_name, None)
+            if sig_val is not None:
+                try:
+                    prev_handlers[sig_val] = signal.getsignal(sig_val)
+                    signal.signal(sig_val, _forward_sig)
+                except (OSError, ValueError):
+                    pass
+
+    stdin_thread = threading.Thread(target=pump_stdin, name="mcp-cordon-stdin", daemon=True)
+    stdout_thread = threading.Thread(target=pump_stdout, name="mcp-cordon-stdout", daemon=False)
+    stdin_thread.start()
+    stdout_thread.start()
+
+    try:
+        returncode = child.wait()
+        stdout_thread.join()
+        stop_event.set()
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"x")
+            except OSError:
+                pass
+            stdin_thread.join(timeout=1.0)
+        with state_lock:
+            remaining_batches = [errs for _, errs in pending_mixed_batches]
+            pending_mixed_batches.clear()
+        for remaining_errs in remaining_batches:
+            safe_write_stdout(_compact_json_line(remaining_errs))
+    finally:
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        for sig_val, prev in prev_handlers.items():
+            try:
+                signal.signal(sig_val, prev)
+            except (OSError, ValueError):
+                pass
+
+    if returncode < 0:
+        return 128 + (-returncode)
+    return returncode
+
+
+def _run_check(argv: Sequence[str]) -> int:
+    redact_mode = False
+    json_mode = False
+    config_path: str | None = None
+    target_file: str | None = None
+    positional_only = False
+
+    i = 0
+    while i < len(argv):
+        raw_arg = argv[i]
+        if positional_only:
+            if target_file is not None:
+                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+            target_file = raw_arg
+            i += 1
+            continue
+
+        if raw_arg == "--":
+            positional_only = True
+            i += 1
+            continue
+
+        if raw_arg == "-":
+            if target_file is not None:
+                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+            target_file = "-"
+            i += 1
+            continue
+
+        flag, inline_val = _split_long_flag(raw_arg)
+        if flag == "--redact":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            redact_mode = True
+        elif flag == "--json":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            json_mode = True
+        elif flag == "--config":
+            config_path, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag in ("-h", "--help"):
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            _print_help()
+            return 0
+        else:
+            if raw_arg.startswith("-"):
+                raise ValueError(f"Unknown check option: {raw_arg}")
+            if target_file is not None:
+                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+            target_file = raw_arg
+        i += 1
+
+    if redact_mode and json_mode:
+        raise ValueError("Options --redact and --json are mutually exclusive.")
+
+    secret_options: dict[str, Any] | None = None
+    if config_path is not None:
+        cfg = _load_config_file(config_path)
+        if isinstance(cfg.get("secrets"), dict):
+            secret_options = dict(cfg["secrets"])
+
+    source_label = "stdin" if (not target_file or target_file == "-") else target_file
+    if not target_file or target_file == "-":
+        input_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    else:
+        with open(target_file, "rb") as fh:
+            input_text = fh.read().decode("utf-8", errors="replace")
+
+    if redact_mode:
+        res = redact_text(input_text, secret_options)
+        sys.stdout.write(res.text)
+        sys.stdout.flush()
+        return 0
+
+    scan_res = scan_text(input_text, secret_options)
+    enriched = _enrich_matches_with_line_col(input_text, scan_res.matches)
+
+    if json_mode:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "source": source_label,
+                    "matched": scan_res.matched,
+                    "matchCount": len(enriched),
+                    "matches": enriched,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    elif not scan_res.matched:
+        sys.stdout.write(f"OK: no secrets detected ({source_label}).\n")
+    else:
+        sys.stdout.write(f"FOUND {len(enriched)} secret(s) in {source_label}:\n")
+        for m in enriched:
+            sys.stdout.write(
+                f"  {m['line']}:{m['column']} [{m['confidence']}] {m['ruleId']} ({m['category']})\n"
+            )
+    sys.stdout.flush()
+    return 1 if scan_res.matched else 0
+
+
+def run_cli(argv: Sequence[str] | None = None) -> int:
+    """Programmatic entry point returning an integer exit code (raises on invalid args)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        _print_help()
+        return 0
+
+    cmd = args[0]
+    rest = args[1:]
+
+    if cmd in ("-v", "--version"):
+        sys.stdout.write(f"{VERSION}\n")
+        sys.stdout.flush()
+        return 0
+
+    if cmd == "wrap":
+        return _run_wrap(rest)
+
+    if cmd == "check":
+        return _run_check(rest)
+
+    raise ValueError(
+        f'Unknown command "{cmd}". Run "mcp-cordon --help" for usage.'
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Console script entry point for `mcp-cordon`."""
+    try:
+        return run_cli(argv)
+    except BrokenPipeError:
+        return 0
+    except Exception as err:
+        sys.stderr.write(f"mcp-cordon error: {err}\n")
+        sys.stderr.flush()
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

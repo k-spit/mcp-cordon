@@ -1,0 +1,359 @@
+{
+  "schemaVersion": 1,
+  "description": "Language-agnostic secret detection rules and false-positive allowlist for mcp-cordon.",
+  "rules": [
+    {
+      "id": "pem_private_key",
+      "category": "private_key",
+      "description": "PEM-encoded private key block (RSA, EC, DSA, PKCS8, or encrypted)",
+      "pattern": "-----BEGIN (?:RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----\\r?\\n(?:(?:Proc-Type|DEK-Info):(?:(?!-----)[^\\r\\n]){0,256}\\r?\\n){0,8}[A-Za-z0-9+/=\\r\\n \\t]{16,16384}-----END (?:RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "pem_private_key"
+    },
+    {
+      "id": "openssh_private_key",
+      "category": "private_key",
+      "description": "OpenSSH private key block",
+      "pattern": "-----BEGIN OPENSSH PRIVATE KEY-----\\r?\\n[A-Za-z0-9+/=\\r\\n \\t]{16,16384}-----END OPENSSH PRIVATE KEY-----",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "openssh_private_key"
+    },
+    {
+      "id": "pgp_private_key",
+      "category": "private_key",
+      "description": "PGP private key block",
+      "pattern": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\r?\\n(?:[A-Za-z][A-Za-z-]{0,31}:(?:(?!-----)[^\\r\\n]){0,256}\\r?\\n){0,16}[A-Za-z0-9+/=\\r\\n \\t]{16,16384}-----END PGP PRIVATE KEY BLOCK-----",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "pgp_private_key"
+    },
+    {
+      "id": "age_secret_key",
+      "category": "private_key",
+      "description": "age X25519 secret key",
+      "pattern": "\\bAGE-SECRET-KEY-1[A-Z0-9]{58}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "age_secret_key"
+    },
+    {
+      "id": "anthropic_api_key",
+      "category": "ai_provider",
+      "description": "Anthropic API or Admin key",
+      "pattern": "\\bsk-ant-(?:api\\d{2}|admin\\d{2})-[A-Za-z0-9_-]{20,128}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "anthropic_api_key"
+    },
+    {
+      "id": "openai_api_key_scoped",
+      "category": "ai_provider",
+      "description": "OpenAI project, service account, or admin API key",
+      "pattern": "\\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,180}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "openai_api_key"
+    },
+    {
+      "id": "openai_api_key_legacy",
+      "category": "ai_provider",
+      "description": "OpenAI legacy user API key",
+      "pattern": "\\bsk-(?:[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|[A-Za-z0-9]{48})\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "openai_api_key"
+    },
+    {
+      "id": "github_token",
+      "category": "vcs",
+      "description": "GitHub personal, OAuth, user-to-server, server-to-server, or refresh token",
+      "pattern": "\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "github_token"
+    },
+    {
+      "id": "github_fine_grained_pat",
+      "category": "vcs",
+      "description": "GitHub fine-grained personal access token",
+      "pattern": "\\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "github_pat"
+    },
+    {
+      "id": "gitlab_pat",
+      "category": "vcs",
+      "description": "GitLab personal, project, or group access token",
+      "pattern": "\\bglpat-[A-Za-z0-9_-]{20,64}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "gitlab_pat"
+    },
+    {
+      "id": "aws_access_key_id",
+      "category": "cloud",
+      "description": "AWS IAM or STS access key ID",
+      "pattern": "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "aws_access_key_id"
+    },
+    {
+      "id": "aws_secret_access_key",
+      "category": "cloud",
+      "description": "Contextual AWS secret access key assignment",
+      "pattern": "\\b(?:aws_secret_access_key|aws_secret_key|AWS_SECRET_ACCESS_KEY)\\b[\"' ]*[:=][ \\t]*[\"']?([A-Za-z0-9/+=]{40})[\"']?",
+      "flags": "gi",
+      "confidence": "high",
+      "captureGroup": 1,
+      "minEntropy": 3.5,
+      "maskHint": "aws_secret_access_key"
+    },
+    {
+      "id": "google_api_key",
+      "category": "cloud",
+      "description": "Google Cloud / Firebase API key",
+      "pattern": "\\bAIza[0-9A-Za-z_-]{35}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "google_api_key"
+    },
+    {
+      "id": "stripe_api_key",
+      "category": "payments",
+      "description": "Stripe live secret or restricted API key",
+      "pattern": "\\b(?:sk|rk)_live_[0-9A-Za-z]{24,99}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "stripe_api_key"
+    },
+    {
+      "id": "slack_token",
+      "category": "messaging",
+      "description": "Slack bot, user, app, or session token",
+      "pattern": "\\bxox[baprs]-[0-9]{6,13}-[0-9A-Za-z-]{16,64}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "slack_token"
+    },
+    {
+      "id": "slack_webhook_url",
+      "category": "messaging",
+      "description": "Slack incoming webhook URL",
+      "pattern": "https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,12}/B[A-Z0-9]{8,12}/[A-Za-z0-9]{20,32}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "slack_webhook_url"
+    },
+    {
+      "id": "huggingface_token",
+      "category": "ai_provider",
+      "description": "Hugging Face user access token",
+      "pattern": "\\bhf_[A-Za-z0-9]{30,45}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "huggingface_token"
+    },
+    {
+      "id": "npm_token",
+      "category": "package_registry",
+      "description": "npm granular or automation access token",
+      "pattern": "\\bnpm_[A-Za-z0-9]{36}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "npm_token"
+    },
+    {
+      "id": "pypi_token",
+      "category": "package_registry",
+      "description": "PyPI API token",
+      "pattern": "\\bpypi-AgE[A-Za-z0-9_-]{50,200}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "pypi_token"
+    },
+    {
+      "id": "linear_api_key",
+      "category": "saas",
+      "description": "Linear personal API key",
+      "pattern": "\\blin_api_[A-Za-z0-9]{32,64}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "linear_api_key"
+    },
+    {
+      "id": "sendgrid_api_key",
+      "category": "messaging",
+      "description": "SendGrid API key",
+      "pattern": "\\bSG\\.[A-Za-z0-9_-]{20,24}\\.[A-Za-z0-9_-]{40,48}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "sendgrid_api_key"
+    },
+    {
+      "id": "supabase_token",
+      "category": "cloud",
+      "description": "Supabase personal access token",
+      "pattern": "\\bsbp_[a-f0-9]{40}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "supabase_token"
+    },
+    {
+      "id": "groq_api_key",
+      "category": "ai_provider",
+      "description": "Groq API key",
+      "pattern": "\\bgsk_[A-Za-z0-9]{48,64}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "groq_api_key"
+    },
+    {
+      "id": "replicate_token",
+      "category": "ai_provider",
+      "description": "Replicate API token",
+      "pattern": "\\br8_[A-Za-z0-9]{36,44}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "replicate_token"
+    },
+    {
+      "id": "discord_webhook_url",
+      "category": "messaging",
+      "description": "Discord webhook URL with token",
+      "pattern": "https://(?:ptb\\.|canary\\.)?discord(?:app)?\\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,72}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "discord_webhook_url"
+    },
+    {
+      "id": "digitalocean_token",
+      "category": "cloud",
+      "description": "DigitalOcean personal access token",
+      "pattern": "\\bdop_v1_[a-f0-9]{64}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "digitalocean_token"
+    },
+    {
+      "id": "postman_api_key",
+      "category": "saas",
+      "description": "Postman API key",
+      "pattern": "\\bPMAK-[0-9a-f]{24}-[0-9a-f]{34}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "postman_api_key"
+    },
+    {
+      "id": "shopify_token",
+      "category": "saas",
+      "description": "Shopify access or shared secret token",
+      "pattern": "\\bshp(?:at|ca|pa|ss)_[0-9a-f]{32}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "shopify_token"
+    },
+    {
+      "id": "jwt_token",
+      "category": "auth",
+      "description": "JSON Web Token (JWS with three base64url segments)",
+      "pattern": "\\beyJ[A-Za-z0-9_-]{8,512}\\.eyJ[A-Za-z0-9_-]{8,8192}\\.[A-Za-z0-9_-]{16,1024}\\b",
+      "flags": "g",
+      "confidence": "high",
+      "maskHint": "jwt_token"
+    },
+    {
+      "id": "authorization_bearer",
+      "category": "auth",
+      "description": "HTTP Authorization Bearer token header",
+      "pattern": "\\bAuthorization[ \\t]*(?:[\"'][ \\t]*)?:[ \\t]*[\"']?Bearer[ \\t]+([A-Za-z0-9._~+/=-]{20,4096})",
+      "flags": "gi",
+      "confidence": "medium",
+      "captureGroup": 1,
+      "minEntropy": 3.0,
+      "maskHint": "bearer_token"
+    },
+    {
+      "id": "credentialed_uri",
+      "category": "auth",
+      "description": "URI containing embedded user:password credentials",
+      "pattern": "\\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|redis|rediss|amqps?|https?|ftp|sftp|ldaps?)://([^/\\s:@\"'`]{1,64}:[^/\\s@\"'`]{4,128})@[A-Za-z0-9.-]{1,253}",
+      "flags": "gi",
+      "confidence": "high",
+      "captureGroup": 1,
+      "maskHint": "credentialed_uri"
+    },
+    {
+      "id": "generic_secret_assignment",
+      "category": "generic",
+      "description": "Contextual assignment to a secret-like variable name with high-entropy value",
+      "pattern": "(?<![A-Za-z0-9])(?:password|passwd|api_key|apikey|secret_key|secretkey|access_token|accesstoken|auth_token|authtoken|client_secret|clientsecret|private_token|privatetoken|db_password|dbpassword|signing_secret|signingsecret)(?![A-Za-z0-9_])[ \\t]*(?:[\"'][ \\t]*)?[:=][ \\t]*[\"']?([A-Za-z0-9._~+/=!@#$%^&*-]{12,128})[\"']?",
+      "flags": "gi",
+      "confidence": "medium",
+      "captureGroup": 1,
+      "minEntropy": 3.4,
+      "maskHint": "generic_secret"
+    }
+  ],
+  "allowlist": [
+    {
+      "id": "env_var_reference",
+      "description": "Environment variable lookup expressions in code or templates",
+      "pattern": "^(?:process\\.env\\.[A-Z0-9_]+|import\\.meta\\.env\\.[A-Z0-9_]+|os\\.environ(?:\\.get)?\\b.*|\\$\\{?[A-Z][A-Z0-9_]{2,}\\}?|\\{\\{[A-Za-z0-9_.-]+\\}\\})$",
+      "flags": "",
+      "scope": "all"
+    },
+    {
+      "id": "code_property_reference",
+      "description": "Dotted property access in source code (e.g., config.apiKey, this.settings.token)",
+      "pattern": "^(?:this|self|config|settings|env|ctx|req|res|opts|options|secrets)\\.[A-Za-z0-9_.]+$",
+      "flags": "",
+      "scope": "contextual"
+    },
+    {
+      "id": "screaming_snake_identifier",
+      "description": "All-uppercase environment variable or constant name (e.g., OPENAI_API_KEY)",
+      "pattern": "^(?=[A-Z0-9_]*_)[A-Z][A-Z0-9_]{3,63}$",
+      "flags": "",
+      "scope": "contextual"
+    },
+    {
+      "id": "placeholder_value",
+      "description": "Common documentation placeholders and repeated dummy characters",
+      "pattern": "(?:^(?:YOUR_[A-Z0-9_]+|REPLACE_ME|CHANGEME|EXAMPLE[_A-Z0-9-]*|DUMMY[_A-Z0-9-]*|PLACEHOLDER[_A-Z0-9-]*|TEST_PLACEHOLDER|INSERT_[A-Z0-9_]+)$|^([xX0*])\\1{7,}$|(?:your[-_]|placeholder|changeme|example[-_]?token|example[-_]?key|example[-_]?pass|dummy[-_]?secret|replace[-_]?me))",
+      "flags": "i",
+      "scope": "contextual"
+    },
+    {
+      "id": "repeated_filler_chars",
+      "description": "Tokens whose secret body is mostly repeated filler characters like xxxx or 0000",
+      "pattern": "(?:x{12,}|X{12,}|0{12,}|\\*{8,}|YOUR_[A-Z0-9_]+_HERE)",
+      "flags": "",
+      "scope": "all"
+    },
+    {
+      "id": "uuid",
+      "description": "Standard RFC 4122 UUID",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "flags": "i",
+      "scope": "all"
+    },
+    {
+      "id": "git_sha1",
+      "description": "40-character hexadecimal Git SHA-1 commit hash",
+      "pattern": "^[0-9a-f]{40}$",
+      "flags": "i",
+      "scope": "all"
+    },
+    {
+      "id": "sha256_hex",
+      "description": "64-character hexadecimal SHA-256 digest",
+      "pattern": "^[0-9a-f]{64}$",
+      "flags": "i",
+      "scope": "all"
+    }
+  ]
+}

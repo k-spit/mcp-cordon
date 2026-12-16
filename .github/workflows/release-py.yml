@@ -1,0 +1,139 @@
+name: Release (Python / PyPI)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, test, twine check, and run isolated wheel verification without publishing to PyPI'
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-py
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build, test, and verify mcp-cordon distributions
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && startsWith(github.ref_name, 'py-v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build and test tools
+        run: python -m pip install --upgrade pip build twine && python -m pip install -e './packages/py[dev]'
+
+      - name: Run pytest
+        working-directory: packages/py
+        run: pytest -v
+
+      - name: Verify release tag matches pyproject.toml version
+        if: github.event_name == 'release'
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("packages/py/pyproject.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          version = data["project"]["version"]
+          deps = data["project"].get("dependencies", [])
+          assert deps == [], f"Expected zero runtime dependencies, got {deps}"
+
+          expected_tag = f"py-v{version}"
+          actual_tag = os.environ["GITHUB_REF_NAME"]
+          assert actual_tag == expected_tag, (
+              f"Release tag {actual_tag!r} does not match packages/py/pyproject.toml ({expected_tag!r})"
+          )
+          print("Verified Python release tag:", actual_tag)
+          PY
+
+      - name: Build wheel and sdist
+        working-directory: packages/py
+        run: rm -rf dist && python -m build
+
+      - name: Validate distributions with twine check and inspect wheel metadata
+        run: |
+          python -m twine check packages/py/dist/*
+          python - <<'PY'
+          import pathlib
+          import zipfile
+
+          wheels = sorted(pathlib.Path("packages/py/dist").glob("mcp_cordon-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              assert "mcp_cordon/data/rules.v1.json" in names, "Missing bundled rules.v1.json in wheel"
+              assert "mcp_cordon/py.typed" in names, "Missing mcp_cordon/py.typed in wheel"
+              assert any(n.endswith(".dist-info/licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
+              meta_name = [n for n in names if n.endswith(".dist-info/METADATA")][0]
+              metadata = zf.read(meta_name).decode("utf-8")
+          runtime_deps = [
+              line
+              for line in metadata.splitlines()
+              if line.startswith("Requires-Dist:") and "extra ==" not in line
+          ]
+          assert runtime_deps == [], f"Expected zero runtime deps, got {runtime_deps}"
+          print("Wheel metadata verified cleanly.")
+          PY
+
+      - name: Isolated wheel smoke test outside repository
+        run: |
+          WHEEL="$(realpath packages/py/dist/mcp_cordon-*.whl)"
+          TMPDIR="$(mktemp -d /tmp/mcp-cordon-py-rel-XXXXXX)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          python -m venv "$TMPDIR/venv"
+          "$TMPDIR/venv/bin/pip" install --no-deps "$WHEEL"
+          cd "$TMPDIR"
+          "$TMPDIR/venv/bin/python" - <<'PY'
+          from mcp_cordon import redact_text, __version__
+          sample = "".join([
+              "OPENAI_API_KEY=",
+              "sk-pr",
+              "oj-TESTONLY_ReleaseWheelCheck_0123456789abcdef",
+          ])
+          res = redact_text(sample)
+          assert res.matched is True
+          assert res.text == "OPENAI_API_KEY=[REDACTED:openai_api_key_scoped]"
+          print("Release wheel verified:", __version__)
+          PY
+          "$TMPDIR/venv/bin/mcp-cordon" --version
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: packages/py/dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish mcp-cordon to PyPI (OIDC)
+    needs: build-and-verify
+    if: (github.event_name == 'release' && startsWith(github.ref_name, 'py-v')) || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: packages/py/dist/
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/py/dist/
