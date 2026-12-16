@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Run build, tests, tarball checks, and npm publish --dry-run without publishing'
+        description: 'Run build, tests, and tarball dry-run checks without publishing'
         type: boolean
         default: true
 
@@ -30,7 +30,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
         run: |
@@ -41,6 +40,9 @@ jobs:
             const [maj, min, pat] = ver.split(".").map(Number);
             if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
               throw new Error(`npm >= 11.5.1 required for OIDC Trusted Publishing, got ${ver}`);
+            }
+            if (process.env.NODE_AUTH_TOKEN) {
+              throw new Error("NODE_AUTH_TOKEN must be unset for OIDC Trusted Publishing");
             }
           '
 
@@ -94,7 +96,7 @@ jobs:
       - name: Publish dry-run (workflow_dispatch with dry_run=true)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         working-directory: packages/ts
-        run: npm publish --dry-run --access public --ignore-scripts
+        run: npm pack --dry-run --ignore-scripts
 
       - name: Publish to npm with OIDC Trusted Publishing & SLSA provenance
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
