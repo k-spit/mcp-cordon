@@ -17,6 +17,7 @@ concurrency:
 jobs:
   publish:
     name: Publish mcp-cordon to npm (OIDC)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && startsWith(github.ref_name, 'v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -99,6 +100,6 @@ jobs:
         run: npm pack --dry-run --ignore-scripts
 
       - name: Publish to npm with OIDC Trusted Publishing & SLSA provenance
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        if: (github.event_name == 'release' && startsWith(github.ref_name, 'v')) || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         working-directory: packages/ts
         run: npm publish --provenance --access public --ignore-scripts
