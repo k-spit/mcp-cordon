@@ -141,5 +141,28 @@ describe('adversarial download edge cases', () => {
     );
     expect(blockedZip.verdict).toBe('block');
     expect(blockedZip.autoExecute).toBe(false);
+
+    // NB6: fail closed on NaN or negative maxBytes
+    const nanMaxBytes = inspectDownload(
+      {
+        filename: 'report.pdf',
+        contentType: 'application/pdf',
+        byteLength: 999_999_999,
+      },
+      { maxBytes: Number.NaN }
+    );
+    expect(nanMaxBytes.verdict).toBe('block');
+    expect(nanMaxBytes.reasons).toContain('invalid_size');
+
+    const negMaxBytes = inspectDownload(
+      { filename: 'notes.txt', contentType: 'text/plain', byteLength: 5 },
+      { maxBytes: -10 }
+    );
+    expect(negMaxBytes.verdict).toBe('block');
+    expect(negMaxBytes.reasons).toContain('invalid_size');
+
+    // N5: bzip2 and xz magic detection
+    expect(detectMagicFileType(hexToBytes('425a6839'))).toBe('bzip2');
+    expect(detectMagicFileType(hexToBytes('fd377a585a00'))).toBe('xz');
   });
 });

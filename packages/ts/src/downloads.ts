@@ -23,6 +23,9 @@ export type MagicFileType =
   | 'tar'
   | 'rar'
   | 'seven_zip'
+  | 'bzip2'
+  | 'xz'
+  | 'zstd'
   | 'pdf'
   | 'png'
   | 'jpeg'
@@ -36,6 +39,7 @@ export type DownloadReason =
   | 'content_mismatch'
   | 'max_bytes_exceeded'
   | 'invalid_size'
+  | 'invalid_filename'
   | 'archive_content'
   | 'ole_compound_content'
   | 'content_type_not_allowed'
@@ -99,6 +103,9 @@ const ARCHIVE_MAGIC_TYPES = new Set<MagicFileType>([
   'tar',
   'rar',
   'seven_zip',
+  'bzip2',
+  'xz',
+  'zstd',
 ]);
 
 const DANGEROUS_EXTENSIONS = new Set<string>([
@@ -157,6 +164,14 @@ const DANGEROUS_EXTENSIONS = new Set<string>([
   '.rb',
   '.pl',
   '.php',
+  '.docm',
+  '.xlsm',
+  '.pptm',
+  '.dotm',
+  '.xltm',
+  '.potm',
+  '.xlam',
+  '.ppam',
 ]);
 
 const ARCHIVE_EXTENSIONS = new Set<string>([
@@ -221,6 +236,22 @@ const DANGEROUS_CONTENT_TYPES = new Set<string>([
   'application/x-apple-diskimage',
   'application/vnd.android.package-archive',
   'application/hta',
+  'application/vnd.ms-word.document.macroenabled.12',
+  'application/vnd.ms-excel.sheet.macroenabled.12',
+  'application/vnd.ms-powerpoint.presentation.macroenabled.12',
+]);
+
+const ARCHIVE_CONTENT_TYPES = new Set<string>([
+  'application/zip',
+  'application/gzip',
+  'application/x-gzip',
+  'application/x-tar',
+  'application/vnd.rar',
+  'application/x-rar-compressed',
+  'application/x-7z-compressed',
+  'application/x-bzip2',
+  'application/x-xz',
+  'application/zstd',
 ]);
 
 const EXTENSION_EXPECTED_MAGIC: Readonly<Record<string, MagicFileType>> = {
@@ -230,6 +261,13 @@ const EXTENSION_EXPECTED_MAGIC: Readonly<Record<string, MagicFileType>> = {
   '.jpeg': 'jpeg',
   '.gif': 'gif',
   '.webp': 'webp',
+  '.docx': 'zip',
+  '.xlsx': 'zip',
+  '.pptx': 'zip',
+  '.odt': 'zip',
+  '.ods': 'zip',
+  '.odp': 'zip',
+  '.epub': 'zip',
 };
 
 const MIME_EXPECTED_MAGIC: Readonly<Record<string, MagicFileType>> = {
@@ -238,6 +276,13 @@ const MIME_EXPECTED_MAGIC: Readonly<Record<string, MagicFileType>> = {
   'image/jpeg': 'jpeg',
   'image/gif': 'gif',
   'image/webp': 'webp',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'zip',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'zip',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'zip',
+  'application/vnd.oasis.opendocument.text': 'zip',
+  'application/vnd.oasis.opendocument.spreadsheet': 'zip',
+  'application/vnd.oasis.opendocument.presentation': 'zip',
+  'application/epub+zip': 'zip',
 };
 
 const TEXT_EXTENSIONS = new Set<string>([
@@ -386,6 +431,21 @@ export function detectMagicFileType(bytes: Uint8Array): MagicFileType | undefine
     return 'seven_zip';
   }
 
+  // bzip2 ("BZh")
+  if (matchesPrefix(bytes, [0x42, 0x5a, 0x68])) {
+    return 'bzip2';
+  }
+
+  // xz (\xfd7zXZ\x00)
+  if (matchesPrefix(bytes, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])) {
+    return 'xz';
+  }
+
+  // zstd (28 B5 2F FD)
+  if (matchesPrefix(bytes, [0x28, 0xb5, 0x2f, 0xfd])) {
+    return 'zstd';
+  }
+
   // POSIX ustar TAR ("ustar" at offset 257)
   if (
     bytes.length >= 262 &&
@@ -443,9 +503,11 @@ function normalizeContentType(raw?: string): string | undefined {
   return mime || undefined;
 }
 
+const URL_SCHEME_AUTHORITY_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+
 function extractExtensionFromName(name: string): string | undefined {
   let clean = name.trim();
-  // Strip query string / fragment if passed a URL-like string
+  // Strip query string / fragment if present
   const qIdx = clean.indexOf('?');
   if (qIdx !== -1) clean = clean.slice(0, qIdx);
   const hIdx = clean.indexOf('#');
@@ -453,6 +515,7 @@ function extractExtensionFromName(name: string): string | undefined {
 
   // Extract last path segment
   clean = clean.replace(/\\/g, '/');
+  if (clean.endsWith('/')) return undefined;
   const lastSlash = clean.lastIndexOf('/');
   const base = lastSlash === -1 ? clean : clean.slice(lastSlash + 1);
   // Strip trailing dots/spaces (Windows trailing-dot evasion like `payload.exe.`)
@@ -464,6 +527,35 @@ function extractExtensionFromName(name: string): string | undefined {
     return undefined;
   }
   return trimmedBase.slice(lastDot).toLowerCase();
+}
+
+function extractExtensionFromUrl(url: string): string | undefined {
+  let clean = url.trim();
+  const qIdx = clean.indexOf('?');
+  if (qIdx !== -1) clean = clean.slice(0, qIdx);
+  const hIdx = clean.indexOf('#');
+  if (hIdx !== -1) clean = clean.slice(0, hIdx);
+
+  const schemeMatch = URL_SCHEME_AUTHORITY_RE.exec(clean);
+  if (schemeMatch) {
+    const afterSlashes = clean.slice(schemeMatch[0].length);
+    const firstSlash = afterSlashes.indexOf('/');
+    if (firstSlash === -1) {
+      // Pathless URL (e.g. `https://api.example.com` or `https://host.pdf`): never treat host TLD as file extension.
+      return undefined;
+    }
+    const pathname = afterSlashes.slice(firstSlash);
+    if (!pathname || pathname.endsWith('/')) {
+      return undefined;
+    }
+    return extractExtensionFromName(pathname);
+  }
+
+  return extractExtensionFromName(clean);
+}
+
+function hasNullByte(value?: string): boolean {
+  return typeof value === 'string' && (value.includes('\0') || /%00/i.test(value));
 }
 
 function escalateVerdict(current: DownloadVerdict, next: DownloadVerdict): DownloadVerdict {
@@ -480,7 +572,7 @@ export function inspectDownload(
   input: DownloadInspectionInput,
   policy: DownloadPolicyOptions = {}
 ): DownloadInspectionResult {
-  const maxBytes = policy.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
+  const rawMaxBytes = policy.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
   const archiveAction: DownloadVerdict = policy.archiveAction ?? 'quarantine';
   const oleAction: DownloadVerdict = policy.oleAction ?? 'quarantine';
 
@@ -502,9 +594,23 @@ export function inspectDownload(
     verdict = escalateVerdict(verdict, severity);
   };
 
+  // Fail closed on non-finite or negative maxBytes policy limits.
+  const maxBytesValid =
+    typeof rawMaxBytes === 'number' &&
+    Number.isFinite(rawMaxBytes) &&
+    rawMaxBytes >= 0;
+  if (!maxBytesValid) {
+    addFinding('invalid_size', 'download_invalid_max_bytes', 'block');
+  }
+
+  // Reject NUL bytes (raw or percent-encoded) in filename or URL.
+  if (hasNullByte(input.filename) || hasNullByte(input.url)) {
+    addFinding('invalid_filename', 'download_null_byte_filename', 'block');
+  }
+
   const normalizedContentType = normalizeContentType(input.contentType);
   const filenameExt = input.filename ? extractExtensionFromName(input.filename) : undefined;
-  const urlExt = input.url ? extractExtensionFromName(input.url) : undefined;
+  const urlExt = input.url ? extractExtensionFromUrl(input.url) : undefined;
   const extension = filenameExt ?? urlExt;
   const detectedType = input.bytes ? detectMagicFileType(input.bytes) : undefined;
 
@@ -519,15 +625,16 @@ export function inspectDownload(
   if (effectiveByteLength !== undefined) {
     if (!Number.isFinite(effectiveByteLength) || effectiveByteLength < 0) {
       addFinding('invalid_size', 'download_invalid_size', 'block');
-    } else if (effectiveByteLength > maxBytes) {
-      addFinding('max_bytes_exceeded', `download_max_bytes_exceeded:${maxBytes}`, 'block');
+    } else if (maxBytesValid && effectiveByteLength > rawMaxBytes) {
+      addFinding('max_bytes_exceeded', `download_max_bytes_exceeded:${rawMaxBytes}`, 'block');
     }
   }
   if (
+    maxBytesValid &&
     input.bytes !== undefined &&
-    input.bytes.byteLength > maxBytes
+    input.bytes.byteLength > rawMaxBytes
   ) {
-    addFinding('max_bytes_exceeded', `download_max_bytes_exceeded:${maxBytes}`, 'block');
+    addFinding('max_bytes_exceeded', `download_max_bytes_exceeded:${rawMaxBytes}`, 'block');
   }
 
   // 2. Dangerous extension check (check both filename and URL extensions if both provided)
@@ -565,10 +672,16 @@ export function inspectDownload(
     ? MIME_EXPECTED_MAGIC[normalizedContentType]
     : undefined;
 
-  const isZipDocument =
-    (extension !== undefined && ZIP_CONTAINER_DOCUMENT_EXTENSIONS.has(extension)) ||
-    (normalizedContentType !== undefined &&
-      ZIP_CONTAINER_DOCUMENT_MIMES.has(normalizedContentType));
+  const isZipDocumentExt =
+    extension !== undefined && ZIP_CONTAINER_DOCUMENT_EXTENSIONS.has(extension);
+  const isZipDocumentMime =
+    normalizedContentType !== undefined &&
+    ZIP_CONTAINER_DOCUMENT_MIMES.has(normalizedContentType);
+  const isArchiveExt =
+    extension !== undefined && ARCHIVE_EXTENSIONS.has(extension);
+  const isArchiveMime =
+    normalizedContentType !== undefined &&
+    ARCHIVE_CONTENT_TYPES.has(normalizedContentType);
 
   if (expectedFromExt && expectedFromMime && expectedFromExt !== expectedFromMime) {
     addFinding(
@@ -578,43 +691,54 @@ export function inspectDownload(
     );
   }
 
-  if (detectedType) {
-    const expected = expectedFromExt ?? expectedFromMime;
-    if (expected && detectedType !== expected) {
-      addFinding(
-        'content_mismatch',
-        `download_magic_mismatch:${expected}_got_${detectedType}`,
-        'block'
-      );
-    } else if (
-      ((extension !== undefined && TEXT_EXTENSIONS.has(extension)) ||
-        (normalizedContentType !== undefined &&
-          TEXT_CONTENT_TYPES.has(normalizedContentType))) &&
-      (EXECUTABLE_MAGIC_TYPES.has(detectedType) ||
-        ARCHIVE_MAGIC_TYPES.has(detectedType) ||
-        detectedType === 'ole_compound')
-    ) {
-      addFinding(
-        'content_mismatch',
-        `download_text_binary_mismatch:${detectedType}`,
-        'block'
-      );
-    }
+  // Flag archive extension + ZIP-document MIME (e.g. `.zip` or `.7z` with DOCX/EPUB Content-Type) or vice-versa.
+  if ((isArchiveExt && isZipDocumentMime) || (isZipDocumentExt && isArchiveMime)) {
+    addFinding(
+      'content_mismatch',
+      'download_archive_document_mismatch',
+      'block'
+    );
+  }
+
+  const expected = expectedFromExt ?? expectedFromMime;
+  const hasNonEmptyBytes = input.bytes !== undefined && input.bytes.byteLength > 0;
+
+  if (expected && hasNonEmptyBytes && detectedType !== expected) {
+    addFinding(
+      'content_mismatch',
+      `download_magic_mismatch:${expected}_got_${detectedType ?? 'unknown'}`,
+      'block'
+    );
+  } else if (
+    detectedType &&
+    ((extension !== undefined && TEXT_EXTENSIONS.has(extension)) ||
+      (normalizedContentType !== undefined &&
+        TEXT_CONTENT_TYPES.has(normalizedContentType))) &&
+    (EXECUTABLE_MAGIC_TYPES.has(detectedType) ||
+      ARCHIVE_MAGIC_TYPES.has(detectedType) ||
+      detectedType === 'ole_compound')
+  ) {
+    addFinding(
+      'content_mismatch',
+      `download_text_binary_mismatch:${detectedType}`,
+      'block'
+    );
   }
 
   // 6. Archive & OLE2 handling (non-spoofed)
   const isArchiveDetected =
     (detectedType !== undefined && ARCHIVE_MAGIC_TYPES.has(detectedType)) ||
-    (extension !== undefined && ARCHIVE_EXTENSIONS.has(extension)) ||
-    normalizedContentType === 'application/zip' ||
-    normalizedContentType === 'application/gzip' ||
-    normalizedContentType === 'application/x-gzip' ||
-    normalizedContentType === 'application/x-tar' ||
-    normalizedContentType === 'application/vnd.rar' ||
-    normalizedContentType === 'application/x-rar-compressed' ||
-    normalizedContentType === 'application/x-7z-compressed';
+    isArchiveExt ||
+    isArchiveMime;
 
-  if (isArchiveDetected && !isZipDocument) {
+  const canSuppressArchiveForZipDocument =
+    (isZipDocumentExt || isZipDocumentMime) &&
+    (detectedType === undefined || detectedType === 'zip') &&
+    !isArchiveExt &&
+    !isArchiveMime &&
+    !reasons.includes('content_mismatch');
+
+  if (isArchiveDetected && !canSuppressArchiveForZipDocument) {
     if (archiveAction !== 'allow') {
       addFinding(
         'archive_content',

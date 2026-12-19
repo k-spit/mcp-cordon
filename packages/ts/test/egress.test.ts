@@ -209,4 +209,40 @@ describe('adversarial egress & SSRF edge cases', () => {
     expect(optInDowngrade.allowed).toBe(true);
     expect(optInDowngrade.normalizedUrl).toBe('http://api.example.com/b');
   });
+
+  it('B5/NB6/NB7: fails closed on 5000-digit hosts, NaN/negative redirect limits, and direct self-redirects', () => {
+    const hugeNumericHost = checkOutboundUrl(`https://${'9'.repeat(5000)}/`, {
+      allowedDomains: ['example.com'],
+    });
+    expect(hugeNumericHost.allowed).toBe(false);
+    expect(hugeNumericHost.reason).toBe('invalid_host');
+    expect(parseIpAddress('9'.repeat(5000))).toBeNull();
+    expect(parseIpAddress(`0x${'f'.repeat(100)}`)).toBeNull();
+
+    const nanMax = validateRedirectHop(
+      'https://api.example.com/a',
+      '/b',
+      { allowedDomains: ['api.example.com'], maxRedirects: Number.NaN },
+      { hopIndex: 0 }
+    );
+    expect(nanMax.allowed).toBe(false);
+    expect(nanMax.reason).toBe('max_redirects_exceeded');
+
+    const negHop = validateRedirectHop(
+      'https://api.example.com/a',
+      '/b',
+      { allowedDomains: ['api.example.com'], maxRedirects: 5 },
+      { hopIndex: -1 }
+    );
+    expect(negHop.allowed).toBe(false);
+    expect(negHop.reason).toBe('max_redirects_exceeded');
+
+    const selfRedirect = validateRedirectHop(
+      'https://api.example.com/a',
+      'https://api.example.com/a',
+      { allowedDomains: ['api.example.com'] }
+    );
+    expect(selfRedirect.allowed).toBe(false);
+    expect(selfRedirect.reason).toBe('redirect_loop');
+  });
 });

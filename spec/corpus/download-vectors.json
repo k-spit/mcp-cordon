@@ -224,6 +224,94 @@
       "expectedVerdict": "block",
       "expectedDetectedType": "ole_compound",
       "expectedReasonsInclude": ["content_mismatch"]
+    },
+    {
+      "id": "dl_b3_block_7z_with_epub_mime_spoof",
+      "filename": "payload.7z",
+      "contentType": "application/epub+zip",
+      "magicHex": "377abcaf271c0004",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "seven_zip",
+      "expectedReasonsInclude": ["content_mismatch", "archive_content"]
+    },
+    {
+      "id": "dl_b3_block_docx_with_rar5_magic",
+      "filename": "invoice.docx",
+      "magicHex": "526172211a070100",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "rar",
+      "expectedReasonsInclude": ["content_mismatch", "archive_content"]
+    },
+    {
+      "id": "dl_b3_block_zip_with_docx_mime_spoof",
+      "filename": "bundle.zip",
+      "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "magicHex": "504b030414000000",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "zip",
+      "expectedReasonsInclude": ["content_mismatch", "archive_content"]
+    },
+    {
+      "id": "dl_b4_allow_pathless_com_url_json",
+      "url": "https://api.example.com",
+      "contentType": "application/json",
+      "magicHex": "7b7d",
+      "byteLength": 2,
+      "expectedVerdict": "allow"
+    },
+    {
+      "id": "dl_b4_allow_pathless_com_url_with_pdf_filename",
+      "url": "https://api.example.com",
+      "filename": "report.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 10,
+      "expectedVerdict": "allow",
+      "expectedDetectedType": "pdf"
+    },
+    {
+      "id": "dl_b4_pathless_host_pdf_does_not_spoof_extension",
+      "url": "https://host.pdf",
+      "contentType": "application/json",
+      "magicHex": "7b7d",
+      "byteLength": 2,
+      "expectedVerdict": "allow"
+    },
+    {
+      "id": "dl_nb4_block_nul_byte_filename",
+      "filename": "payload.exe\u0000.pdf",
+      "contentType": "application/pdf",
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_nb4_block_html_in_pdf_without_pdf_magic",
+      "filename": "report.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "3c68746d6c3e3c7363726970743e616c6572742831293c2f7363726970743e3c2f68746d6c3e",
+      "byteLength": 37,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["content_mismatch"]
+    },
+    {
+      "id": "dl_n5_block_macro_enabled_docm_metadata_only",
+      "filename": "invoice.docm",
+      "contentType": "application/vnd.ms-word.document.macroenabled.12",
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["dangerous_extension", "dangerous_content_type"]
+    },
+    {
+      "id": "dl_n5_quarantine_zstd_magic",
+      "filename": "dump.dat",
+      "contentType": "application/octet-stream",
+      "magicHex": "28b52ffd04580000",
+      "byteLength": 256,
+      "expectedVerdict": "quarantine",
+      "expectedDetectedType": "zstd",
+      "expectedReasonsInclude": ["archive_content"]
     }
   ]
 }

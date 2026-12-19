@@ -108,3 +108,32 @@ def test_tar_ustar_and_adversarial_download_edge_cases() -> None:
     )
     assert blocked_zip.verdict == "block"
     assert blocked_zip.auto_execute is False
+
+    # NB6: fail closed on NaN or negative max_bytes
+    nan_max = inspect_download(
+        {"filename": "report.pdf", "content_type": "application/pdf", "byte_length": 999_999_999},
+        {"max_bytes": float("nan")},
+    )
+    assert nan_max.verdict == "block"
+    assert "invalid_size" in nan_max.reasons
+
+    neg_max = inspect_download(
+        {"filename": "notes.txt", "content_type": "text/plain", "byte_length": 5},
+        DownloadPolicyOptions(max_bytes=-1),
+    )
+    assert neg_max.verdict == "block"
+    assert "invalid_size" in neg_max.reasons
+
+    # N1: memoryview sniffing without full copy
+    mv = memoryview(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1024)
+    assert detect_magic_file_type(mv) == "png"
+
+    # N2: bool byte_length rejected and not echoed as byte_length=True
+    bool_size = inspect_download({"filename": "notes.txt", "byte_length": True})
+    assert bool_size.verdict == "block"
+    assert "invalid_size" in bool_size.reasons
+    assert bool_size.byte_length is None
+
+    # N5: bzip2 and xz magic sniffers
+    assert detect_magic_file_type(bytes.fromhex("425a6839")) == "bzip2"
+    assert detect_magic_file_type(bytes.fromhex("fd377a585a00")) == "xz"

@@ -168,7 +168,7 @@ const IPV6_MAX = (1n << 128n) - 1n;
 const IPV4_MAPPED_PREFIX = 0xffffn << 32n;
 const IPV4_MAPPED_MASK = IPV6_MAX ^ IPV4_MAX;
 
-const ASCII_WHITESPACE_OR_CONTROL_RE = /[\x00-\x20\x7f]/;
+const ASCII_WHITESPACE_OR_CONTROL_RE = /[\x00-\x20\x7f-\x9f\u2028\u2029]/;
 const PRINTABLE_ASCII_ONLY_RE = /^[\x21-\x7e]+$/;
 const MALFORMED_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
 const SMUGGLED_CONTROL_PERCENT_RE = /%(?:25)*(?:00|0[aAdD])/i;
@@ -235,14 +235,19 @@ function formatIpv6Canonical(val: bigint): string {
 }
 
 function parseIpv4Part(part: string): bigint | null {
-  if (!part) return null;
+  if (!part || part.length > 64) return null;
   if (/^0[xX][0-9a-fA-F]+$/.test(part)) {
-    return BigInt(part);
+    const significant = part.slice(2).replace(/^0+/, '');
+    if (significant.length > 8) return null;
+    return significant ? BigInt(`0x${significant}`) : 0n;
   }
   if (/^0[0-7]+$/.test(part)) {
-    return BigInt(`0o${part.slice(1)}`);
+    const significant = part.replace(/^0+/, '');
+    if (significant.length > 11) return null;
+    return significant ? BigInt(`0o${significant}`) : 0n;
   }
   if (/^(?:0|[1-9][0-9]*)$/.test(part)) {
+    if (part.length > 10) return null;
     return BigInt(part);
   }
   return null;
@@ -495,13 +500,19 @@ const DEFAULT_BLOCKED_IPV6_CIDRS: readonly BuiltinCidrRule[] = [
   { cidr: parseCidr('100::/64'), category: 'reserved' },
   { cidr: parseCidr('2001::/32'), category: 'reserved' },
   { cidr: parseCidr('2001:2::/48'), category: 'reserved' },
+  { cidr: parseCidr('2001:10::/28'), category: 'reserved' },
+  { cidr: parseCidr('2001:20::/28'), category: 'reserved' },
   { cidr: parseCidr('2001:db8::/32'), category: 'reserved' },
   { cidr: parseCidr('2002::/16'), category: 'reserved' },
+  { cidr: parseCidr('3fff::/20'), category: 'reserved' },
+  { cidr: parseCidr('5f00::/16'), category: 'reserved' },
   { cidr: parseCidr('fc00::/7'), category: 'private' },
   { cidr: parseCidr('fe80::/10'), category: 'link_local' },
   { cidr: parseCidr('fec0::/10'), category: 'private' },
   { cidr: parseCidr('ff00::/8'), category: 'multicast' },
 ];
+
+const IPV6_GLOBAL_UNICAST_CIDR = parseCidr('2000::/3');
 
 /**
  * Checks whether an IP literal is permitted under default SSRF block ranges and optional custom CIDRs.
@@ -582,6 +593,16 @@ export function checkIpAddress(
         matchedCidr: rule.cidr.raw,
       };
     }
+  }
+
+  // Block unassigned / non-global-unicast IPv6 ranges outside IANA 2000::/3.
+  if (!ipValueMatchesCidr(parsed.value, 6, IPV6_GLOBAL_UNICAST_CIDR)) {
+    return {
+      allowed: false,
+      parsed,
+      category: 'reserved',
+      ruleId: 'egress_ssrf_reserved:non_global_ipv6',
+    };
   }
 
   return { allowed: true, parsed };
@@ -1179,6 +1200,16 @@ export function validateResolvedAddresses(
         ssrfCategory: ipCheck.category,
       };
     }
+    if (ipCheck.parsed.zoneId !== undefined) {
+      return {
+        allowed: false,
+        reason: 'invalid_ip',
+        ruleId: 'egress_resolved_ip_zone_id_not_allowed',
+        protocol: urlResult.protocol,
+        hostname: urlResult.hostname,
+        port: urlResult.port,
+      };
+    }
   }
 
   return urlResult;
@@ -1290,6 +1321,30 @@ export function validateRedirectHop(
   const maxRedirects = policy.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const hopIndex = options.hopIndex ?? 0;
 
+  if (
+    typeof maxRedirects !== 'number' ||
+    !Number.isFinite(maxRedirects) ||
+    maxRedirects < 0
+  ) {
+    return {
+      allowed: false,
+      reason: 'max_redirects_exceeded',
+      ruleId: 'egress_invalid_max_redirects',
+    };
+  }
+
+  if (
+    typeof hopIndex !== 'number' ||
+    !Number.isFinite(hopIndex) ||
+    hopIndex < 0
+  ) {
+    return {
+      allowed: false,
+      reason: 'max_redirects_exceeded',
+      ruleId: 'egress_invalid_hop_index',
+    };
+  }
+
   if (hopIndex >= maxRedirects) {
     return {
       allowed: false,
@@ -1339,8 +1394,9 @@ export function validateRedirectHop(
 
   if (
     targetCheck.normalizedUrl &&
-    options.visitedUrls &&
-    options.visitedUrls.has(targetCheck.normalizedUrl)
+    (targetCheck.normalizedUrl === currentCheck.normalizedUrl ||
+      (options.visitedUrls !== undefined &&
+        options.visitedUrls.has(targetCheck.normalizedUrl)))
   ) {
     return {
       allowed: false,

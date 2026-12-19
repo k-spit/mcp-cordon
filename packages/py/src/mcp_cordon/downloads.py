@@ -7,6 +7,7 @@ Strictly zero runtime dependencies and zero filesystem/network I/O.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
@@ -28,6 +29,9 @@ MagicFileType = Literal[
     "tar",
     "rar",
     "seven_zip",
+    "bzip2",
+    "xz",
+    "zstd",
     "pdf",
     "png",
     "jpeg",
@@ -42,6 +46,7 @@ DownloadReason = Literal[
     "content_mismatch",
     "max_bytes_exceeded",
     "invalid_size",
+    "invalid_filename",
     "archive_content",
     "ole_compound_content",
     "content_type_not_allowed",
@@ -65,7 +70,7 @@ _EXECUTABLE_MAGIC_TYPES: frozenset[str] = frozenset(
 )
 
 _ARCHIVE_MAGIC_TYPES: frozenset[str] = frozenset(
-    {"zip", "gzip", "tar", "rar", "seven_zip"}
+    {"zip", "gzip", "tar", "rar", "seven_zip", "bzip2", "xz", "zstd"}
 )
 
 _DANGEROUS_EXTENSIONS: frozenset[str] = frozenset(
@@ -125,6 +130,14 @@ _DANGEROUS_EXTENSIONS: frozenset[str] = frozenset(
         ".rb",
         ".pl",
         ".php",
+        ".docm",
+        ".xlsm",
+        ".pptm",
+        ".dotm",
+        ".xltm",
+        ".potm",
+        ".xlam",
+        ".ppam",
     }
 )
 
@@ -178,6 +191,9 @@ _DANGEROUS_CONTENT_TYPES: frozenset[str] = frozenset(
         "application/x-apple-diskimage",
         "application/vnd.android.package-archive",
         "application/hta",
+        "application/vnd.ms-word.document.macroenabled.12",
+        "application/vnd.ms-excel.sheet.macroenabled.12",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12",
     }
 )
 
@@ -188,6 +204,13 @@ _EXTENSION_EXPECTED_MAGIC: dict[str, MagicFileType] = {
     ".jpeg": "jpeg",
     ".gif": "gif",
     ".webp": "webp",
+    ".docx": "zip",
+    ".xlsx": "zip",
+    ".pptx": "zip",
+    ".odt": "zip",
+    ".ods": "zip",
+    ".odp": "zip",
+    ".epub": "zip",
 }
 
 _MIME_EXPECTED_MAGIC: dict[str, MagicFileType] = {
@@ -196,6 +219,13 @@ _MIME_EXPECTED_MAGIC: dict[str, MagicFileType] = {
     "image/jpeg": "jpeg",
     "image/gif": "gif",
     "image/webp": "webp",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "zip",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "zip",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "zip",
+    "application/vnd.oasis.opendocument.text": "zip",
+    "application/vnd.oasis.opendocument.spreadsheet": "zip",
+    "application/vnd.oasis.opendocument.presentation": "zip",
+    "application/epub+zip": "zip",
 }
 
 _TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -224,8 +254,14 @@ _ARCHIVE_CONTENT_TYPES: frozenset[str] = frozenset(
         "application/vnd.rar",
         "application/x-rar-compressed",
         "application/x-7z-compressed",
+        "application/x-bzip2",
+        "application/x-xz",
+        "application/zstd",
     }
 )
+
+_URL_SCHEME_AUTHORITY_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9+.-]*://")
+_ENCODED_NULL_RE = re.compile(r"%00", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -239,7 +275,7 @@ class DownloadInspectionInput:
 
 @dataclass(frozen=True)
 class DownloadPolicyOptions:
-    max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
+    max_bytes: int | float = DEFAULT_MAX_DOWNLOAD_BYTES
     allowed_content_types: tuple[str, ...] = ()
     allowed_extensions: tuple[str, ...] = ()
     archive_action: DownloadVerdict = "quarantine"
@@ -287,9 +323,14 @@ def _coerce_download_policy(
         raise TypeError(
             "mcp-cordon: DownloadPolicyOptions must be a dataclass or mapping."
         )
-    max_bytes = int(
-        policy.get("max_bytes", policy.get("maxBytes", DEFAULT_MAX_DOWNLOAD_BYTES))
+    raw_max_bytes = policy.get(
+        "max_bytes", policy.get("maxBytes", DEFAULT_MAX_DOWNLOAD_BYTES)
     )
+    max_bytes: int | float
+    if isinstance(raw_max_bytes, bool) or not isinstance(raw_max_bytes, (int, float)):
+        max_bytes = -1
+    else:
+        max_bytes = raw_max_bytes
     raw_mimes = policy.get("allowed_content_types", policy.get("allowedContentTypes")) or ()
     raw_exts = policy.get("allowed_extensions", policy.get("allowedExtensions")) or ()
     archive_action = policy.get(
@@ -309,7 +350,7 @@ def detect_magic_file_type(
     data: bytes | bytearray | memoryview,
 ) -> MagicFileType | None:
     """Sniff leading magic bytes for executables, scripts, archives, OLE2, and common documents/images."""
-    raw = bytes(data) if not isinstance(data, bytes) else data
+    raw = bytes(data[:264])
     if len(raw) < 2:
         return None
 
@@ -348,6 +389,12 @@ def detect_magic_file_type(
         return "rar"
     if raw.startswith(b"7z\xbc\xaf\x27\x1c"):
         return "seven_zip"
+    if raw.startswith(b"BZh"):
+        return "bzip2"
+    if raw.startswith(b"\xfd7zXZ\x00"):
+        return "xz"
+    if raw.startswith(b"\x28\xb5\x2f\xfd"):
+        return "zstd"
     if len(raw) >= 262 and raw[257:262] == b"ustar":
         return "tar"
     if raw.startswith(b"%PDF-"):
@@ -378,6 +425,8 @@ def _extract_extension_from_name(name: str) -> str | None:
     if "#" in clean:
         clean = clean.split("#", 1)[0]
     clean = clean.replace("\\", "/")
+    if clean.endswith("/"):
+        return None
     base = clean.rsplit("/", 1)[-1]
     trimmed = base.rstrip(". ")
     if not trimmed:
@@ -386,6 +435,31 @@ def _extract_extension_from_name(name: str) -> str | None:
     if last_dot <= 0 or last_dot == len(trimmed) - 1:
         return None
     return trimmed[last_dot:].lower()
+
+
+def _extract_extension_from_url(url: str) -> str | None:
+    clean = url.strip()
+    if "?" in clean:
+        clean = clean.split("?", 1)[0]
+    if "#" in clean:
+        clean = clean.split("#", 1)[0]
+
+    scheme_match = _URL_SCHEME_AUTHORITY_RE.match(clean)
+    if scheme_match:
+        after_slashes = clean[scheme_match.end() :]
+        first_slash = after_slashes.find("/")
+        if first_slash == -1:
+            return None
+        pathname = after_slashes[first_slash:]
+        if not pathname or pathname.endswith("/"):
+            return None
+        return _extract_extension_from_name(pathname)
+
+    return _extract_extension_from_name(clean)
+
+
+def _has_null_byte(value: str | None) -> bool:
+    return isinstance(value, str) and ("\x00" in value or _ENCODED_NULL_RE.search(value) is not None)
 
 
 def _escalate_verdict(
@@ -423,9 +497,21 @@ def inspect_download(
             rule_ids.append(rule_id)
         verdict = _escalate_verdict(verdict, severity)
 
+    max_bytes_valid = (
+        not isinstance(pol.max_bytes, bool)
+        and isinstance(pol.max_bytes, (int, float))
+        and math.isfinite(pol.max_bytes)
+        and pol.max_bytes >= 0
+    )
+    if not max_bytes_valid:
+        add_finding("invalid_size", "download_invalid_max_bytes", "block")
+
+    if _has_null_byte(inp.filename) or _has_null_byte(inp.url):
+        add_finding("invalid_filename", "download_null_byte_filename", "block")
+
     norm_ct = _normalize_content_type(inp.content_type)
     filename_ext = _extract_extension_from_name(inp.filename) if inp.filename else None
-    url_ext = _extract_extension_from_name(inp.url) if inp.url else None
+    url_ext = _extract_extension_from_url(inp.url) if inp.url else None
     extension = filename_ext or url_ext
     detected = detect_magic_file_type(inp.data) if inp.data is not None else None
 
@@ -442,13 +528,13 @@ def inspect_download(
             or effective_size < 0
         ):
             add_finding("invalid_size", "download_invalid_size", "block")
-        elif effective_size > pol.max_bytes:
+        elif max_bytes_valid and effective_size > pol.max_bytes:
             add_finding(
                 "max_bytes_exceeded",
                 f"download_max_bytes_exceeded:{pol.max_bytes}",
                 "block",
             )
-    if inp.data is not None and len(inp.data) > pol.max_bytes:
+    if max_bytes_valid and inp.data is not None and len(inp.data) > pol.max_bytes:
         add_finding(
             "max_bytes_exceeded",
             f"download_max_bytes_exceeded:{pol.max_bytes}",
@@ -479,10 +565,10 @@ def inspect_download(
 
     expected_from_ext = _EXTENSION_EXPECTED_MAGIC.get(extension) if extension else None
     expected_from_mime = _MIME_EXPECTED_MAGIC.get(norm_ct) if norm_ct else None
-    is_zip_doc = (
-        extension in _ZIP_CONTAINER_DOCUMENT_EXTENSIONS
-        or norm_ct in _ZIP_CONTAINER_DOCUMENT_MIMES
-    )
+    is_zip_doc_ext = extension in _ZIP_CONTAINER_DOCUMENT_EXTENSIONS
+    is_zip_doc_mime = norm_ct in _ZIP_CONTAINER_DOCUMENT_MIMES
+    is_archive_ext = extension in _ARCHIVE_EXTENSIONS
+    is_archive_mime = norm_ct in _ARCHIVE_CONTENT_TYPES
 
     if expected_from_ext and expected_from_mime and expected_from_ext != expected_from_mime:
         add_finding(
@@ -491,34 +577,50 @@ def inspect_download(
             "block",
         )
 
-    if detected:
-        expected = expected_from_ext or expected_from_mime
-        if expected and detected != expected:
-            add_finding(
-                "content_mismatch",
-                f"download_magic_mismatch:{expected}_got_{detected}",
-                "block",
-            )
-        elif (
-            (extension in _TEXT_EXTENSIONS or norm_ct in _TEXT_CONTENT_TYPES)
-            and (
-                detected in _EXECUTABLE_MAGIC_TYPES
-                or detected in _ARCHIVE_MAGIC_TYPES
-                or detected == "ole_compound"
-            )
-        ):
-            add_finding(
-                "content_mismatch",
-                f"download_text_binary_mismatch:{detected}",
-                "block",
-            )
+    if (is_archive_ext and is_zip_doc_mime) or (is_zip_doc_ext and is_archive_mime):
+        add_finding(
+            "content_mismatch",
+            "download_archive_document_mismatch",
+            "block",
+        )
+
+    expected = expected_from_ext or expected_from_mime
+    has_non_empty_bytes = inp.data is not None and len(inp.data) > 0
+
+    if expected and has_non_empty_bytes and detected != expected:
+        add_finding(
+            "content_mismatch",
+            f"download_magic_mismatch:{expected}_got_{detected or 'unknown'}",
+            "block",
+        )
+    elif (
+        detected
+        and (extension in _TEXT_EXTENSIONS or norm_ct in _TEXT_CONTENT_TYPES)
+        and (
+            detected in _EXECUTABLE_MAGIC_TYPES
+            or detected in _ARCHIVE_MAGIC_TYPES
+            or detected == "ole_compound"
+        )
+    ):
+        add_finding(
+            "content_mismatch",
+            f"download_text_binary_mismatch:{detected}",
+            "block",
+        )
 
     is_archive = (
         (detected in _ARCHIVE_MAGIC_TYPES)
-        or (extension in _ARCHIVE_EXTENSIONS)
-        or (norm_ct in _ARCHIVE_CONTENT_TYPES)
+        or is_archive_ext
+        or is_archive_mime
     )
-    if is_archive and not is_zip_doc:
+    can_suppress_archive = (
+        (is_zip_doc_ext or is_zip_doc_mime)
+        and (detected is None or detected == "zip")
+        and not is_archive_ext
+        and not is_archive_mime
+        and "content_mismatch" not in reasons
+    )
+    if is_archive and not can_suppress_archive:
         if pol.archive_action != "allow":
             add_finding(
                 "archive_content",
@@ -568,5 +670,9 @@ def inspect_download(
         detected_type=detected,
         normalized_content_type=norm_ct,
         extension=extension,
-        byte_length=effective_size if isinstance(effective_size, int) else None,
+        byte_length=(
+            effective_size
+            if isinstance(effective_size, int) and not isinstance(effective_size, bool)
+            else None
+        ),
     )

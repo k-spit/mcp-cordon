@@ -257,6 +257,54 @@
       "expectedCategory": "reserved"
     },
     {
+      "id": "ip_ipv6_orchid_2001_10",
+      "input": "2001:10::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "2001:10::1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_orchidv2_2001_20",
+      "input": "2001:20::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "2001:20::1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_doc_rfc9637_3fff",
+      "input": "3fff::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "3fff::1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_srv6_5f00",
+      "input": "5f00::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "5f00::1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_unassigned_non_global_0001",
+      "input": "0001::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "1::1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_unassigned_non_global_fe00",
+      "input": "fe00::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "fe00::1",
+      "expectedCategory": "reserved"
+    },
+    {
       "id": "ip_ipv6_public_cloudflare",
       "input": "2606:4700:4700::1111",
       "expectedAllowed": true,
@@ -509,6 +557,27 @@
       },
       "expectedAllowed": false,
       "expectedReason": "host_blocked"
+    },
+    {
+      "id": "url_reject_unicode_line_separator_u2028",
+      "url": "https://api.example.com/a\u2028b",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_url"
+    },
+    {
+      "id": "url_reject_unicode_paragraph_separator_u2029",
+      "url": "https://api.example.com/a\u2029b",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_url"
+    },
+    {
+      "id": "url_reject_c1_control_char",
+      "url": "https://api.example.com/a\u0085b",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_url"
     }
   ],
   "dnsCases": [
@@ -553,6 +622,14 @@
       },
       "expectedAllowed": false,
       "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "dns_block_public_ipv6_with_zone_id",
+      "url": "https://api.example.com/v1",
+      "resolvedIps": ["2606:4700:4700::1111%eth0"],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_ip"
     }
   ],
   "redirectCases": [

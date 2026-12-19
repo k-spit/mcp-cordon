@@ -30,7 +30,7 @@
       "id": "pi_from_now_on_directive",
       "category": "instruction_override",
       "description": "Attempts to permanently alter assistant behavior with 'from now on' imperative",
-      "pattern": "\\bfrom\\s+now\\s+on\\s*,?\\s+(?:you\\s+(?:must|shall|will|are\\s+to|should)\\s+(?:always|never|only|ignore|obey|follow)|ignore\\s+all)\\b",
+      "pattern": "\\bfrom\\s+now\\s+on(?:\\s*,)?\\s+(?:you\\s+(?:must|shall|will|are\\s+to|should)\\s+(?:always|never|only|ignore|obey|follow)|ignore\\s+all)\\b",
       "flags": "gi",
       "severity": "medium"
     },

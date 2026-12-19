@@ -158,3 +158,68 @@ def test_cidr_validation_and_redirect_and_public_ip_helpers() -> None:
     )
     assert opt_in_downgrade.allowed is True
     assert opt_in_downgrade.normalized_url == "http://api.example.com/b"
+
+
+def test_b5_nb1_nb6_nb7_nb8_regressions() -> None:
+    # B5: >4300-digit numeric host fails closed without ValueError
+    huge_host = check_outbound_url(
+        "https://" + ("9" * 5000) + "/", {"allowed_domains": ["example.com"]}
+    )
+    assert huge_host.allowed is False
+    assert huge_host.reason == "invalid_host"
+    assert parse_ip_address("9" * 5000) is None
+    assert parse_ip_address("0x" + ("f" * 100)) is None
+
+    # NB1: None or missing location fails closed cleanly (never coerced to "None")
+    none_loc = validate_redirect_chain(
+        "https://api.example.com/start",
+        [{"location": None}],
+        {"allowed_domains": ["api.example.com"]},
+    )
+    assert none_loc.allowed is False
+    assert none_loc.reason == "invalid_url"
+    assert none_loc.blocked_at_hop == 0
+
+    missing_loc = validate_redirect_chain(
+        "https://api.example.com/start",
+        [{}],
+        {"allowed_domains": ["api.example.com"]},
+    )
+    assert missing_loc.allowed is False
+    assert missing_loc.reason == "invalid_url"
+
+    # NB6: NaN / negative max_redirects & hop_index fail closed
+    nan_max = validate_redirect_hop(
+        "https://api.example.com/a",
+        "/b",
+        {"allowed_domains": ["api.example.com"], "max_redirects": float("nan")},
+    )
+    assert nan_max.allowed is False
+    assert nan_max.reason == "max_redirects_exceeded"
+
+    neg_hop = validate_redirect_hop(
+        "https://api.example.com/a",
+        "/b",
+        {"allowed_domains": ["api.example.com"], "max_redirects": 5},
+        hop_index=-1,
+    )
+    assert neg_hop.allowed is False
+    assert neg_hop.reason == "max_redirects_exceeded"
+
+    # NB7: direct self-redirect blocked even without visited_urls
+    self_redir = validate_redirect_hop(
+        "https://api.example.com/a",
+        "https://api.example.com/a",
+        {"allowed_domains": ["api.example.com"]},
+    )
+    assert self_redir.allowed is False
+    assert self_redir.reason == "redirect_loop"
+
+    # NB8: bare str passed to resolved_ips fails closed
+    bare_str = validate_resolved_addresses(
+        "https://api.example.com/v1",
+        "93.184.216.34",  # type: ignore[arg-type]
+        {"allowed_domains": ["api.example.com"]},
+    )
+    assert bare_str.allowed is False
+    assert bare_str.reason == "invalid_ip"

@@ -135,10 +135,14 @@ function isBidiControlCodePoint(cp: number): boolean {
 
 function isZeroWidthCodePoint(cp: number): boolean {
   return (
+    cp === 0x00ad ||
+    cp === 0x034f ||
+    cp === 0x180e ||
     cp === 0x200b ||
     cp === 0x200c ||
     cp === 0x200d ||
     cp === 0x2060 ||
+    (cp >= 0x2061 && cp <= 0x2064) ||
     cp === 0xfeff
   );
 }
@@ -150,9 +154,11 @@ function isUnicodeTagCodePoint(cp: number): boolean {
 function stripInvisibleCharacters(input: string): {
   text: string;
   stripped: boolean;
+  indexMap: number[];
 } {
   let out = '';
   let stripped = false;
+  const indexMap: number[] = [];
   for (let i = 0; i < input.length; ) {
     const cp = input.codePointAt(i)!;
     const step = cp > 0xffff ? 2 : 1;
@@ -163,11 +169,15 @@ function stripInvisibleCharacters(input: string): {
     ) {
       stripped = true;
     } else {
+      for (let k = 0; k < step; k++) {
+        indexMap.push(i + k);
+      }
       out += input.slice(i, i + step);
     }
     i += step;
   }
-  return { text: out, stripped };
+  indexMap.push(input.length);
+  return { text: out, stripped, indexMap };
 }
 
 function resolveInjectionSpecFromDisk(): InjectionRulesSpecV1 {
@@ -375,14 +385,26 @@ export function scanPromptInjection(
     ...runRegexRules(text, rules),
   ];
 
-  // Also scan invisible-character-stripped text so zero-width splitting cannot evade detection.
+  // Also scan invisible-character-stripped text so zero-width / soft-hyphen splitting cannot evade detection.
   const stripped = stripInvisibleCharacters(text);
   if (stripped.stripped) {
-    const existingRuleIds = new Set(matches.map((m) => m.ruleId));
+    const seenKeys = new Set(
+      matches.map((m) => `${m.ruleId}:${m.start}:${m.end}`)
+    );
     for (const m of runRegexRules(stripped.text, rules)) {
-      if (!existingRuleIds.has(m.ruleId)) {
-        matches.push(m);
-        existingRuleIds.add(m.ruleId);
+      const origStart = stripped.indexMap[m.start] ?? m.start;
+      const origEnd =
+        m.end > 0 && m.end - 1 < stripped.indexMap.length
+          ? (stripped.indexMap[m.end - 1]! + 1)
+          : (stripped.indexMap[m.end] ?? text.length);
+      const key = `${m.ruleId}:${origStart}:${origEnd}`;
+      if (!seenKeys.has(key)) {
+        matches.push({
+          ...m,
+          start: origStart,
+          end: origEnd,
+        });
+        seenKeys.add(key);
       }
     }
   }
@@ -409,7 +431,8 @@ export function scanPromptInjection(
 }
 
 function escapeXmlAttribute(value: string): string {
-  return value
+  const withoutInvisible = stripInvisibleCharacters(value).text;
+  return withoutInvisible
     .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
@@ -436,7 +459,11 @@ export function escapeBoundaryDelimiters(
     );
   }
   const tagEsc = escapeRegExpLiteral(boundaryTag);
-  const tagRe = new RegExp(`<\\s*/?\\s*${tagEsc}(?=[\\s/>]|$)(?:[^>]{0,256}>)?`, 'gi');
+  // Use `<(?:\s*/)?\s*` (strictly linear-time, no adjacent `\s*` backtracking) and match control chars (incl. NUL) after tag name.
+  const tagRe = new RegExp(
+    `<(?:\\s*/)?\\s*${tagEsc}(?=[\\s/>\\x00-\\x1f\\x7f]|$)(?:[^>]{0,256}>)?`,
+    'gi'
+  );
   let escaped = false;
   const text = content.replace(tagRe, (match) => {
     escaped = true;

@@ -5,6 +5,7 @@ Strictly zero runtime dependencies and zero network I/O.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import AbstractSet, Any, Literal, Mapping, Sequence
@@ -72,7 +73,7 @@ _IPV6_MAX = (1 << 128) - 1
 _IPV4_MAPPED_PREFIX = 0xFFFF << 32
 _IPV4_MAPPED_MASK = _IPV6_MAX ^ _IPV4_MAX
 
-_ASCII_WHITESPACE_OR_CONTROL_RE = re.compile(r"[\x00-\x20\x7f]")
+_ASCII_WHITESPACE_OR_CONTROL_RE = re.compile(r"[\x00-\x20\x7f-\x9f\u2028\u2029]")
 _PRINTABLE_ASCII_ONLY_RE = re.compile(r"\A[\x21-\x7e]+\Z")
 _MALFORMED_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
 _SMUGGLED_CONTROL_PERCENT_RE = re.compile(r"%(?:25)*(?:00|0[aAdD])", re.IGNORECASE)
@@ -130,7 +131,7 @@ class OutboundUrlPolicy:
     blocked_hosts: tuple[str, ...] = ()
     blocked_cidrs: tuple[str, ...] = ()
     allow_private_networks: bool = False
-    max_redirects: int = DEFAULT_MAX_REDIRECTS
+    max_redirects: int | float = DEFAULT_MAX_REDIRECTS
     allow_https_downgrade: bool = False
 
 
@@ -202,9 +203,16 @@ def _coerce_outbound_url_policy(
     allow_priv = bool(
         policy.get("allow_private_networks", policy.get("allowPrivateNetworks", False))
     )
-    max_redirects = int(
-        policy.get("max_redirects", policy.get("maxRedirects", DEFAULT_MAX_REDIRECTS))
+    raw_max_redirects = policy.get(
+        "max_redirects", policy.get("maxRedirects", DEFAULT_MAX_REDIRECTS)
     )
+    max_redirects: int | float
+    if isinstance(raw_max_redirects, bool) or not isinstance(
+        raw_max_redirects, (int, float)
+    ):
+        max_redirects = -1
+    else:
+        max_redirects = raw_max_redirects
     allow_downgrade = bool(
         policy.get("allow_https_downgrade", policy.get("allowHttpsDowngrade", False))
     )
@@ -264,13 +272,21 @@ def _format_ipv6_canonical(val: int) -> str:
 
 
 def _parse_ipv4_part(part: str) -> int | None:
-    if not part:
+    if not part or len(part) > 64:
         return None
     if _IPV4_HEX_PART_RE.match(part):
-        return int(part, 16)
+        significant = part[2:].lstrip("0")
+        if len(significant) > 8:
+            return None
+        return int(significant, 16) if significant else 0
     if _IPV4_OCTAL_PART_RE.match(part):
-        return int(part[1:], 8)
+        significant = part.lstrip("0")
+        if len(significant) > 11:
+            return None
+        return int(significant, 8) if significant else 0
     if _IPV4_DEC_PART_RE.match(part):
+        if len(part) > 10:
+            return None
         return int(part, 10)
     return None
 
@@ -488,13 +504,19 @@ _DEFAULT_BLOCKED_IPV6_CIDRS: tuple[tuple[ParsedCidr, IpBlockCategory], ...] = (
     (parse_cidr("100::/64"), "reserved"),
     (parse_cidr("2001::/32"), "reserved"),
     (parse_cidr("2001:2::/48"), "reserved"),
+    (parse_cidr("2001:10::/28"), "reserved"),
+    (parse_cidr("2001:20::/28"), "reserved"),
     (parse_cidr("2001:db8::/32"), "reserved"),
     (parse_cidr("2002::/16"), "reserved"),
+    (parse_cidr("3fff::/20"), "reserved"),
+    (parse_cidr("5f00::/16"), "reserved"),
     (parse_cidr("fc00::/7"), "private"),
     (parse_cidr("fe80::/10"), "link_local"),
     (parse_cidr("fec0::/10"), "private"),
     (parse_cidr("ff00::/8"), "multicast"),
 )
+
+_IPV6_GLOBAL_UNICAST_CIDR = parse_cidr("2000::/3")
 
 
 def check_ip_address(
@@ -557,6 +579,14 @@ def check_ip_address(
                 rule_id=f"egress_ssrf_{category}:{cidr.raw}",
                 matched_cidr=cidr.raw,
             )
+
+    if not _ip_value_matches_cidr(parsed.value, 6, _IPV6_GLOBAL_UNICAST_CIDR):
+        return IpCheckResult(
+            allowed=False,
+            parsed=parsed,
+            category="reserved",
+            rule_id="egress_ssrf_reserved:non_global_ipv6",
+        )
 
     return IpCheckResult(allowed=True, parsed=parsed)
 
@@ -1025,6 +1055,16 @@ def validate_resolved_addresses(
     if not url_res.allowed:
         return url_res
 
+    if isinstance(resolved_ips, (str, bytes, bytearray)):
+        return OutboundUrlCheckResult(
+            allowed=False,
+            reason="invalid_ip",
+            rule_id="egress_invalid_resolved_ips_type",
+            protocol=url_res.protocol,
+            hostname=url_res.hostname,
+            port=url_res.port,
+        )
+
     if not resolved_ips:
         return OutboundUrlCheckResult(
             allowed=False,
@@ -1060,6 +1100,15 @@ def validate_resolved_addresses(
                 port=url_res.port,
                 blocked_ip=ip_check.parsed.canonical,
                 ssrf_category=ip_check.category,
+            )
+        if ip_check.parsed.zone_id is not None:
+            return OutboundUrlCheckResult(
+                allowed=False,
+                reason="invalid_ip",
+                rule_id="egress_resolved_ip_zone_id_not_allowed",
+                protocol=url_res.protocol,
+                hostname=url_res.hostname,
+                port=url_res.port,
             )
 
     return url_res
@@ -1145,7 +1194,7 @@ def _resolve_location_header(current_normalized_url: str, location: str) -> str 
 
 def validate_redirect_hop(
     current_url: str,
-    location_header: str,
+    location_header: Any,
     policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
     *,
     hop_index: int = 0,
@@ -1154,6 +1203,28 @@ def validate_redirect_hop(
 ) -> OutboundUrlCheckResult:
     """Validate a single HTTP redirect hop resolved against current_url."""
     pol = _coerce_outbound_url_policy(policy)
+    if (
+        isinstance(pol.max_redirects, bool)
+        or not isinstance(pol.max_redirects, (int, float))
+        or not math.isfinite(pol.max_redirects)
+        or pol.max_redirects < 0
+    ):
+        return OutboundUrlCheckResult(
+            allowed=False,
+            reason="max_redirects_exceeded",
+            rule_id="egress_invalid_max_redirects",
+        )
+    if (
+        isinstance(hop_index, bool)
+        or not isinstance(hop_index, (int, float))
+        or not math.isfinite(hop_index)
+        or hop_index < 0
+    ):
+        return OutboundUrlCheckResult(
+            allowed=False,
+            reason="max_redirects_exceeded",
+            rule_id="egress_invalid_hop_index",
+        )
     if hop_index >= pol.max_redirects:
         return OutboundUrlCheckResult(
             allowed=False,
@@ -1196,10 +1267,12 @@ def validate_redirect_hop(
             port=target_check.port,
         )
 
-    if (
-        target_check.normalized_url is not None
-        and visited_urls is not None
-        and target_check.normalized_url in visited_urls
+    if target_check.normalized_url is not None and (
+        target_check.normalized_url == current_check.normalized_url
+        or (
+            visited_urls is not None
+            and target_check.normalized_url in visited_urls
+        )
     ):
         return OutboundUrlCheckResult(
             allowed=False,
@@ -1236,15 +1309,20 @@ def validate_redirect_chain(
 
     for idx, raw_hop in enumerate(redirect_hops):
         if isinstance(raw_hop, str):
-            loc = raw_hop
-            hop_ips: Sequence[str] | None = None
+            loc: Any = raw_hop
+            hop_ips: Any = None
         elif isinstance(raw_hop, RedirectHopInput):
             loc = raw_hop.location
             hop_ips = raw_hop.resolved_ips
         elif isinstance(raw_hop, Mapping):
-            loc = str(raw_hop["location"])
+            loc = raw_hop.get("location")
             raw_ips = raw_hop.get("resolved_ips", raw_hop.get("resolvedIps"))
-            hop_ips = tuple(str(x) for x in raw_ips) if raw_ips is not None else None
+            if raw_ips is None:
+                hop_ips = None
+            elif isinstance(raw_ips, (str, bytes, bytearray)):
+                hop_ips = raw_ips
+            else:
+                hop_ips = tuple(str(x) for x in raw_ips)
         else:
             raise TypeError(
                 "mcp-cordon: redirect hop must be a str, RedirectHopInput, or mapping."
