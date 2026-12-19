@@ -1,4 +1,9 @@
 import {
+  buildLaneCheckInputFromMcp,
+  checkLaneIsolation,
+  resolveRequestSink,
+} from './lanes.js';
+import {
   checkPath,
   hasActivePathPolicy,
   inspectValuePaths,
@@ -75,6 +80,18 @@ const PROTOCOL_EXEMPT_SIZE_METHODS = new Set([
   'resources/list',
   'resources/templates/list',
   'prompts/list',
+]);
+
+const PROTOCOL_EXEMPT_LANE_METHODS = new Set([
+  'initialize',
+  'notifications/initialized',
+  'ping',
+  'tools/list',
+  'resources/list',
+  'resources/templates/list',
+  'prompts/list',
+  'notifications/cancelled',
+  'logging/setLevel',
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,7 +171,8 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
 
   function blockInbound(
     message: JsonRpcMessageLike,
-    ruleId: string
+    ruleId: string,
+    data?: unknown
   ): InboundDecision {
     if (hasValidRequestId(message.id)) {
       return {
@@ -162,11 +180,58 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         errorResponse: {
           jsonrpc: '2.0',
           id: message.id,
-          error: createBlockedJsonRpcError(ruleId),
+          error: createBlockedJsonRpcError(ruleId, data),
         },
       };
     }
     return { action: 'drop' };
+  }
+
+  function enforceInboundLaneIsolation(
+    msg: JsonRpcMessageLike,
+    method: string,
+    toolName: string | undefined,
+    params: Record<string, unknown> | undefined
+  ): InboundDecision | undefined {
+    const lanePolicy = options?.lanes;
+    if (!lanePolicy || PROTOCOL_EXEMPT_LANE_METHODS.has(method)) {
+      return undefined;
+    }
+
+    const resolvedSink = resolveRequestSink(lanePolicy, { method, toolName, params });
+    if (
+      resolvedSink === undefined &&
+      (lanePolicy.toolSinkMap !== undefined || lanePolicy.resolveSink !== undefined) &&
+      lanePolicy.sink === undefined &&
+      lanePolicy.policyFilePath === undefined
+    ) {
+      // Dynamic/per-tool sink mapping did not map this request to a sink.
+      return undefined;
+    }
+
+    const laneInput = buildLaneCheckInputFromMcp(resolvedSink, method, params);
+    const laneRes = checkLaneIsolation(laneInput, lanePolicy);
+    if (!laneRes.allowed) {
+      const ruleId = laneRes.code ?? 'LANE_ISOLATION_DENIED';
+      emitViolation(options, {
+        ruleId,
+        category: 'lane',
+        direction: 'inbound',
+        action: 'blocked',
+        method,
+        toolName,
+        matchCount: 1,
+      });
+      return blockInbound(msg, ruleId, {
+        allowed: false,
+        code: ruleId,
+        reason: laneRes.reason,
+        sink: laneRes.sink,
+        ...(laneRes.matchedPath ? { matchedPath: laneRes.matchedPath } : {}),
+      });
+    }
+
+    return undefined;
   }
 
   function inspectSingleInbound(message: unknown): InboundDecision {
@@ -190,6 +255,31 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
 
     const msg = message as JsonRpcMessageLike;
     if (typeof msg.method !== 'string') {
+      // B8: Enforce fail-closed repo-lane isolation on inbound method-less JSON-RPC responses
+      // (e.g., client replies to server-initiated sampling/createMessage or elicitation/create)
+      // before forwarding any payload to a restricted sink.
+      if (options?.lanes) {
+        const responseParams: Record<string, unknown> = {};
+        if ('result' in msg && msg.result !== undefined) {
+          responseParams.result = msg.result;
+        }
+        if ('error' in msg && msg.error !== undefined) {
+          responseParams.error = msg.error;
+        }
+        if ('params' in msg && msg.params !== undefined) {
+          responseParams.params = msg.params;
+        }
+        const laneDecision = enforceInboundLaneIsolation(
+          msg,
+          'jsonrpc/response',
+          undefined,
+          responseParams
+        );
+        if (laneDecision) {
+          return { action: 'drop' };
+        }
+      }
+
       if (!secretOptions) {
         return { action: 'forward', message: msg };
       }
@@ -267,6 +357,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         : undefined;
     const toolName =
       rawToolName !== undefined && rawToolName.length > 0 ? rawToolName : undefined;
+    let laneChecked = false;
 
     // 1. tools/call enforcement
     if (method === 'tools/call') {
@@ -304,6 +395,13 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       }
 
       const args = params?.arguments;
+
+      // 1a. Fail-closed repo-lane & sink isolation check (before forwarding / handler execution)
+      laneChecked = true;
+      const laneDecision = enforceInboundLaneIsolation(msg, method, toolName, params);
+      if (laneDecision) {
+        return laneDecision;
+      }
 
       // 1b. Path confinement & excluded project checks on arguments
       if (pathPolicyActive && args !== undefined) {
@@ -373,6 +471,12 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       params &&
       typeof params.uri === 'string'
     ) {
+      laneChecked = true;
+      const laneDecision = enforceInboundLaneIsolation(msg, method, undefined, params);
+      if (laneDecision) {
+        return laneDecision;
+      }
+
       if (pathPolicyActive) {
         const check = checkPath(params.uri, pathOptions);
         if (!check.allowed) {
@@ -427,6 +531,12 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
 
     // 3. prompts/get argument enforcement
     if (method === 'prompts/get' && params && params.arguments !== undefined) {
+      laneChecked = true;
+      const laneDecision = enforceInboundLaneIsolation(msg, method, undefined, params);
+      if (laneDecision) {
+        return laneDecision;
+      }
+
       const promptArgs = params.arguments;
       if (pathPolicyActive) {
         const pathFindings = inspectValuePaths(promptArgs, pathOptions);
@@ -478,6 +588,15 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             method,
           });
         }
+      }
+    }
+
+    // 4. Fail-closed repo-lane isolation for any other non-exempt inbound method
+    // (including prompts/get without arguments, resources/read without uri, completion/complete, etc.)
+    if (!laneChecked) {
+      const laneDecision = enforceInboundLaneIsolation(msg, method, toolName, params);
+      if (laneDecision) {
+        return laneDecision;
       }
     }
 

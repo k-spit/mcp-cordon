@@ -21,6 +21,7 @@ MCP servers routinely read local files, query APIs, and return rich text or erro
 - **Symlink-safe path confinement** (`fs.realpathSync` + dangling-symlink & nearest-ancestor resolution), null-byte rejection, default sensitive dotfile deny globs (`.env`, `.ssh`, `.aws`, `.gnupg`, `.git/config`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`), and **segment-exact `excludeProjects`** (`corp` blocks `work/corp/notes.md` and `corp.md` without ever false-positiving on `memory/incorporate.md`).
 - **Tool allow/deny globs & payload size caps** (`deny` always beats `allow`, plus UTF-8-safe `maxResponseBytes` truncation or `-32001` blocking).
 - **Outbound network, SSRF, download & untrusted-content guardrails**: deny-by-default outbound URL/protocol/port allowlists, full IPv4/IPv6 SSRF blocking (including decimal/hex/octal/short IPv4 and IPv4-mapped IPv6), injectable DNS-resolution & redirect-chain re-validation, magic-byte download inspection (`autoExecute: false`), and structured untrusted-data envelopes with boundary escaping & ReDoS-safe prompt-injection scanning (`spec/injection-rules.v1.json`).
+- **Fail-closed repo-lane & sink isolation**: config-driven path/lane enforcement (`lanes` in `GuardOptions`, `checkLaneIsolation`, `createLaneGuard`, and `mcp-cordon check-lane`) with symlink-safe canonicalization, immutable deny-root precedence (`deniedLaneRoots` / `MCP_CORDON_DENY_ROOTS`) over external `stack.yaml` inventories, and zero payload egress on denial.
 - **Zero-secret telemetry**: `ViolationEvent` callbacks report rule IDs, categories, directions, field paths, and match counts — **never** the raw secret.
 - **Zero runtime dependencies**: `"dependencies": {}`, ships dual ESM + CJS + `.d.ts` + standalone CLI binary with the ruleset bundled in.
 
@@ -142,6 +143,50 @@ const envelope = wrapUntrustedContent(fetchedText, {
 // envelope.framedText escapes fake </untrusted_data> closing tags; envelope.injectionScan flags risks
 ```
 
+### 5. Fail-Closed Repo-Lane & Sink Isolation
+
+Enforce hard runtime isolation between repository lanes (e.g. `work` vs. `personal`) and restricted target sinks before any payload egress occurs:
+
+```ts
+import { checkLaneIsolation, createLaneGuard, guardTransport } from 'mcp-cordon';
+
+const lanePolicy = {
+  sink: 'restricted-sink',
+  restrictedSinks: ['restricted-sink', 'memory-vault'],
+  deniedLanes: ['work'],
+  deniedLaneRoots: ['/workspace/work'], // immutable: always overrides stack.yaml
+  stackConfigPath: '/etc/mcp-cordon/stack.yaml',
+};
+
+// Direct evaluation (returns { allowed, code, reason, sink, matchedPath })
+const decision = checkLaneIsolation(
+  { sink: 'restricted-sink', cwd: '/workspace/work/secret-app' },
+  lanePolicy
+);
+// decision.allowed === false, decision.code === 'LANE_ISOLATION_DENIED'
+
+// Wrap an MCP transport or upstream handler (0 calls on denial)
+const transport = guardTransport(rawTransport, { lanes: lanePolicy });
+const guard = createLaneGuard(lanePolicy);
+const safeDispatch = guard.wrapSinkHandler('restricted-sink', upstreamHandler);
+```
+
+Enforce the same policy from shell hooks or external orchestrators via `mcp-cordon check-lane`:
+
+```bash
+# Exits 0 ONLY on explicit ALLOW; exits 3 with structured JSON on DENY
+# (LANE_ISOLATION_DENIED | LANE_UNRESOLVED_FAIL_CLOSED | LANE_POLICY_INVALID_FAIL_CLOSED)
+npx mcp-cordon check-lane \
+  --sink restricted-sink \
+  --cwd /workspace/personal/hobby-app \
+  --policy ./lane-policy.json \
+  --stack-yaml ./stack.yaml \
+  --payload-file - \
+  --json
+```
+
+Immutable environment variables (`MCP_CORDON_DENY_ROOTS`, `MCP_CORDON_DENY_LANES`, `MCP_CORDON_RESTRICTED_SINKS`, `MCP_CORDON_LANE_POLICY_FILE`, `MCP_CORDON_STACK_CONFIG`) always take precedence over `stack.yaml`. Missing, unreadable, or malformed config files fail closed with `LANE_POLICY_INVALID_FAIL_CLOSED`.
+
 ---
 
 ## Examples
@@ -212,6 +257,9 @@ interface GuardOptions {
     maxResponseBytes?: number;               // UTF-8 byte cap on outbound tool/resource results
     onOversize?: 'truncate' | 'block';       // default: 'truncate'
   };
+
+  /** Fail-closed repo-lane & sink isolation policy. */
+  lanes?: LaneIsolationPolicyOptions;
 
   /** Zero-secret telemetry callback invoked on every finding or enforcement action. */
   onViolation?: (event: ViolationEvent) => void;

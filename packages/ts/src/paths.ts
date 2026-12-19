@@ -1,5 +1,5 @@
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, normalize, posix as posixPath, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, normalize, parse, posix as posixPath, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type PathDenyReason =
@@ -277,109 +277,107 @@ function decodeUriRepeatedly(input: string): string {
   return current;
 }
 
+function splitPathRootAndSegments(inputPath: string): {
+  root: string;
+  segments: string[];
+} {
+  const { root } = parse(inputPath);
+  const remainder = root ? inputPath.slice(root.length) : inputPath;
+  const splitRe = sep === '\\' ? /[\\/]+/ : /\/+/;
+  const segments = remainder.split(splitRe).filter((s) => s.length > 0);
+  return { root, segments };
+}
+
 /**
- * Resolves a path following symlinks safely, even when the final target
+ * Resolves a path following symlinks component-by-component BEFORE collapsing `..`,
+ * matching POSIX `open(2)` / `realpath(3)` semantics even when the final target
  * (or intermediate directories) does not yet exist on disk, and also follows
- * dangling symlinks so they cannot bypass root confinement.
+ * dangling symlinks so neither `symlink/..` nor dangling symlinks can bypass confinement.
  * Throws `SymlinkLoopError` if a symlink loop or depth limit is exceeded.
  */
 export function resolvePathSymlinkSafe(
   targetPath: string,
   baseDir: string = process.cwd()
 ): string {
-  let current = isAbsolute(targetPath)
-    ? normalize(targetPath)
-    : resolve(baseDir, targetPath);
+  let resolved: string;
+  const queue: string[] = [];
 
-  for (let depth = 0; depth < MAX_SYMLINK_DEPTH; depth++) {
+  if (isAbsolute(targetPath)) {
+    const parts = splitPathRootAndSegments(targetPath);
+    resolved = parts.root || sep;
+    queue.push(...parts.segments);
+  } else {
+    const absBase = isAbsolute(baseDir) ? baseDir : resolve(baseDir);
+    const baseParts = splitPathRootAndSegments(absBase);
+    const targetParts = splitPathRootAndSegments(targetPath);
+    resolved = baseParts.root || sep;
+    queue.push(...baseParts.segments, ...targetParts.segments);
+  }
+
+  let symlinkCount = 0;
+  let steps = 0;
+  const maxSteps = 4096;
+
+  while (queue.length > 0) {
+    steps++;
+    if (steps > maxSteps) {
+      throw new SymlinkLoopError();
+    }
+
+    const seg = queue.shift()!;
+    if (seg === '' || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      resolved = dirname(resolved);
+      continue;
+    }
+
+    const candidate = resolved.endsWith(sep)
+      ? `${resolved}${seg}`
+      : `${resolved}${sep}${seg}`;
+
+    let statResult: ReturnType<typeof lstatSync> | undefined;
     try {
-      return realpathSync(current);
+      statResult = lstatSync(candidate);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
         throw new SymlinkLoopError();
       }
-      // Walk up until we find an existing path or symlink.
+      statResult = undefined;
     }
 
-    const trailing: string[] = [];
-    let probe = current;
-    let followedDanglingSymlink = false;
+    if (statResult?.isSymbolicLink()) {
+      symlinkCount++;
+      if (symlinkCount > MAX_SYMLINK_DEPTH) {
+        throw new SymlinkLoopError();
+      }
+      const linkTarget = readlinkSync(candidate);
+      const linkParts = splitPathRootAndSegments(linkTarget);
+      if (isAbsolute(linkTarget)) {
+        resolved = linkParts.root || sep;
+      }
+      if (linkParts.segments.length > 0) {
+        queue.unshift(...linkParts.segments);
+      }
+      continue;
+    }
 
-    while (true) {
-      let statResult: ReturnType<typeof lstatSync> | undefined;
+    if (statResult) {
       try {
-        statResult = lstatSync(probe);
+        resolved = realpathSync.native(candidate);
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
           throw new SymlinkLoopError();
         }
-        statResult = undefined;
+        resolved = candidate;
       }
-
-      if (statResult) {
-        if (statResult.isSymbolicLink()) {
-          // Canonicalize parent directory first so relative `../` targets cannot cancel symlinked dirs.
-          const linkTarget = readlinkSync(probe);
-          let resolvedLink: string;
-          if (isAbsolute(linkTarget)) {
-            resolvedLink = normalize(linkTarget);
-          } else {
-            let realParent: string;
-            try {
-              realParent = realpathSync(dirname(probe));
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
-                throw new SymlinkLoopError();
-              }
-              throw err;
-            }
-            resolvedLink = resolve(realParent, linkTarget);
-          }
-          current =
-            trailing.length > 0
-              ? resolve(resolvedLink, ...trailing.reverse())
-              : resolvedLink;
-          followedDanglingSymlink = true;
-          break;
-        }
-
-        // Existing non-symlink ancestor: canonicalize it and re-attach trailing segments.
-        let realAncestor: string;
-        try {
-          realAncestor = realpathSync(probe);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
-            throw new SymlinkLoopError();
-          }
-          throw err;
-        }
-        return trailing.length > 0
-          ? resolve(realAncestor, ...trailing.reverse())
-          : realAncestor;
-      }
-
-      const parent = dirname(probe);
-      if (parent === probe) {
-        // Reached filesystem root without finding an existing entry.
-        return trailing.length > 0
-          ? resolve(probe, ...trailing.reverse())
-          : probe;
-      }
-
-      const baseName = probe.slice(
-        parent.endsWith(sep) ? parent.length : parent.length + 1
-      );
-      trailing.push(baseName);
-      probe = parent;
-    }
-
-    if (!followedDanglingSymlink) {
-      break;
+    } else {
+      resolved = candidate;
     }
   }
 
-  // Symlink loop or chain exceeded MAX_SYMLINK_DEPTH: fail closed.
-  throw new SymlinkLoopError();
+  return resolved;
 }
 
 function isInsideRoot(candidatePath: string, rootPath: string): boolean {

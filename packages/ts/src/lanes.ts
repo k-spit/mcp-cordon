@@ -1,0 +1,2235 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { resolvePathSymlinkSafe, SymlinkLoopError } from './paths.js';
+import { MCP_CORDON_BLOCKED_CODE, toolGlobToRegExp } from './policy.js';
+import { redactText } from './secrets.js';
+import { parseJsonStrict, parseYamlStrict, YamlParseError } from './yaml.js';
+
+export const MCP_CORDON_LANE_DENIED_EXIT_CODE = 3;
+
+export type LaneDenyCode =
+  | 'LANE_POLICY_INVALID_FAIL_CLOSED'
+  | 'LANE_ISOLATION_DENIED'
+  | 'LANE_UNRESOLVED_FAIL_CLOSED';
+
+export interface LaneIsolationPolicyOptions {
+  /**
+   * Default target sink identifier (e.g. 'restricted-sink', 'memory-vault', 'external-llm').
+   * Used by middleware (`guardTransport`, `guardTool`, `mcp-cordon wrap`) and as fallback in `checkLaneIsolation`.
+   */
+  sink?: string;
+
+  /**
+   * Sink identifiers subject to fail-closed repo-lane isolation (case-insensitive exact or `*`/`?` glob match).
+   * Merged with `policyFilePath` and `MCP_CORDON_RESTRICTED_SINKS` when `useEnv !== false`.
+   * When omitted across all immutable config sources, any checked sink is treated as restricted (fail-closed).
+   * An explicit empty array (`[]`) fails closed (`LANE_POLICY_INVALID_FAIL_CLOSED`).
+   */
+  restrictedSinks?: string[];
+
+  /**
+   * Immutable path prefixes/roots ALWAYS denied for restricted sinks.
+   * Always takes precedence over `allowedLaneRoots` and any `stackConfigPath` entries.
+   * Merged with `policyFilePath` and `MCP_CORDON_DENY_ROOTS` when `useEnv !== false`.
+   */
+  deniedLaneRoots?: string[];
+
+  /**
+   * Immutable lane names ALWAYS denied for restricted sinks (e.g. ['work']).
+   * Always takes precedence over `allowedLanes` and `stackConfigPath`.
+   * Merged with `policyFilePath` and `MCP_CORDON_DENY_LANES` when `useEnv !== false`.
+   */
+  deniedLanes?: string[];
+
+  /**
+   * Explicitly permitted directory roots for restricted sinks (never overrides `deniedLaneRoots`).
+   */
+  allowedLaneRoots?: string[];
+
+  /**
+   * Explicitly permitted lane names (filters lanes loaded from `stackConfigPath` and validates explicit `lane` context).
+   */
+  allowedLanes?: string[];
+
+  /**
+   * Optional path to a dedicated immutable policy JSON or YAML file.
+   * Missing, unreadable, malformed, or schema-invalid files fail closed (`LANE_POLICY_INVALID_FAIL_CLOSED`).
+   */
+  policyFilePath?: string;
+
+  /**
+   * Optional path to an external lane/repo inventory file (e.g. `stack.yaml` or JSON/YAML).
+   * Missing, unreadable, malformed, or schema-invalid files fail closed (`LANE_POLICY_INVALID_FAIL_CLOSED`).
+   * Immutable `deniedLaneRoots`, `deniedLanes`, `restrictedSinks`, and `allowedLanes` always override `stackConfigPath`.
+   */
+  stackConfigPath?: string;
+
+  /**
+   * Require at least one verifiable path (or explicit allowed lane with no conflicting paths)
+   * when targeting a restricted sink. Defaults to `true` (strict fail-closed).
+   */
+  requireContext?: boolean;
+
+  /**
+   * Whether to read environment variables (`MCP_CORDON_DENY_ROOTS`, `MCP_CORDON_DENY_LANES`,
+   * `MCP_CORDON_RESTRICTED_SINKS`, `MCP_CORDON_LANE_POLICY_FILE`, `MCP_CORDON_STACK_CONFIG`).
+   * Defaults to `true`.
+   */
+  useEnv?: boolean;
+
+  /**
+   * Optional explicit environment map (defaults to `process.env`).
+   */
+  env?: Record<string, string | undefined>;
+
+  /**
+   * Explicit absolute base directory used to anchor relative `cwd`/`repoPath`/`paths`
+   * (never falls back to `process.cwd()` for request paths) and relative paths inside config files.
+   */
+  baseDir?: string;
+
+  /**
+   * Home directory used for `~/` expansion (defaults to `os.homedir()`).
+   */
+  homeDir?: string;
+
+  /**
+   * Whether `deniedRoots` matching is case-insensitive.
+   * Defaults to `true` on `darwin`/`win32` and `false` on case-sensitive POSIX platforms.
+   */
+  caseInsensitivePaths?: boolean;
+
+  /**
+   * Maximum recursion depth when inspecting structured payloads. Defaults to 64 (fails closed if exceeded).
+   */
+  maxDepth?: number;
+
+  /**
+   * Optional map of tool name / glob pattern to target sink identifier for multi-sink MCP servers.
+   */
+  toolSinkMap?: Record<string, string>;
+
+  /**
+   * Optional callback to resolve the target sink dynamically per MCP request.
+   */
+  resolveSink?: (context: {
+    method: string;
+    toolName?: string;
+    params?: Record<string, unknown>;
+  }) => string | undefined;
+}
+
+export interface LaneCheckInput {
+  /** Target sink identifier (falls back to `policy.sink` or policy file `sink`). */
+  sink?: string;
+  /** Explicit working directory context. */
+  cwd?: string;
+  /** Explicit repository root path context. */
+  repoPath?: string;
+  /** Optional explicit lane label (validated against deniedLanes/allowedLanes; never bypasses path checks). */
+  lane?: string;
+  /** Explicit paths to evaluate. */
+  paths?: string[];
+  /** Structured tool arguments, JSON object, array, or text payload to inspect for embedded paths. */
+  payload?: unknown;
+}
+
+export interface LaneCheckResult {
+  allowed: boolean;
+  code?: LaneDenyCode;
+  reason?: string;
+  sink: string;
+  restrictedSink: boolean;
+  resolvedLane?: string;
+  matchedPath?: string;
+  evaluatedPaths?: string[];
+}
+
+export class LaneIsolationError extends Error {
+  public readonly allowed = false as const;
+  public readonly code: LaneDenyCode;
+  public readonly rpcCode: number = MCP_CORDON_BLOCKED_CODE;
+  public readonly reason: string;
+  public readonly sink: string;
+  public readonly matchedPath?: string;
+  public readonly result: LaneCheckResult;
+
+  constructor(result: LaneCheckResult) {
+    const code: LaneDenyCode = result.code ?? 'LANE_ISOLATION_DENIED';
+    const reason = result.reason ?? 'Blocked by fail-closed repo-lane isolation policy';
+    super(`Blocked by mcp-cordon lane isolation (${code}): ${reason}`);
+    this.name = 'LaneIsolationError';
+    this.code = code;
+    this.reason = reason;
+    this.sink = result.sink;
+    this.matchedPath = result.matchedPath;
+    this.result = {
+      ...result,
+      allowed: false,
+      code,
+      reason,
+    };
+  }
+}
+
+interface AllowedRootEntry {
+  lane: string;
+  resolvedRoot: string;
+}
+
+interface DeniedRootEntry {
+  lexicalRoot: string;
+  resolvedRoot: string;
+  lane?: string;
+}
+
+interface ResolvedLanePolicy {
+  restrictedSinks: string[] | undefined;
+  deniedLanes: Set<string>;
+  allowedLanes: Set<string> | undefined;
+  deniedRoots: DeniedRootEntry[];
+  allowedRoots: AllowedRootEntry[];
+  knownRootParents: Set<string>;
+  requireContext: boolean;
+  homeDir: string;
+  explicitRequestBaseDir: string | undefined;
+  caseInsensitiveDenied: boolean;
+  maxDepth: number;
+}
+
+interface ExtractedCandidate {
+  raw: string;
+  source: string;
+  strict: boolean;
+  fieldPath?: string;
+  baseDirOverride?: string;
+}
+
+const DEFAULT_MAX_DEPTH = 64;
+const MAX_URI_DECODE_PASSES = 5;
+const MAX_SANITIZED_PATH_LENGTH = 256;
+
+const PATH_LIKE_KEYS = new Set([
+  'path',
+  'paths',
+  'file',
+  'files',
+  'filepath',
+  'file_path',
+  'filename',
+  'file_name',
+  'dir',
+  'dirs',
+  'directory',
+  'folder',
+  'root',
+  'roots',
+  'cwd',
+  'workdir',
+  'working_dir',
+  'workingdir',
+  'working_directory',
+  'workingdirectory',
+  'repo',
+  'repopath',
+  'repo_path',
+  'repository',
+  'workspace',
+  'workspacepath',
+  'workspace_path',
+  'uri',
+  'uris',
+  'url',
+  'urls',
+  'location',
+  'target',
+  'source',
+  'src',
+  'dest',
+  'destination',
+  'inputpath',
+  'input_path',
+  'outputpath',
+  'output_path',
+]);
+
+const PATH_KEY_SUFFIX_RE =
+  /(?:path|paths|file|files|dir|dirs|directory|folder|uri|uris|root|roots|cwd|repo|repository|workspace|location)$/i;
+
+const LANE_LIKE_KEYS = new Set([
+  'lane',
+  'repolane',
+  'repo_lane',
+  'worklane',
+  'work_lane',
+]);
+
+const RECOGNIZED_STACK_KEYS = new Set([
+  'lanes',
+  'repos',
+  'repositories',
+  'projects',
+  'allowedLaneRoots',
+  'deniedLaneRoots',
+  'allowedLanes',
+  'deniedLanes',
+]);
+
+const RECOGNIZED_POLICY_KEYS = new Set([
+  ...RECOGNIZED_STACK_KEYS,
+  'sink',
+  'restrictedSinks',
+  'stackConfigPath',
+  'requireContext',
+]);
+
+const ALLOWED_POLICY_KEYS = new Set([
+  ...RECOGNIZED_POLICY_KEYS,
+  'version',
+  'metadata',
+  'description',
+]);
+
+const ENCODED_TRAVERSAL_RE =
+  /%(?:25)*(?:2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.|%(?:25)*2e%(?:25)*2e/i;
+
+const FILE_URI_FORBIDDEN_ENCODING_RE = /%(?:25)*(?:2e|2f|5c|00)/i;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPathLikeKey(key: string): boolean {
+  return PATH_LIKE_KEYS.has(key.toLowerCase()) || PATH_KEY_SUFFIX_RE.test(key);
+}
+
+function isLaneLikeKey(key: string): boolean {
+  return LANE_LIKE_KEYS.has(key.toLowerCase());
+}
+
+/**
+ * Sanitizes a path/lane/reason snippet for error output: removes control characters,
+ * scrubs any embedded secret tokens, and caps length.
+ */
+function sanitizePathForOutput(raw: string): string {
+  const noControls = raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  const redacted = redactText(noControls).text;
+  if (redacted.length > MAX_SANITIZED_PATH_LENGTH) {
+    return `${redacted.slice(0, MAX_SANITIZED_PATH_LENGTH - 3)}...`;
+  }
+  return redacted;
+}
+
+function stripTrailingSeparators(p: string): string {
+  if (p === '/' || p === '\\' || /^[A-Za-z]:[\\/]$/.test(p)) {
+    return p;
+  }
+  const stripped = p.replace(/[\\/]+$/, '');
+  return stripped.length > 0 ? stripped : '/';
+}
+
+function isWindowsDrivePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value);
+}
+
+function isUncPath(value: string): boolean {
+  return /^\\\\[^\\]/.test(value);
+}
+
+function parseEnvList(value: string | undefined, splitColons = false): string[] {
+  if (!value) {
+    return [];
+  }
+  const initial = value
+    .split(/[,;\n\r]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+
+  if (!splitColons) {
+    return initial;
+  }
+
+  const out: string[] = [];
+  for (const item of initial) {
+    if (isWindowsDrivePath(item) || /^file:/i.test(item)) {
+      out.push(item);
+      continue;
+    }
+    if (item.includes(':')) {
+      for (const part of item.split(':')) {
+        const trimmed = part.trim();
+        if (trimmed.length > 0) {
+          out.push(trimmed);
+        }
+      }
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function matchesSinkPattern(sink: string, patterns: readonly string[]): boolean {
+  const normalizedSink = sink.trim().toLowerCase();
+  if (!normalizedSink) {
+    return false;
+  }
+  for (const rawPattern of patterns) {
+    const pattern = rawPattern.trim().toLowerCase();
+    if (!pattern) continue;
+    if (pattern === normalizedSink) {
+      return true;
+    }
+    if (pattern.includes('*') || pattern.includes('?')) {
+      if (toolGlobToRegExp(pattern).test(normalizedSink)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isInsideRoot(
+  candidatePath: string,
+  rootPath: string,
+  caseInsensitive = false
+): boolean {
+  let cand = stripTrailingSeparators(candidatePath);
+  let root = stripTrailingSeparators(rootPath);
+  if (caseInsensitive) {
+    cand = cand.toLowerCase();
+    root = root.toLowerCase();
+  }
+  if (cand === root) {
+    return true;
+  }
+  const rootWithSep = root.endsWith(sep) ? root : root + sep;
+  return cand.startsWith(rootWithSep);
+}
+
+function expandTilde(
+  inputPath: string,
+  homeDir: string
+): { ok: true; path: string } | { ok: false; reason: string } {
+  if (inputPath === '~') {
+    return { ok: true, path: homeDir };
+  }
+  if (inputPath.startsWith('~/') || inputPath.startsWith('~\\')) {
+    return { ok: true, path: join(homeDir, inputPath.slice(2)) };
+  }
+  if (inputPath.startsWith('~')) {
+    return { ok: false, reason: 'Unsupported tilde user expansion (fail-closed)' };
+  }
+  return { ok: true, path: inputPath };
+}
+
+function decodeUriRepeatedly(input: string): string {
+  let current = input;
+  for (let i = 0; i < MAX_URI_DECODE_PASSES; i++) {
+    const decoded = decodeURIComponent(current);
+    if (decoded === current) {
+      break;
+    }
+    current = decoded;
+  }
+  return current;
+}
+
+type FileUriResolution =
+  | { kind: 'not_file_uri' }
+  | { kind: 'ok'; path: string }
+  | { kind: 'error'; reason: string };
+
+function parseStrictFileUri(input: string): FileUriResolution {
+  const trimmed = input.trim();
+  const stripped = trimmed.replace(/[\t\r\n]/g, '');
+  if (!/^file:/i.test(stripped)) {
+    return { kind: 'not_file_uri' };
+  }
+  if (/[\x00-\x1f]/.test(input)) {
+    return { kind: 'error', reason: 'Control character in file:// URI' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { kind: 'error', reason: 'Malformed file:// URI' };
+  }
+
+  if (parsed.search !== '' || parsed.hash !== '') {
+    return { kind: 'error', reason: 'Query or fragment not permitted in file:// URI' };
+  }
+
+  // Reject single- or multi-encoded dots, slashes, backslashes, or null bytes in file:// URIs.
+  if (FILE_URI_FORBIDDEN_ENCODING_RE.test(parsed.pathname)) {
+    return {
+      kind: 'error',
+      reason: 'Encoded dot, separator, or null byte not permitted in file:// URI',
+    };
+  }
+
+  try {
+    const multiDecoded = decodeUriRepeatedly(parsed.pathname);
+    if (multiDecoded.includes('\0')) {
+      return { kind: 'error', reason: 'Null byte in file:// URI' };
+    }
+    if (FILE_URI_FORBIDDEN_ENCODING_RE.test(multiDecoded)) {
+      return {
+        kind: 'error',
+        reason: 'Nested percent-encoding not permitted in file:// URI',
+      };
+    }
+  } catch {
+    return { kind: 'error', reason: 'Malformed percent-encoding in file:// URI' };
+  }
+
+  try {
+    const fsPath = fileURLToPath(parsed);
+    if (fsPath.includes('\0')) {
+      return { kind: 'error', reason: 'Null byte in resolved file:// URI' };
+    }
+    if (ENCODED_TRAVERSAL_RE.test(fsPath)) {
+      return {
+        kind: 'error',
+        reason: 'Percent-encoded traversal sequence in resolved file:// URI',
+      };
+    }
+    return { kind: 'ok', path: fsPath };
+  } catch {
+    return { kind: 'error', reason: 'Remote or unsupported file:// URI host' };
+  }
+}
+
+function isNonFileUri(input: string): boolean {
+  const trimmed = input.trim();
+  if (isWindowsDrivePath(trimmed)) {
+    return false;
+  }
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) && !/^file:/i.test(trimmed);
+}
+
+export interface CanonicalizedLanePath {
+  lexicalPath: string;
+  resolvedPath: string;
+}
+
+type CanonicalizeOutcome =
+  | { ok: true; value: CanonicalizedLanePath }
+  | { ok: false; code: LaneDenyCode; reason: string };
+
+type MultiCanonicalizeOutcome =
+  | { ok: true; values: CanonicalizedLanePath[] }
+  | { ok: false; code: LaneDenyCode; reason: string };
+
+function canonicalizeSingleFsPath(
+  fsPath: string,
+  options?: { baseDir?: string; homeDir?: string }
+): CanonicalizeOutcome {
+  if (fsPath.includes('\0')) {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: 'Null byte detected in path',
+    };
+  }
+
+  const effectiveHome = options?.homeDir ?? homedir();
+  const tildeExpanded = expandTilde(fsPath, effectiveHome);
+  if (!tildeExpanded.ok) {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: tildeExpanded.reason,
+    };
+  }
+  const expandedFsPath = tildeExpanded.path;
+
+  let lexicalPath: string;
+  let resolvedBaseDir: string | undefined;
+
+  if (isAbsolute(expandedFsPath)) {
+    lexicalPath = stripTrailingSeparators(normalize(expandedFsPath));
+  } else {
+    if (!options?.baseDir) {
+      return {
+        ok: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: 'Relative path provided without verifiable absolute cwd/baseDir context',
+      };
+    }
+    const expandedBase = expandTilde(options.baseDir, effectiveHome);
+    if (!expandedBase.ok) {
+      return {
+        ok: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: expandedBase.reason,
+      };
+    }
+    if (!isAbsolute(expandedBase.path)) {
+      return {
+        ok: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: 'Relative baseDir cannot anchor relative paths safely (explicit absolute baseDir required)',
+      };
+    }
+    resolvedBaseDir = stripTrailingSeparators(expandedBase.path);
+    lexicalPath = stripTrailingSeparators(resolve(resolvedBaseDir, expandedFsPath));
+  }
+
+  try {
+    // Pass RAW expandedFsPath (NOT lexically normalized) so resolvePathSymlinkSafe
+    // resolves symlinks component-by-component BEFORE collapsing `..`!
+    const rawResolved = resolvePathSymlinkSafe(expandedFsPath, resolvedBaseDir);
+    const resolvedPath = stripTrailingSeparators(rawResolved);
+    return {
+      ok: true,
+      value: {
+        lexicalPath,
+        resolvedPath,
+      },
+    };
+  } catch (err) {
+    if (
+      err instanceof SymlinkLoopError ||
+      (err as NodeJS.ErrnoException)?.code === 'ELOOP'
+    ) {
+      return {
+        ok: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: 'Symlink loop or maximum symlink depth exceeded',
+      };
+    }
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: 'Failed to canonicalize path safely',
+    };
+  }
+}
+
+/**
+ * Expands a single candidate string into all security-relevant canonical path forms:
+ * - Raw form (for non-URL-decoding tools)
+ * - Percent-decoded form (when encoded traversal/separators are present — BOTH raw and decoded are checked!)
+ * - Slash-normalized form (when backslashes appear on POSIX — BOTH raw and normalized are checked!)
+ * - Fails closed on Windows drive/UNC paths on POSIX (while also checking their POSIX-normalized root against deniedRoots)
+ */
+function canonicalizeLanePathVariants(
+  inputPath: string,
+  options?: { baseDir?: string; homeDir?: string; deniedRoots?: DeniedRootEntry[]; caseInsensitiveDenied?: boolean }
+): MultiCanonicalizeOutcome {
+  if (typeof inputPath !== 'string' || inputPath.trim().length === 0) {
+    return {
+      ok: false,
+      code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+      reason: 'Empty path cannot be resolved to an allowed lane',
+    };
+  }
+
+  if (inputPath.includes('\0') || /%(?:25)*00/i.test(inputPath)) {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: 'Null byte detected in path',
+    };
+  }
+
+  const trimmed = inputPath.trim();
+  const fileUri = parseStrictFileUri(trimmed);
+  if (fileUri.kind === 'error') {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: fileUri.reason,
+    };
+  }
+
+  const baseFsPath = fileUri.kind === 'ok' ? fileUri.path : trimmed;
+  const fsVariants: string[] = [baseFsPath];
+
+  // If percent-encoded traversal/separators appear (including mixed .%2e / %2e.),
+  // evaluate BOTH the raw path AND the decoded path (never overwrite raw!).
+  if (ENCODED_TRAVERSAL_RE.test(baseFsPath)) {
+    let decoded: string;
+    try {
+      decoded = decodeUriRepeatedly(baseFsPath);
+    } catch {
+      return {
+        ok: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: 'Malformed percent-encoding in path',
+      };
+    }
+    if (decoded.includes('\0') || ENCODED_TRAVERSAL_RE.test(decoded)) {
+      return {
+        ok: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: 'Malformed or nested percent-encoded path traversal',
+      };
+    }
+    if (decoded !== baseFsPath) {
+      fsVariants.push(decoded);
+    }
+  }
+
+  // Cross-platform hardening on POSIX: never treat Windows drive/UNC paths as harmless relative filenames,
+  // and also evaluate backslash-to-slash normalized variants so `..\..\work\secret.ts` is caught.
+  if (sep === '/') {
+    const expandedVariants: string[] = [];
+    for (const variant of fsVariants) {
+      if (isWindowsDrivePath(variant) || isUncPath(variant)) {
+        // Check if stripping drive letter / UNC prefix matches a denied root to give the sharpest error code.
+        const posixShadow = isWindowsDrivePath(variant)
+          ? stripTrailingSeparators(normalize(variant.slice(2).replace(/\\/g, '/')))
+          : stripTrailingSeparators(normalize(variant.replace(/\\/g, '/')));
+        const hitsDenied = (options?.deniedRoots ?? []).some(
+          (d) =>
+            isInsideRoot(posixShadow, d.resolvedRoot, options?.caseInsensitiveDenied) ||
+            isInsideRoot(posixShadow, d.lexicalRoot, options?.caseInsensitiveDenied)
+        );
+        return {
+          ok: false,
+          code: hitsDenied ? 'LANE_ISOLATION_DENIED' : 'LANE_UNRESOLVED_FAIL_CLOSED',
+          reason: hitsDenied
+            ? 'Cross-platform Windows/UNC path references a denied lane root'
+            : 'Windows drive or UNC path cannot be resolved into a POSIX allowed lane (fail-closed)',
+        };
+      }
+
+      expandedVariants.push(variant);
+      if (variant.includes('\\')) {
+        const slashNormalized = variant.replace(/\\/g, '/');
+        if (slashNormalized !== variant) {
+          expandedVariants.push(slashNormalized);
+        }
+      }
+    }
+    fsVariants.length = 0;
+    fsVariants.push(...expandedVariants);
+  }
+
+  const results: CanonicalizedLanePath[] = [];
+  for (const variant of fsVariants) {
+    const res = canonicalizeSingleFsPath(variant, options);
+    if (!res.ok) {
+      return res;
+    }
+    results.push(res.value);
+  }
+
+  return { ok: true, values: results };
+}
+
+/**
+ * Canonicalizes a candidate path securely:
+ * - Rejects null bytes and invalid/double-encoded `file://` URIs
+ * - Expands `~` / `~/` against `homeDir`
+ * - Resolves relative paths strictly against an explicit absolute `baseDir` (never `process.cwd()`)
+ * - Resolves symlinks component-by-component BEFORE collapsing `..` via `resolvePathSymlinkSafe`
+ */
+export function canonicalizeLanePath(
+  inputPath: string,
+  options?: { baseDir?: string; homeDir?: string }
+): CanonicalizeOutcome {
+  const multi = canonicalizeLanePathVariants(inputPath, options);
+  if (!multi.ok) {
+    return multi;
+  }
+  return { ok: true, value: multi.values[multi.values.length - 1]! };
+}
+
+/**
+ * Loads and parses a JSON or YAML lane policy / `stack.yaml` configuration file strictly.
+ * - `.yaml`/`.yml` files are ALWAYS parsed with `parseYamlStrict` (never `JSON.parse`).
+ * - `.json` files are parsed with `parseJsonStrict` (rejecting duplicate keys and forbidden keys).
+ * Throws an Error on missing, unreadable, malformed, or non-object files.
+ */
+export function loadLanePolicyFile(filePath: string): Record<string, unknown> {
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? 'ERR';
+    throw new Error(`Unable to read lane config "${filePath}" (${code})`);
+  }
+
+  if (!st.isFile()) {
+    throw new Error(`Lane config path "${filePath}" is not a regular file`);
+  }
+
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? 'ERR';
+    throw new Error(`Failed reading lane config "${filePath}" (${code})`);
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Lane config "${filePath}" is empty`);
+  }
+
+  const lower = filePath.toLowerCase();
+  let parsed: unknown;
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
+    try {
+      parsed = parseYamlStrict(raw);
+    } catch (err) {
+      const msg =
+        err instanceof YamlParseError || err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid YAML in "${filePath}": ${msg}`);
+    }
+  } else if (lower.endsWith('.json') || trimmed.startsWith('{')) {
+    try {
+      parsed = parseJsonStrict(trimmed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid JSON in "${filePath}": ${msg}`);
+    }
+  } else {
+    try {
+      parsed = parseYamlStrict(raw);
+    } catch (err) {
+      const msg =
+        err instanceof YamlParseError || err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid YAML in "${filePath}": ${msg}`);
+    }
+  }
+
+  if (!isPlainRecord(parsed)) {
+    throw new Error(`Lane config "${filePath}" must decode to a top-level mapping/object`);
+  }
+
+  return parsed;
+}
+
+function validateStringArray(
+  value: unknown,
+  fieldName: string,
+  allowNullBytes = false
+): string[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`Expected "${fieldName}" to be an array of strings`);
+  }
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new Error(`Expected "${fieldName}[${i}]" to be a non-empty string`);
+    }
+    if (!allowNullBytes && item.includes('\0')) {
+      throw new Error(`Null byte not allowed in "${fieldName}[${i}]"`);
+    }
+    out.push(item.trim());
+  }
+  return out;
+}
+
+function extractRootPathFromRepoEntry(entry: unknown, label: string): string {
+  if (typeof entry === 'string') {
+    if (entry.trim().length === 0 || entry.includes('\0')) {
+      throw new Error(`Invalid root path in ${label}`);
+    }
+    return entry.trim();
+  }
+  if (!isPlainRecord(entry)) {
+    throw new Error(`Expected string or object in ${label}`);
+  }
+  const candidate = entry.path ?? entry.root ?? entry.dir;
+  if (typeof candidate !== 'string' || candidate.trim().length === 0 || candidate.includes('\0')) {
+    throw new Error(`Missing or invalid "path"/"root"/"dir" in ${label}`);
+  }
+  return candidate.trim();
+}
+
+function parseRepoCollection(
+  raw: unknown,
+  fieldName: string
+): Array<{ path: string; lane?: string; explicitlyDenied: boolean; explicitlyAllowed: boolean }> {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  const entries: Array<{ item: unknown; label: string }> = [];
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      entries.push({ item: raw[i], label: `${fieldName}[${i}]` });
+    }
+  } else if (isPlainRecord(raw)) {
+    for (const [key, val] of Object.entries(raw)) {
+      entries.push({ item: val, label: `${fieldName}.${key}` });
+    }
+  } else {
+    throw new Error(`Expected "${fieldName}" to be an array or object`);
+  }
+
+  const out: Array<{
+    path: string;
+    lane?: string;
+    explicitlyDenied: boolean;
+    explicitlyAllowed: boolean;
+  }> = [];
+
+  for (const { item, label } of entries) {
+    if (!isPlainRecord(item)) {
+      throw new Error(`Expected object entry at ${label}`);
+    }
+    const repoPath = extractRootPathFromRepoEntry(item, label);
+    let lane: string | undefined;
+    if (item.lane !== undefined && item.lane !== null) {
+      if (typeof item.lane !== 'string' || item.lane.trim().length === 0) {
+        throw new Error(`Invalid "lane" in ${label}`);
+      }
+      lane = item.lane.trim().toLowerCase();
+    }
+
+    const explicitlyDenied =
+      item.denied === true ||
+      item.restricted === true ||
+      item.isolated === true ||
+      item.allowed === false ||
+      item.allowRestrictedSinks === false;
+
+    const explicitlyAllowed =
+      !explicitlyDenied &&
+      (item.allowed === true || item.allowRestrictedSinks === true);
+
+    out.push({ path: repoPath, lane, explicitlyDenied, explicitlyAllowed });
+  }
+
+  return out;
+}
+
+interface ParsedConfigDocument {
+  sink?: string;
+  restrictedSinks?: string[];
+  deniedLanes: string[];
+  allowedLanes?: string[];
+  deniedLaneRoots: string[];
+  allowedLaneRoots: Array<{ lane: string; root: string }>;
+  laneDefinitions: Array<{
+    name: string;
+    roots: string[];
+    explicitlyDenied: boolean;
+  }>;
+  repos: Array<{
+    path: string;
+    lane?: string;
+    explicitlyDenied: boolean;
+    explicitlyAllowed: boolean;
+  }>;
+  stackConfigPath?: string;
+  requireContext?: boolean;
+}
+
+function parseLaneConfigDocument(
+  doc: Record<string, unknown>,
+  mode: 'policy' | 'stack'
+): ParsedConfigDocument {
+  const keys = Object.keys(doc);
+
+  // NB2: In policy mode, reject unrecognized keys so typos like `denyLaneRoots:` fail closed!
+  if (mode === 'policy') {
+    for (const k of keys) {
+      if (!ALLOWED_POLICY_KEYS.has(k)) {
+        throw new Error(`Unrecognized key "${k}" in lane policy config`);
+      }
+    }
+  }
+
+  const recognized = mode === 'policy' ? RECOGNIZED_POLICY_KEYS : RECOGNIZED_STACK_KEYS;
+  const hasRecognizedKey = keys.some((k) => recognized.has(k));
+  if (!hasRecognizedKey) {
+    throw new Error(
+      `Config does not contain any recognized ${mode} fields (expected e.g. lanes, repos, allowedLaneRoots, deniedLaneRoots)`
+    );
+  }
+
+  let sink: string | undefined;
+  if (mode === 'policy' && doc.sink !== undefined) {
+    if (typeof doc.sink !== 'string' || doc.sink.trim().length === 0) {
+      throw new Error('Expected "sink" to be a non-empty string');
+    }
+    sink = doc.sink.trim();
+  }
+
+  // B2: Never adopt `restrictedSinks` from `stack.yaml` (stack inventories cannot weaken sink scope).
+  // In policy mode, an explicit empty array `restrictedSinks: []` fails closed!
+  let restrictedSinks: string[] | undefined;
+  if (mode === 'policy' && doc.restrictedSinks !== undefined) {
+    restrictedSinks = validateStringArray(doc.restrictedSinks, 'restrictedSinks');
+    if (restrictedSinks.length === 0) {
+      throw new Error('Explicit "restrictedSinks" array must not be empty (fail-closed)');
+    }
+  }
+
+  const deniedLanes = validateStringArray(doc.deniedLanes, 'deniedLanes').map((l) =>
+    l.toLowerCase()
+  );
+
+  let allowedLanes: string[] | undefined;
+  if (doc.allowedLanes !== undefined) {
+    allowedLanes = validateStringArray(doc.allowedLanes, 'allowedLanes').map((l) =>
+      l.toLowerCase()
+    );
+  }
+
+  const deniedLaneRoots = validateStringArray(doc.deniedLaneRoots, 'deniedLaneRoots');
+  const allowedLaneRoots = validateStringArray(doc.allowedLaneRoots, 'allowedLaneRoots').map(
+    (root) => ({ lane: 'allowed', root })
+  );
+
+  let stackConfigPath: string | undefined;
+  if (mode === 'policy' && doc.stackConfigPath !== undefined) {
+    if (typeof doc.stackConfigPath !== 'string' || doc.stackConfigPath.trim().length === 0) {
+      throw new Error('Expected "stackConfigPath" to be a non-empty string');
+    }
+    stackConfigPath = doc.stackConfigPath.trim();
+  }
+
+  let requireContext: boolean | undefined;
+  if (mode === 'policy' && doc.requireContext !== undefined) {
+    if (typeof doc.requireContext !== 'boolean') {
+      throw new Error('Expected "requireContext" to be a boolean');
+    }
+    requireContext = doc.requireContext;
+  }
+
+  const laneDefinitions: ParsedConfigDocument['laneDefinitions'] = [];
+
+  if (doc.lanes !== undefined && doc.lanes !== null) {
+    const rawLanes: Array<{ name: string; value: unknown; label: string }> = [];
+    if (Array.isArray(doc.lanes)) {
+      for (let i = 0; i < doc.lanes.length; i++) {
+        const entry = doc.lanes[i];
+        if (!isPlainRecord(entry)) {
+          throw new Error(`Expected object at lanes[${i}]`);
+        }
+        const laneName = entry.name ?? entry.id;
+        if (typeof laneName !== 'string' || laneName.trim().length === 0) {
+          throw new Error(`Expected non-empty "name" at lanes[${i}]`);
+        }
+        rawLanes.push({
+          name: laneName.trim().toLowerCase(),
+          value: entry,
+          label: `lanes[${i}]`,
+        });
+      }
+    } else if (isPlainRecord(doc.lanes)) {
+      for (const [name, value] of Object.entries(doc.lanes)) {
+        if (name.trim().length === 0) {
+          throw new Error('Empty lane name in "lanes"');
+        }
+        rawLanes.push({
+          name: name.trim().toLowerCase(),
+          value,
+          label: `lanes.${name}`,
+        });
+      }
+    } else {
+      throw new Error('Expected "lanes" to be an object or array');
+    }
+
+    for (const { name, value, label } of rawLanes) {
+      if (typeof value === 'string') {
+        if (value.trim().length === 0 || value.includes('\0')) {
+          throw new Error(`Invalid root path in ${label}`);
+        }
+        laneDefinitions.push({ name, roots: [value.trim()], explicitlyDenied: false });
+        continue;
+      }
+      if (Array.isArray(value)) {
+        const roots = validateStringArray(value, label);
+        laneDefinitions.push({ name, roots, explicitlyDenied: false });
+        continue;
+      }
+      if (!isPlainRecord(value)) {
+        throw new Error(`Expected string, array, or object at ${label}`);
+      }
+
+      const roots: string[] = [];
+      if (value.root !== undefined) {
+        if (
+          typeof value.root !== 'string' ||
+          value.root.trim().length === 0 ||
+          value.root.includes('\0')
+        ) {
+          throw new Error(`Invalid "root" at ${label}`);
+        }
+        roots.push(value.root.trim());
+      }
+      if (value.path !== undefined) {
+        if (
+          typeof value.path !== 'string' ||
+          value.path.trim().length === 0 ||
+          value.path.includes('\0')
+        ) {
+          throw new Error(`Invalid "path" at ${label}`);
+        }
+        roots.push(value.path.trim());
+      }
+      if (value.roots !== undefined) {
+        roots.push(...validateStringArray(value.roots, `${label}.roots`));
+      }
+      if (value.paths !== undefined) {
+        roots.push(...validateStringArray(value.paths, `${label}.paths`));
+      }
+      for (const repoKey of ['repos', 'repositories'] as const) {
+        const repoList = value[repoKey];
+        if (repoList !== undefined && repoList !== null) {
+          if (Array.isArray(repoList)) {
+            for (let i = 0; i < repoList.length; i++) {
+              roots.push(extractRootPathFromRepoEntry(repoList[i], `${label}.${repoKey}[${i}]`));
+            }
+          } else if (isPlainRecord(repoList)) {
+            for (const [rKey, rVal] of Object.entries(repoList)) {
+              roots.push(extractRootPathFromRepoEntry(rVal, `${label}.${repoKey}.${rKey}`));
+            }
+          } else {
+            throw new Error(`Expected array or object at ${label}.${repoKey}`);
+          }
+        }
+      }
+
+      for (const boolKey of [
+        'denied',
+        'restricted',
+        'isolated',
+        'allowed',
+        'allowRestrictedSinks',
+      ] as const) {
+        if (value[boolKey] !== undefined && typeof value[boolKey] !== 'boolean') {
+          throw new Error(`Expected boolean for "${label}.${boolKey}"`);
+        }
+      }
+
+      const explicitlyDenied =
+        value.denied === true ||
+        value.restricted === true ||
+        value.isolated === true ||
+        value.allowed === false ||
+        value.allowRestrictedSinks === false;
+
+      laneDefinitions.push({ name, roots, explicitlyDenied });
+    }
+  }
+
+  const repos = [
+    ...parseRepoCollection(doc.repos, 'repos'),
+    ...parseRepoCollection(doc.repositories, 'repositories'),
+    ...parseRepoCollection(doc.projects, 'projects'),
+  ];
+
+  return {
+    sink,
+    restrictedSinks,
+    deniedLanes,
+    allowedLanes,
+    deniedLaneRoots,
+    allowedLaneRoots,
+    laneDefinitions,
+    repos,
+    stackConfigPath,
+    requireContext,
+  };
+}
+
+function canonicalizeConfigRoot(
+  root: string,
+  configBaseDir: string,
+  homeDir: string
+): CanonicalizedLanePath {
+  const res = canonicalizeLanePath(root, { baseDir: configBaseDir, homeDir });
+  if (!res.ok) {
+    throw new Error(`Invalid configured root "${sanitizePathForOutput(root)}": ${res.reason}`);
+  }
+  return res.value;
+}
+
+type PolicyResolutionResult =
+  | { ok: true; policy: ResolvedLanePolicy; sink: string; restrictedSink: boolean }
+  | { ok: false; denial: LaneCheckResult };
+
+function resolveEffectivePolicy(
+  requestedSink: string | undefined,
+  options: LaneIsolationPolicyOptions
+): PolicyResolutionResult {
+  const fallbackSink = (requestedSink ?? options.sink ?? '').trim();
+  const makePolicyError = (reason: string, sinkOverride?: string): PolicyResolutionResult => ({
+    ok: false,
+    denial: {
+      allowed: false,
+      code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      reason,
+      sink: sinkOverride ?? fallbackSink,
+      restrictedSink: true,
+    },
+  });
+
+  const useEnv = options.useEnv ?? true;
+  const env = useEnv ? (options.env ?? process.env) : {};
+  const homeDir = options.homeDir ?? homedir();
+  const caseInsensitiveDenied =
+    options.caseInsensitivePaths ??
+    (process.platform === 'darwin' || process.platform === 'win32');
+  const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
+
+  if (!Number.isInteger(maxDepth) || maxDepth < 1) {
+    return makePolicyError('Invalid maxDepth in lane isolation policy');
+  }
+
+  // B5: Validate explicit options.baseDir (must be absolute after ~ expansion).
+  // `configBaseDir` is ONLY for locating config files; `explicitRequestBaseDir` is ONLY used
+  // for anchoring request paths and NEVER falls back to process.cwd()!
+  let explicitRequestBaseDir: string | undefined;
+  if (options.baseDir !== undefined) {
+    const expanded = expandTilde(options.baseDir.trim(), homeDir);
+    if (!expanded.ok) {
+      return makePolicyError(expanded.reason);
+    }
+    if (!isAbsolute(expanded.path)) {
+      return makePolicyError('options.baseDir must be an absolute path');
+    }
+    explicitRequestBaseDir = stripTrailingSeparators(expanded.path);
+  }
+  const configBaseDir = explicitRequestBaseDir ?? process.cwd();
+
+  let optRestrictedSinks: string[] | undefined;
+  let optDeniedRoots: string[];
+  let optDeniedLanes: string[];
+  let optAllowedRoots: string[];
+  let optAllowedLanes: string[] | undefined;
+
+  try {
+    if (options.restrictedSinks !== undefined) {
+      optRestrictedSinks = validateStringArray(options.restrictedSinks, 'restrictedSinks');
+      // B2: Explicit empty restrictedSinks array fails closed!
+      if (optRestrictedSinks.length === 0) {
+        return makePolicyError(
+          'Explicit "restrictedSinks" array must not be empty (fail-closed)'
+        );
+      }
+    }
+    optDeniedRoots = validateStringArray(options.deniedLaneRoots, 'deniedLaneRoots');
+    optDeniedLanes = validateStringArray(options.deniedLanes, 'deniedLanes').map((l) =>
+      l.toLowerCase()
+    );
+    optAllowedRoots = validateStringArray(options.allowedLaneRoots, 'allowedLaneRoots');
+    if (options.allowedLanes !== undefined) {
+      optAllowedLanes = validateStringArray(options.allowedLanes, 'allowedLanes').map((l) =>
+        l.toLowerCase()
+      );
+    }
+  } catch (err) {
+    return makePolicyError(err instanceof Error ? err.message : String(err));
+  }
+
+  const envRestrictedSinks = parseEnvList(env.MCP_CORDON_RESTRICTED_SINKS, false);
+  const envDeniedRoots = parseEnvList(env.MCP_CORDON_DENY_ROOTS, true);
+  const envDeniedLanes = parseEnvList(env.MCP_CORDON_DENY_LANES, true).map((l) =>
+    l.toLowerCase()
+  );
+
+  // NB4: Resolve relative policyFilePath against configBaseDir AND load + merge both
+  // options.policyFilePath and immutable MCP_CORDON_LANE_POLICY_FILE if both are set.
+  const policySources: Array<{ doc: ParsedConfigDocument; dir: string }> = [];
+  const seenPolicyPaths = new Set<string>();
+  const rawPolicyFiles: Array<{ rawPath: string; baseForResolve: string }> = [];
+
+  const envPolicyFile = env.MCP_CORDON_LANE_POLICY_FILE?.trim();
+  if (envPolicyFile) {
+    rawPolicyFiles.push({ rawPath: envPolicyFile, baseForResolve: configBaseDir });
+  }
+  if (options.policyFilePath) {
+    rawPolicyFiles.push({ rawPath: options.policyFilePath, baseForResolve: configBaseDir });
+  }
+
+  for (const item of rawPolicyFiles) {
+    const resolvedFilePath = isAbsolute(item.rawPath)
+      ? item.rawPath
+      : resolve(item.baseForResolve, item.rawPath);
+    if (seenPolicyPaths.has(resolvedFilePath)) {
+      continue;
+    }
+    seenPolicyPaths.add(resolvedFilePath);
+    try {
+      const rawDoc = loadLanePolicyFile(resolvedFilePath);
+      const parsedDoc = parseLaneConfigDocument(rawDoc, 'policy');
+      policySources.push({ doc: parsedDoc, dir: dirname(resolvedFilePath) });
+    } catch (err) {
+      return makePolicyError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // NB1: Wire policyDoc.sink into effective sink resolution when caller omits input.sink / options.sink.
+  const policyFileSink = [...policySources].reverse().find((s) => s.doc.sink)?.doc.sink;
+  const sink = (requestedSink ?? options.sink ?? policyFileSink ?? '').trim();
+  if (!sink) {
+    return makePolicyError('Target sink identifier is missing or empty', '');
+  }
+
+  // 2. Determine immutable restrictedSinks from options + policyFiles + env.
+  // (B2: stack.yaml can NEVER set or weaken restrictedSinks!)
+  const policyRestrictedSinks = policySources.flatMap((s) => s.doc.restrictedSinks ?? []);
+  const hasExplicitRestrictedSinks =
+    optRestrictedSinks !== undefined ||
+    policySources.some((s) => s.doc.restrictedSinks !== undefined) ||
+    envRestrictedSinks.length > 0;
+
+  const effectiveRestrictedSinks: string[] | undefined = hasExplicitRestrictedSinks
+    ? [
+        ...(optRestrictedSinks ?? []),
+        ...policyRestrictedSinks,
+        ...envRestrictedSinks,
+      ]
+    : undefined;
+
+  const policyRequireContext = [...policySources]
+    .reverse()
+    .find((s) => s.doc.requireContext !== undefined)?.doc.requireContext;
+
+  if (effectiveRestrictedSinks !== undefined) {
+    if (!matchesSinkPattern(sink, effectiveRestrictedSinks)) {
+      return {
+        ok: true,
+        sink,
+        restrictedSink: false,
+        policy: {
+          restrictedSinks: effectiveRestrictedSinks,
+          deniedLanes: new Set(),
+          allowedLanes: undefined,
+          deniedRoots: [],
+          allowedRoots: [],
+          knownRootParents: new Set(),
+          requireContext: options.requireContext ?? policyRequireContext ?? true,
+          homeDir,
+          explicitRequestBaseDir,
+          caseInsensitiveDenied,
+          maxDepth,
+        },
+      };
+    }
+  }
+
+  // 3. Load stack.yaml / external lane inventory if configured (option -> policyFiles -> env).
+  const policyStackEntry = [...policySources].reverse().find((s) => s.doc.stackConfigPath);
+  const stackConfigPath =
+    options.stackConfigPath ??
+    policyStackEntry?.doc.stackConfigPath ??
+    (env.MCP_CORDON_STACK_CONFIG?.trim() || undefined);
+
+  let stackDoc: ParsedConfigDocument | undefined;
+  let stackFileDir = configBaseDir;
+  if (stackConfigPath) {
+    try {
+      const stackResolveBase = options.stackConfigPath
+        ? configBaseDir
+        : (policyStackEntry?.dir ?? configBaseDir);
+      const resolvedStackPath = isAbsolute(stackConfigPath)
+        ? stackConfigPath
+        : resolve(stackResolveBase, stackConfigPath);
+      const rawStack = loadLanePolicyFile(resolvedStackPath);
+      stackDoc = parseLaneConfigDocument(rawStack, 'stack');
+      stackFileDir = dirname(resolvedStackPath);
+    } catch (err) {
+      return makePolicyError(err instanceof Error ? err.message : String(err), sink);
+    }
+  }
+
+  // 4. Build immutable deniedLanes & deniedRoots FIRST (always takes precedence over stack.yaml).
+  const immutableDeniedLanes = new Set<string>([
+    ...optDeniedLanes,
+    ...policySources.flatMap((s) => s.doc.deniedLanes),
+    ...envDeniedLanes,
+  ]);
+  const effectiveDeniedLanes = new Set<string>([
+    ...immutableDeniedLanes,
+    ...(stackDoc?.deniedLanes ?? []),
+  ]);
+
+  const policyAllowedLanesEntries = policySources.filter((s) => s.doc.allowedLanes !== undefined);
+  const hasImmutableAllowedLanes =
+    optAllowedLanes !== undefined || policyAllowedLanesEntries.length > 0;
+
+  const effectiveAllowedLanesRaw: string[] | undefined =
+    hasImmutableAllowedLanes || stackDoc?.allowedLanes !== undefined
+      ? [
+          ...(optAllowedLanes ?? []),
+          ...policyAllowedLanesEntries.flatMap((s) => s.doc.allowedLanes ?? []),
+          ...(!hasImmutableAllowedLanes ? (stackDoc?.allowedLanes ?? []) : []),
+        ].filter((lane) => !effectiveDeniedLanes.has(lane))
+      : undefined;
+
+  const effectiveAllowedLanes =
+    effectiveAllowedLanesRaw !== undefined ? new Set(effectiveAllowedLanesRaw) : undefined;
+
+  const deniedRoots: DeniedRootEntry[] = [];
+  const allowedRoots: AllowedRootEntry[] = [];
+  const knownRootParents = new Set<string>();
+
+  const addParentHint = (resolvedRoot: string): void => {
+    const parent = dirname(resolvedRoot);
+    if (parent && parent !== resolvedRoot && parent !== sep && parent !== '/') {
+      knownRootParents.add(parent);
+    }
+  };
+
+  const addDeniedRoot = (rawRoot: string, baseForRoot: string, lane?: string): void => {
+    const canon = canonicalizeConfigRoot(rawRoot, baseForRoot, homeDir);
+    deniedRoots.push({
+      lexicalRoot: stripTrailingSeparators(canon.lexicalPath),
+      resolvedRoot: stripTrailingSeparators(canon.resolvedPath),
+      lane,
+    });
+    addParentHint(canon.resolvedPath);
+  };
+
+  const addAllowedRoot = (rawRoot: string, baseForRoot: string, lane: string): void => {
+    const canon = canonicalizeConfigRoot(rawRoot, baseForRoot, homeDir);
+    const hitsDenied = deniedRoots.some(
+      (d) =>
+        isInsideRoot(canon.resolvedPath, d.resolvedRoot, caseInsensitiveDenied) ||
+        isInsideRoot(canon.lexicalPath, d.lexicalRoot, caseInsensitiveDenied)
+    );
+    if (hitsDenied) {
+      addParentHint(canon.resolvedPath);
+      return;
+    }
+    allowedRoots.push({ lane, resolvedRoot: stripTrailingSeparators(canon.resolvedPath) });
+    addParentHint(canon.resolvedPath);
+  };
+
+  try {
+    // 4a. Immutable denied roots (programmatic, policy files, env)
+    for (const r of optDeniedRoots) {
+      addDeniedRoot(r, configBaseDir);
+    }
+    for (const { doc, dir } of policySources) {
+      for (const r of doc.deniedLaneRoots) {
+        addDeniedRoot(r, dir);
+      }
+      for (const laneDef of doc.laneDefinitions) {
+        if (laneDef.explicitlyDenied || effectiveDeniedLanes.has(laneDef.name)) {
+          effectiveDeniedLanes.add(laneDef.name);
+          for (const r of laneDef.roots) {
+            addDeniedRoot(r, dir, laneDef.name);
+          }
+        }
+      }
+      for (const repo of doc.repos) {
+        if (
+          repo.explicitlyDenied ||
+          (repo.lane !== undefined && effectiveDeniedLanes.has(repo.lane))
+        ) {
+          addDeniedRoot(repo.path, dir, repo.lane);
+        }
+      }
+    }
+    for (const r of envDeniedRoots) {
+      addDeniedRoot(r, configBaseDir);
+    }
+
+    // 4b. Stack.yaml denied roots (additively merged; can never weaken immutable denies)
+    if (stackDoc) {
+      for (const r of stackDoc.deniedLaneRoots) {
+        addDeniedRoot(r, stackFileDir);
+      }
+      for (const laneDef of stackDoc.laneDefinitions) {
+        if (laneDef.explicitlyDenied || effectiveDeniedLanes.has(laneDef.name)) {
+          effectiveDeniedLanes.add(laneDef.name);
+          for (const r of laneDef.roots) {
+            addDeniedRoot(r, stackFileDir, laneDef.name);
+          }
+        }
+      }
+      for (const repo of stackDoc.repos) {
+        if (
+          repo.explicitlyDenied ||
+          (repo.lane !== undefined && effectiveDeniedLanes.has(repo.lane))
+        ) {
+          addDeniedRoot(repo.path, stackFileDir, repo.lane);
+        }
+      }
+    }
+
+    // 4c. Allowed roots (only after ALL denied roots/lanes are registered!)
+    for (const r of optAllowedRoots) {
+      addAllowedRoot(r, configBaseDir, 'allowed');
+    }
+
+    const ingestDocAllowed = (
+      doc: ParsedConfigDocument,
+      docDir: string,
+      isStack: boolean
+    ): void => {
+      // B6: When effectiveAllowedLanes is restricted, stack.yaml MUST NOT smuggle un-laned
+      // roots via top-level allowedLaneRoots or un-laned repos[].allowed: true!
+      if (!isStack || effectiveAllowedLanes === undefined) {
+        for (const entry of doc.allowedLaneRoots) {
+          addAllowedRoot(entry.root, docDir, entry.lane);
+        }
+      }
+      for (const laneDef of doc.laneDefinitions) {
+        if (laneDef.explicitlyDenied || effectiveDeniedLanes.has(laneDef.name)) {
+          continue;
+        }
+        if (effectiveAllowedLanes && !effectiveAllowedLanes.has(laneDef.name)) {
+          continue;
+        }
+        for (const r of laneDef.roots) {
+          addAllowedRoot(r, docDir, laneDef.name);
+        }
+      }
+      for (const repo of doc.repos) {
+        if (repo.explicitlyDenied) {
+          continue;
+        }
+        if (repo.lane !== undefined) {
+          if (effectiveDeniedLanes.has(repo.lane)) {
+            continue;
+          }
+          if (effectiveAllowedLanes && !effectiveAllowedLanes.has(repo.lane)) {
+            continue;
+          }
+          addAllowedRoot(repo.path, docDir, repo.lane);
+        } else if (
+          repo.explicitlyAllowed &&
+          (!isStack || effectiveAllowedLanes === undefined)
+        ) {
+          addAllowedRoot(repo.path, docDir, 'allowed');
+        }
+      }
+    };
+
+    for (const { doc, dir } of policySources) {
+      ingestDocAllowed(doc, dir, false);
+    }
+    if (stackDoc) {
+      ingestDocAllowed(stackDoc, stackFileDir, true);
+    }
+  } catch (err) {
+    return makePolicyError(err instanceof Error ? err.message : String(err), sink);
+  }
+
+  return {
+    ok: true,
+    sink,
+    restrictedSink: true,
+    policy: {
+      restrictedSinks: effectiveRestrictedSinks,
+      deniedLanes: effectiveDeniedLanes,
+      allowedLanes: effectiveAllowedLanes,
+      deniedRoots,
+      allowedRoots,
+      knownRootParents,
+      requireContext: options.requireContext ?? policyRequireContext ?? true,
+      homeDir,
+      explicitRequestBaseDir,
+      caseInsensitiveDenied,
+      maxDepth,
+    },
+  };
+}
+
+/**
+ * Strips sentence-ending trailing punctuation without stripping `.` belonging to
+ * `.`, `..`, `/.`, `/..`, `\.`, or `\..`.
+ */
+function stripTrailingPunctuation(token: string): string {
+  let out = token;
+  while (out.length > 0) {
+    const last = out[out.length - 1]!;
+    if (',:;!?)]}'.includes(last)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === '.') {
+      const prev = out.length >= 2 ? out[out.length - 2] : undefined;
+      if (prev === undefined || prev === '.' || prev === '/' || prev === '\\') {
+        break;
+      }
+      out = out.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
+const NON_FILE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>)}\]]+/g;
+const FILE_URI_RE = /\bfile:\/[^\s"'`<>)}\],;]*/gi;
+const TILDE_PATH_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])(~(?:\/[^\s"'`<>)}\],;]*|\\[^\s"'`<>)}\],;]*))/g;
+const RELATIVE_TRAVERSAL_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])((?:\.[\\/])*\.\.(?:[\\/][^\s"'`<>)}\],;]*)*)/g;
+const ENCODED_PATH_TOKEN_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])([^\s"'`<>)}\],;]*?(?:%(?:25)*(?:2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.|%(?:25)*2e%(?:25)*2e)[^\s"'`<>)}\],;]*)/gi;
+const WINDOWS_DRIVE_PATH_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])([A-Za-z]:[\\/][^\s"'`<>)}\],;]+)/g;
+const UNC_PATH_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])(\\\\[^\s"'`<>)}\],;]+)/g;
+const POSIX_ABS_PATH_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])(\/+[A-Za-z0-9._@+-][^\s"'`<>)}\],;]*)/g;
+
+function extractPathsFromString(
+  text: string,
+  fieldPath: string | undefined,
+  underPathKey: boolean
+): ExtractedCandidate[] {
+  const candidates: ExtractedCandidate[] = [];
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return candidates;
+  }
+
+  // If this value is under a path-like key and is not an http(s)/non-file URL, evaluate the entire string strictly.
+  if (underPathKey && !isNonFileUri(trimmed)) {
+    candidates.push({
+      raw: trimmed,
+      source: 'path_key',
+      strict: true,
+      fieldPath,
+    });
+    return candidates;
+  }
+
+  // Standalone full filesystem path (including `//...`, `file:`, `~/`, `C:\`, `\\unc`, `..`, encoded traversal)
+  if (
+    !underPathKey &&
+    !/\s/.test(trimmed) &&
+    !isNonFileUri(trimmed) &&
+    (/^file:/i.test(trimmed) ||
+      trimmed.startsWith('~/') ||
+      trimmed.startsWith('~\\') ||
+      isWindowsDrivePath(trimmed) ||
+      isUncPath(trimmed) ||
+      trimmed === '..' ||
+      /^(?:\.[\\/])*\.\.(?:[\\/]|$)/.test(trimmed) ||
+      ENCODED_TRAVERSAL_RE.test(trimmed) ||
+      /^\/+[^/]+\/[^/]+/.test(trimmed))
+  ) {
+    candidates.push({
+      raw: trimmed,
+      source: 'standalone_path',
+      strict: true,
+      fieldPath,
+    });
+    return candidates;
+  }
+
+  // 1. Extract all file:/ URIs strictly
+  for (const match of text.matchAll(FILE_URI_RE)) {
+    const cleaned = stripTrailingPunctuation(match[0]);
+    if (cleaned.length > 0) {
+      candidates.push({
+        raw: cleaned,
+        source: 'embedded_file_uri',
+        strict: true,
+        fieldPath,
+      });
+    }
+  }
+
+  // Mask file: and non-file URLs (e.g. https://example.com/api/v1/users) so their path portion isn't misread as a POSIX path.
+  const maskedText = text
+    .replace(FILE_URI_RE, (full) => ' '.repeat(full.length))
+    .replace(NON_FILE_URL_RE, (full) => ' '.repeat(full.length));
+
+  // 2. Extract ~/ home paths strictly
+  for (const match of maskedText.matchAll(TILDE_PATH_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 0) {
+      candidates.push({
+        raw,
+        source: 'embedded_tilde_path',
+        strict: true,
+        fieldPath,
+      });
+    }
+  }
+
+  // 3. Extract ../ and ..\ relative traversal paths strictly
+  for (const match of maskedText.matchAll(RELATIVE_TRAVERSAL_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 0) {
+      candidates.push({
+        raw,
+        source: 'embedded_traversal_path',
+        strict: true,
+        fieldPath,
+      });
+    }
+  }
+
+  // 4. Extract percent-encoded traversal tokens strictly (B3)
+  for (const match of maskedText.matchAll(ENCODED_PATH_TOKEN_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 0) {
+      candidates.push({
+        raw,
+        source: 'embedded_encoded_path',
+        strict: true,
+        fieldPath,
+      });
+    }
+  }
+
+  // 5. Extract Windows drive and UNC paths strictly (B7)
+  for (const match of maskedText.matchAll(WINDOWS_DRIVE_PATH_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 0) {
+      candidates.push({
+        raw,
+        source: 'embedded_windows_path',
+        strict: true,
+        fieldPath,
+      });
+    }
+  }
+  for (const match of maskedText.matchAll(UNC_PATH_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 0) {
+      candidates.push({
+        raw,
+        source: 'embedded_unc_path',
+        strict: true,
+        fieldPath,
+      });
+    }
+  }
+
+  // 6. Extract embedded POSIX absolute paths (including leading //..., B4)
+  for (const match of maskedText.matchAll(POSIX_ABS_PATH_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 1) {
+      candidates.push({
+        raw,
+        source: 'embedded_posix_path',
+        strict: false,
+        fieldPath,
+      });
+    }
+  }
+
+  return candidates;
+}
+
+function hasExistingFilesystemAnchor(resolvedPath: string): boolean {
+  if (existsSync(resolvedPath)) {
+    return true;
+  }
+  const parent = dirname(resolvedPath);
+  if (parent && parent !== resolvedPath && parent !== '/' && parent !== sep) {
+    return existsSync(parent);
+  }
+  return false;
+}
+
+/**
+ * Evaluates a request against the fail-closed Repo-Lane & Sink Isolation policy.
+ *
+ * Guarantees:
+ * - Never throws on policy/config/path failures; always returns a structured `LaneCheckResult`.
+ * - Missing/malformed policy or `stack.yaml` -> `{ allowed: false, code: 'LANE_POLICY_INVALID_FAIL_CLOSED', ... }`.
+ * - Denied root or denied lane (directly, embedded, or via symlink / `..` / encoded traversal) -> `{ allowed: false, code: 'LANE_ISOLATION_DENIED', ... }`.
+ * - Path outside all allowed lanes or missing verifiable context -> `{ allowed: false, code: 'LANE_UNRESOLVED_FAIL_CLOSED', ... }`.
+ */
+export function checkLaneIsolation(
+  input: LaneCheckInput,
+  options: LaneIsolationPolicyOptions
+): LaneCheckResult {
+  const resolvedPolicyRes = resolveEffectivePolicy(input.sink, options);
+  if (!resolvedPolicyRes.ok) {
+    return resolvedPolicyRes.denial;
+  }
+
+  const sink = resolvedPolicyRes.sink;
+
+  if (!resolvedPolicyRes.restrictedSink) {
+    return {
+      allowed: true,
+      sink,
+      restrictedSink: false,
+    };
+  }
+
+  const policy = resolvedPolicyRes.policy;
+
+  // B5: Anchor explicit cwd/repoPath ONLY against explicit absolute options.baseDir (NEVER process.cwd()).
+  let anchoredCwd: string | undefined;
+  if (input.cwd !== undefined) {
+    const cwdCanon = canonicalizeLanePathVariants(input.cwd, {
+      baseDir: policy.explicitRequestBaseDir,
+      homeDir: policy.homeDir,
+      deniedRoots: policy.deniedRoots,
+      caseInsensitiveDenied: policy.caseInsensitiveDenied,
+    });
+    if (!cwdCanon.ok) {
+      return {
+        allowed: false,
+        code: cwdCanon.code,
+        reason: cwdCanon.reason,
+        sink,
+        restrictedSink: true,
+        matchedPath: sanitizePathForOutput(input.cwd),
+      };
+    }
+    anchoredCwd = cwdCanon.values[0]!.resolvedPath;
+  }
+
+  let anchoredRepoPath: string | undefined;
+  if (input.repoPath !== undefined) {
+    const repoCanon = canonicalizeLanePathVariants(input.repoPath, {
+      baseDir: anchoredCwd ?? policy.explicitRequestBaseDir,
+      homeDir: policy.homeDir,
+      deniedRoots: policy.deniedRoots,
+      caseInsensitiveDenied: policy.caseInsensitiveDenied,
+    });
+    if (!repoCanon.ok) {
+      return {
+        allowed: false,
+        code: repoCanon.code,
+        reason: repoCanon.reason,
+        sink,
+        restrictedSink: true,
+        matchedPath: sanitizePathForOutput(input.repoPath),
+      };
+    }
+    anchoredRepoPath = repoCanon.values[0]!.resolvedPath;
+  }
+
+  // Effective absolute base directory for resolving relative paths inside `paths` and `payload`.
+  const effectiveBaseDir = anchoredCwd ?? anchoredRepoPath ?? policy.explicitRequestBaseDir;
+
+  // 1. Validate explicit `input.lane` claim if provided (never allows bypassing path checks).
+  let claimedLane: string | undefined;
+  if (input.lane !== undefined) {
+    const rawLane = input.lane.trim();
+    const normalizedLane = rawLane.toLowerCase();
+    // NB5: Redact BEFORE lowercasing so case-sensitive secret rules (e.g. AKIA...) & entropy match accurately.
+    const safeLaneLabel = sanitizePathForOutput(rawLane);
+    if (!normalizedLane) {
+      return {
+        allowed: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: 'Empty lane label cannot be verified',
+        sink,
+        restrictedSink: true,
+      };
+    }
+    if (policy.deniedLanes.has(normalizedLane)) {
+      return {
+        allowed: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: `Lane "${safeLaneLabel}" is denied for restricted sink "${sink}"`,
+        sink,
+        restrictedSink: true,
+      };
+    }
+    if (policy.allowedLanes && !policy.allowedLanes.has(normalizedLane)) {
+      return {
+        allowed: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: `Lane "${safeLaneLabel}" is not in allowedLanes for restricted sink "${sink}"`,
+        sink,
+        restrictedSink: true,
+      };
+    }
+    claimedLane = normalizedLane;
+  }
+
+  // 2. Collect all candidate paths from explicit context + recursive payload inspection.
+  const candidates: ExtractedCandidate[] = [];
+  const laneLabelsFound: Array<{ lane: string; rawLane: string; fieldPath: string }> = [];
+  let maxDepthExceededField: string | undefined;
+
+  if (input.cwd !== undefined) {
+    candidates.push({
+      raw: input.cwd,
+      source: 'cwd',
+      strict: true,
+      fieldPath: 'cwd',
+      baseDirOverride: policy.explicitRequestBaseDir,
+    });
+  }
+  if (input.repoPath !== undefined) {
+    candidates.push({
+      raw: input.repoPath,
+      source: 'repoPath',
+      strict: true,
+      fieldPath: 'repoPath',
+      baseDirOverride: anchoredCwd ?? policy.explicitRequestBaseDir,
+    });
+  }
+  if (input.paths) {
+    for (let i = 0; i < input.paths.length; i++) {
+      candidates.push({
+        raw: input.paths[i]!,
+        source: 'paths',
+        strict: true,
+        fieldPath: `paths[${i}]`,
+      });
+    }
+  }
+
+  if (input.payload !== undefined) {
+    const seen = new WeakSet<object>();
+
+    const walk = (
+      node: unknown,
+      fieldPath: string,
+      underPathKey: boolean,
+      depth: number
+    ): void => {
+      if (maxDepthExceededField !== undefined) {
+        return;
+      }
+
+      if (typeof node === 'string') {
+        candidates.push(...extractPathsFromString(node, fieldPath || 'payload', underPathKey));
+        return;
+      }
+
+      if (node === null || typeof node !== 'object') {
+        return;
+      }
+
+      if (depth > policy.maxDepth) {
+        maxDepthExceededField = fieldPath || 'payload';
+        return;
+      }
+
+      if (seen.has(node)) {
+        return;
+      }
+      seen.add(node);
+
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) {
+          const childPath = fieldPath ? `${fieldPath}[${i}]` : `[${i}]`;
+          walk(node[i], childPath, underPathKey, depth + 1);
+        }
+        return;
+      }
+
+      for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
+        const childPath = fieldPath ? `${fieldPath}.${key}` : key;
+        // B4: Inspect object keys as well as values for embedded/standalone paths!
+        candidates.push(...extractPathsFromString(key, `${childPath}[key]`, false));
+        if (isLaneLikeKey(key) && typeof val === 'string' && val.trim().length > 0) {
+          const rawLane = val.trim();
+          laneLabelsFound.push({ lane: rawLane.toLowerCase(), rawLane, fieldPath: childPath });
+        }
+        const childPathLike = underPathKey || isPathLikeKey(key);
+        walk(val, childPath, childPathLike, depth + 1);
+      }
+    };
+
+    walk(input.payload, '', false, 0);
+  }
+
+  if (maxDepthExceededField !== undefined) {
+    return {
+      allowed: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: `Payload nesting exceeded maxDepth (${policy.maxDepth}) at "${sanitizePathForOutput(maxDepthExceededField)}" (fail-closed)`,
+      sink,
+      restrictedSink: true,
+    };
+  }
+
+  // Validate any lane labels discovered inside payload (NB5: sanitize original-case lane labels)
+  for (const found of laneLabelsFound) {
+    const safeLaneLabel = sanitizePathForOutput(found.rawLane);
+    const safeFieldPath = sanitizePathForOutput(found.fieldPath);
+    if (policy.deniedLanes.has(found.lane)) {
+      return {
+        allowed: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: `Payload field "${safeFieldPath}" references denied lane "${safeLaneLabel}" for restricted sink "${sink}"`,
+        sink,
+        restrictedSink: true,
+      };
+    }
+    if (policy.allowedLanes && !policy.allowedLanes.has(found.lane)) {
+      return {
+        allowed: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: `Payload field "${safeFieldPath}" references unapproved lane "${safeLaneLabel}" for restricted sink "${sink}"`,
+        sink,
+        restrictedSink: true,
+      };
+    }
+  }
+
+  // 3. Evaluate every candidate path (and all raw/decoded/slash variants) against
+  // IMMUTABLE deniedRoots FIRST, then allowedRoots.
+  const evaluatedPaths: string[] = [];
+  const resolvedLanes = new Set<string>();
+
+  for (const candidate of candidates) {
+    const candidateBase =
+      candidate.source === 'cwd' || candidate.source === 'repoPath'
+        ? candidate.baseDirOverride
+        : effectiveBaseDir;
+
+    const multiCanon = canonicalizeLanePathVariants(candidate.raw, {
+      baseDir: candidateBase,
+      homeDir: policy.homeDir,
+      deniedRoots: policy.deniedRoots,
+      caseInsensitiveDenied: policy.caseInsensitiveDenied,
+    });
+
+    if (!multiCanon.ok) {
+      return {
+        allowed: false,
+        code: multiCanon.code,
+        reason: multiCanon.reason,
+        sink,
+        restrictedSink: true,
+        matchedPath: sanitizePathForOutput(candidate.raw),
+      };
+    }
+
+    for (const { lexicalPath, resolvedPath } of multiCanon.values) {
+      // 3a. IMMUTABLE DENY PRECEDENCE: check BOTH symlink-resolved and lexical paths against deniedRoots!
+      for (const denied of policy.deniedRoots) {
+        if (
+          isInsideRoot(resolvedPath, denied.resolvedRoot, policy.caseInsensitiveDenied) ||
+          isInsideRoot(lexicalPath, denied.lexicalRoot, policy.caseInsensitiveDenied) ||
+          isInsideRoot(lexicalPath, denied.resolvedRoot, policy.caseInsensitiveDenied) ||
+          isInsideRoot(resolvedPath, denied.lexicalRoot, policy.caseInsensitiveDenied)
+        ) {
+          const laneHint = denied.lane ? ` (lane "${sanitizePathForOutput(denied.lane)}")` : '';
+          return {
+            allowed: false,
+            code: 'LANE_ISOLATION_DENIED',
+            reason: `Path resolves inside denied lane root${laneHint} for restricted sink "${sink}"`,
+            sink,
+            restrictedSink: true,
+            matchedPath: sanitizePathForOutput(resolvedPath),
+          };
+        }
+      }
+
+      // 3b. For non-strict embedded POSIX tokens in free-form prose (e.g. "GET /api/v1/users"),
+      // only enforce allowed-root membership if the path exists on disk or shares a parent with a configured root.
+      const shouldEnforceAllowed =
+        candidate.strict ||
+        hasExistingFilesystemAnchor(resolvedPath) ||
+        Array.from(policy.knownRootParents).some((parent) =>
+          isInsideRoot(resolvedPath, parent, policy.caseInsensitiveDenied)
+        );
+
+      if (!shouldEnforceAllowed) {
+        continue;
+      }
+
+      evaluatedPaths.push(resolvedPath);
+
+      // 3c. Allowed-lane verification MUST use symlink-resolved canonical path ONLY.
+      const matchedAllowed = policy.allowedRoots.find((entry) =>
+        isInsideRoot(resolvedPath, entry.resolvedRoot, false)
+      );
+
+      if (!matchedAllowed) {
+        return {
+          allowed: false,
+          code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+          reason: `Path cannot be resolved into any explicitly allowed lane for restricted sink "${sink}"`,
+          sink,
+          restrictedSink: true,
+          matchedPath: sanitizePathForOutput(resolvedPath),
+        };
+      }
+
+      resolvedLanes.add(matchedAllowed.lane);
+    }
+  }
+
+  // 4. Strict fail-closed context check: restricted sinks require verifiable lane/path context!
+  if (policy.requireContext && evaluatedPaths.length === 0) {
+    if (claimedLane && policy.allowedLanes?.has(claimedLane) && policy.allowedRoots.length === 0) {
+      resolvedLanes.add(claimedLane);
+    } else {
+      return {
+        allowed: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: `No verifiable path or repository lane context provided for restricted sink "${sink}"`,
+        sink,
+        restrictedSink: true,
+      };
+    }
+  }
+
+  if (policy.requireContext && policy.allowedRoots.length === 0 && resolvedLanes.size === 0) {
+    return {
+      allowed: false,
+      code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      reason: `No allowed lane roots are configured for restricted sink "${sink}"`,
+      sink,
+      restrictedSink: true,
+    };
+  }
+
+  const primaryLane =
+    resolvedLanes.size > 0 ? Array.from(resolvedLanes)[0] : claimedLane;
+
+  return {
+    allowed: true,
+    sink,
+    restrictedSink: true,
+    resolvedLane: primaryLane,
+    evaluatedPaths,
+  };
+}
+
+/**
+ * Enforces fail-closed repo-lane isolation and throws `LaneIsolationError` on any denial.
+ */
+export function assertLaneIsolation(
+  input: LaneCheckInput,
+  options: LaneIsolationPolicyOptions
+): LaneCheckResult {
+  const result = checkLaneIsolation(input, options);
+  if (!result.allowed) {
+    throw new LaneIsolationError(result);
+  }
+  return result;
+}
+
+/**
+ * Resolves the target sink identifier for an MCP request based on `resolveSink`, `toolSinkMap`, or `sink`.
+ */
+export function resolveRequestSink(
+  policy: LaneIsolationPolicyOptions,
+  context: {
+    method: string;
+    toolName?: string;
+    params?: Record<string, unknown>;
+  }
+): string | undefined {
+  if (policy.resolveSink) {
+    try {
+      const dynamicSink = policy.resolveSink(context);
+      if (typeof dynamicSink === 'string' && dynamicSink.trim().length > 0) {
+        return dynamicSink.trim();
+      }
+    } catch {
+      return '';
+    }
+  }
+
+  if (context.toolName && policy.toolSinkMap) {
+    for (const [pattern, mappedSink] of Object.entries(policy.toolSinkMap)) {
+      if (toolGlobToRegExp(pattern).test(context.toolName)) {
+        return mappedSink;
+      }
+    }
+  }
+
+  return policy.sink;
+}
+
+/**
+ * Extracts `LaneCheckInput` from an MCP tool/resource/prompt/response payload.
+ * Always inspects the entire `params` object (including `_meta` and sibling fields)
+ * so restricted-lane references cannot hide outside `params.arguments`.
+ */
+export function buildLaneCheckInputFromMcp(
+  sink: string | undefined,
+  method: string,
+  params?: Record<string, unknown>,
+  rawArgs?: unknown
+): LaneCheckInput {
+  if (
+    method === 'resources/read' ||
+    method === 'resources/subscribe' ||
+    method === 'resources/unsubscribe'
+  ) {
+    const uri = params && typeof params.uri === 'string' ? params.uri : undefined;
+    return {
+      sink,
+      paths: uri ? [uri] : undefined,
+      payload: params,
+    };
+  }
+
+  // B8: Include entire `params` (including `_meta` and sibling fields) alongside any `rawArgs`.
+  let payload: unknown;
+  if (params !== undefined && rawArgs !== undefined) {
+    payload = { ...params, arguments: rawArgs };
+  } else if (params !== undefined) {
+    payload = params;
+  } else {
+    payload = rawArgs;
+  }
+
+  const argSource =
+    rawArgs !== undefined
+      ? rawArgs
+      : params && isPlainRecord(params.arguments)
+        ? params.arguments
+        : params && isPlainRecord(params.result)
+          ? params.result
+          : params;
+
+  const extractField = (keys: readonly string[]): string | undefined => {
+    for (const source of [argSource, params]) {
+      if (isPlainRecord(source)) {
+        for (const k of keys) {
+          if (typeof source[k] === 'string') {
+            return source[k];
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const cwd = extractField(['cwd', 'workdir', 'workingDir', 'working_dir']);
+  const repoPath = extractField(['repoPath', 'repo_path']);
+  const lane = extractField(['lane']);
+
+  return {
+    sink,
+    cwd,
+    repoPath,
+    lane,
+    payload,
+  };
+}
+
+/**
+ * Creates a reusable lane isolation guard bound to a policy configuration, including
+ * a higher-order `wrapSinkHandler` helper that guarantees zero upstream egress on denial.
+ */
+export function createLaneGuard(policy: LaneIsolationPolicyOptions) {
+  return {
+    check(input: LaneCheckInput): LaneCheckResult {
+      return checkLaneIsolation(input, policy);
+    },
+    assert(input: LaneCheckInput): LaneCheckResult {
+      return assertLaneIsolation(input, policy);
+    },
+    wrapSinkHandler<TInput, TResult>(
+      sink: string,
+      handler: (input: TInput) => Promise<TResult> | TResult,
+      extractInput?: (input: TInput) => Omit<LaneCheckInput, 'sink'>
+    ): (input: TInput) => Promise<TResult> {
+      return async (input: TInput): Promise<TResult> => {
+        const laneInput: LaneCheckInput = extractInput
+          ? { sink, ...extractInput(input) }
+          : buildLaneCheckInputFromMcp(sink, 'tools/call', undefined, input);
+        assertLaneIsolation(laneInput, policy);
+        return await handler(input);
+      };
+    },
+  };
+}

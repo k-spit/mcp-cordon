@@ -1,3 +1,8 @@
+import {
+  buildLaneCheckInputFromMcp,
+  checkLaneIsolation,
+  resolveRequestSink,
+} from './lanes.js';
 import { hasActivePathPolicy, inspectValuePaths } from './paths.js';
 import {
   checkToolPolicy,
@@ -24,12 +29,20 @@ export class McpCordonError extends Error {
   public readonly code: number = MCP_CORDON_BLOCKED_CODE;
   public readonly ruleId: string;
   public readonly category: ViolationCategory;
+  public readonly details?: Record<string, unknown>;
 
-  constructor(ruleId: string, category: ViolationCategory) {
+  constructor(
+    ruleId: string,
+    category: ViolationCategory,
+    details?: Record<string, unknown>
+  ) {
     super(`Blocked by mcp-cordon policy (rule: ${ruleId})`);
     this.name = 'McpCordonError';
     this.ruleId = ruleId;
     this.category = category;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
 }
 
@@ -99,7 +112,11 @@ export function guardTool<TArgs extends unknown[], TResult>(
   const secretOptions = resolveEffectiveSecretOptions(options);
   const onBlock = options?.onBlock ?? 'throw';
 
-  function handleBlock(ruleId: string, category: ViolationCategory): TResult {
+  function handleBlock(
+    ruleId: string,
+    category: ViolationCategory,
+    details?: Record<string, unknown>
+  ): TResult {
     if (onBlock === 'mcp-error') {
       return {
         isError: true,
@@ -111,7 +128,7 @@ export function guardTool<TArgs extends unknown[], TResult>(
         ],
       } as TResult;
     }
-    throw new McpCordonError(ruleId, category);
+    throw new McpCordonError(ruleId, category, details);
   }
 
   return async (...callArgs: TArgs): Promise<TResult> => {
@@ -138,6 +155,72 @@ export function guardTool<TArgs extends unknown[], TResult>(
       callArgs.length === 1 && isRequestHandlerExtra(callArgs[0]);
     const hasToolInput =
       callArgs.length > 0 && callArgs[0] !== undefined && !isZeroSchemaExtra;
+
+    // 1b. Fail-closed repo-lane & sink isolation check (before handler execution)
+    // NB5: Inspect ALL non-RequestHandlerExtra arguments (not only callArgs[0]).
+    if (options?.lanes) {
+      const lanePolicy = options.lanes;
+      const laneInspectArgs = callArgs.filter(
+        (arg) => arg !== undefined && !isRequestHandlerExtra(arg)
+      );
+      let combinedArgs: unknown;
+      if (laneInspectArgs.length === 0) {
+        combinedArgs = undefined;
+      } else if (laneInspectArgs.length === 1) {
+        combinedArgs = laneInspectArgs[0];
+      } else if (
+        laneInspectArgs[0] !== null &&
+        typeof laneInspectArgs[0] === 'object' &&
+        !Array.isArray(laneInspectArgs[0])
+      ) {
+        combinedArgs = {
+          ...(laneInspectArgs[0] as Record<string, unknown>),
+          __extraArgs: laneInspectArgs.slice(1),
+        };
+      } else {
+        combinedArgs = laneInspectArgs;
+      }
+
+      const resolvedSink = resolveRequestSink(lanePolicy, {
+        method: 'tools/call',
+        toolName: name,
+        params: combinedArgs !== undefined ? { name, arguments: combinedArgs } : { name },
+      });
+      const skipUnmapped =
+        resolvedSink === undefined &&
+        (lanePolicy.toolSinkMap !== undefined || lanePolicy.resolveSink !== undefined) &&
+        lanePolicy.sink === undefined &&
+        lanePolicy.policyFilePath === undefined;
+
+      if (!skipUnmapped) {
+        const laneInput = buildLaneCheckInputFromMcp(
+          resolvedSink,
+          'tools/call',
+          undefined,
+          combinedArgs
+        );
+        const laneRes = checkLaneIsolation(laneInput, lanePolicy);
+        if (!laneRes.allowed) {
+          const ruleId = laneRes.code ?? 'LANE_ISOLATION_DENIED';
+          emitViolation(options, {
+            ruleId,
+            category: 'lane',
+            direction: 'inbound',
+            action: 'blocked',
+            method: 'tools/call',
+            toolName: name,
+            matchCount: 1,
+          });
+          return handleBlock(ruleId, 'lane', {
+            allowed: false,
+            code: ruleId,
+            reason: laneRes.reason,
+            sink: laneRes.sink,
+            ...(laneRes.matchedPath ? { matchedPath: laneRes.matchedPath } : {}),
+          });
+        }
+      }
+    }
 
     // 2. Inbound path & excluded project checks on tool arguments
     if (pathPolicyActive && hasToolInput) {

@@ -131,3 +131,20 @@ export {
   type UntrustedEnvelopeOptions,
   type UntrustedSourceKind,
 } from './untrusted.js';
+
+export {
+  assertLaneIsolation,
+  buildLaneCheckInputFromMcp,
+  canonicalizeLanePath,
+  checkLaneIsolation,
+  createLaneGuard,
+  LaneIsolationError,
+  loadLanePolicyFile,
+  MCP_CORDON_LANE_DENIED_EXIT_CODE,
+  resolveRequestSink,
+  type CanonicalizedLanePath,
+  type LaneCheckInput,
+  type LaneCheckResult,
+  type LaneDenyCode,
+  type LaneIsolationPolicyOptions,
+} from './lanes.js';

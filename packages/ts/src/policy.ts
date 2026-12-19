@@ -1,3 +1,4 @@
+import type { LaneIsolationPolicyOptions } from './lanes.js';
 import type { PathPolicyOptions } from './paths.js';
 import type { SecretScanOptions } from './secrets.js';
 
@@ -11,7 +12,8 @@ export type ViolationCategory =
   | 'size'
   | 'egress'
   | 'download'
-  | 'injection';
+  | 'injection'
+  | 'lane';
 export type ViolationDirection = 'inbound' | 'outbound' | 'error';
 export type ViolationAction = 'blocked' | 'redacted' | 'truncated' | 'audited';
 
@@ -51,6 +53,8 @@ export interface GuardOptions {
   excludeProjects?: string[];
   /** Tool allow/deny and outbound response size caps. */
   tools?: ToolPolicyOptions;
+  /** Fail-closed repo-lane & sink isolation policy. */
+  lanes?: LaneIsolationPolicyOptions;
   /** Telemetry callback invoked on every security finding or enforcement action. */
   onViolation?: (event: ViolationEvent) => void;
 }
@@ -152,14 +156,24 @@ export function emitViolation(
   return fullEvent;
 }
 
-export function createBlockedJsonRpcError(ruleId: string): {
+export function createBlockedJsonRpcError(
+  ruleId: string,
+  data?: unknown
+): {
   code: number;
   message: string;
+  data?: unknown;
 } {
-  return {
-    code: MCP_CORDON_BLOCKED_CODE,
-    message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
-  };
+  return data !== undefined
+    ? {
+        code: MCP_CORDON_BLOCKED_CODE,
+        message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+        data,
+      }
+    : {
+        code: MCP_CORDON_BLOCKED_CODE,
+        message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+      };
 }
 
 export function resolveEffectivePathOptions(

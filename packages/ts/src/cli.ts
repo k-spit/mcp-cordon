@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import {
+  checkLaneIsolation,
+  MCP_CORDON_LANE_DENIED_EXIT_CODE,
+  type LaneCheckInput,
+  type LaneIsolationPolicyOptions,
+} from './lanes.js';
+import {
   createBlockedJsonRpcError,
   type GuardOptions,
 } from './policy.js';
@@ -32,6 +38,7 @@ function printHelp(): void {
 Usage:
   mcp-cordon wrap [options] -- <command> [args...]
   mcp-cordon check [options] [--] [file | -]
+  mcp-cordon check-lane --sink <name> [options]
 
 Wrap options:
   --mode <redact|block|audit>     Secret handling mode (default: redact)
@@ -43,12 +50,38 @@ Wrap options:
   --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
   --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: ${DEFAULT_MAX_LINE_BYTES})
   --on-oversize <truncate|block>  Oversize response action (default: truncate)
+  --sink <name>                   Target sink identifier for fail-closed lane isolation
+  --lane-policy <file>            Immutable lane policy JSON/YAML file
+  --stack-yaml <file>             External lane/repo inventory YAML/JSON file
+  --restricted-sink <name>        Restricted sink identifier (repeatable)
+  --deny-lane-root <dir>          Immutable denied lane root prefix (repeatable)
+  --deny-lane <name>              Immutable denied lane name (repeatable)
+  --allow-lane-root <dir>         Explicitly allowed lane root prefix (repeatable)
+  --allow-lane <name>             Explicitly allowed lane name (repeatable)
   --config <file.json>            Load GuardOptions from a JSON config file
 
 Check options:
   --redact                        Print redacted text to stdout and exit 0 (mutually exclusive with --json)
   --json                          Emit machine-readable JSON findings (never raw secrets)
   --config <file.json>            Load secret rule options from a JSON config file
+
+Check-lane options:
+  --sink <name>                   Target sink identifier (required)
+  --path <path>                   Candidate path or file:// URI to validate (repeatable)
+  --cwd <dir>                     Working directory context
+  --repo-path <dir>               Repository root path context (alias: --repo)
+  --lane <name>                   Explicit lane label to validate
+  --policy <file>                 Immutable lane policy JSON/YAML file
+  --stack-yaml <file>             External lane/repo inventory YAML/JSON file (alias: --stack-config)
+  --restricted-sink <name>        Restricted sink identifier (repeatable)
+  --deny-root <dir>               Immutable denied lane root prefix (repeatable; alias: --deny-lane-root)
+  --deny-lane <name>              Immutable denied lane name (repeatable)
+  --allow-root <dir>              Explicitly allowed lane root prefix (repeatable; alias: --allow-lane-root)
+  --allow-lane <name>             Explicitly allowed lane name (repeatable)
+  --payload <json|text>           Inline JSON or text payload to scan for embedded paths
+  --payload-file <file|->         Read JSON or text payload from file or stdin (-)
+  --no-env                        Ignore MCP_CORDON_* environment variables
+  --json                          Emit structured JSON result (exit 0 on ALLOW, exit ${MCP_CORDON_LANE_DENIED_EXIT_CODE} on DENY)
 
 General options:
   -h, --help                      Show this help message
@@ -192,6 +225,14 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
   let maxResponseBytes: number | undefined;
   let maxLineBytes = DEFAULT_MAX_LINE_BYTES;
   let onOversize: 'truncate' | 'block' | undefined;
+  let laneSink: string | undefined;
+  let lanePolicyFilePath: string | undefined;
+  let stackConfigPath: string | undefined;
+  const restrictedSinks: string[] = [];
+  const denyLaneRoots: string[] = [];
+  const denyLanes: string[] = [];
+  const allowLaneRoots: string[] = [];
+  const allowLanes: string[] = [];
 
   for (let i = 0; i < flagArgs.length; i++) {
     const rawArg = flagArgs[i]!;
@@ -261,6 +302,55 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
           throw new Error(`Invalid --on-oversize "${res.value}". Expected truncate or block.`);
         }
         onOversize = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--sink': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        laneSink = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--lane-policy': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        lanePolicyFilePath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--stack-yaml':
+      case '--stack-config': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        stackConfigPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--restricted-sink': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        restrictedSinks.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--deny-lane-root': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        denyLaneRoots.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--deny-lane': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        denyLanes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-lane-root': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        allowLaneRoots.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-lane': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        allowLanes.push(res.value);
         i = res.nextIndex;
         break;
       }
@@ -341,6 +431,60 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
     ...(onOversize !== undefined ? { onOversize } : {}),
   };
 
+  const hasCliLanes =
+    laneSink !== undefined ||
+    lanePolicyFilePath !== undefined ||
+    stackConfigPath !== undefined ||
+    restrictedSinks.length > 0 ||
+    denyLaneRoots.length > 0 ||
+    denyLanes.length > 0 ||
+    allowLaneRoots.length > 0 ||
+    allowLanes.length > 0;
+
+  const mergedLanes: LaneIsolationPolicyOptions | undefined =
+    baseConfig.lanes || hasCliLanes
+      ? {
+          ...(baseConfig.lanes ?? {}),
+          ...(laneSink !== undefined ? { sink: laneSink } : {}),
+          ...(lanePolicyFilePath !== undefined ? { policyFilePath: lanePolicyFilePath } : {}),
+          ...(stackConfigPath !== undefined ? { stackConfigPath } : {}),
+          ...(restrictedSinks.length > 0
+            ? {
+                restrictedSinks: [
+                  ...(baseConfig.lanes?.restrictedSinks ?? []),
+                  ...restrictedSinks,
+                ],
+              }
+            : {}),
+          ...(denyLaneRoots.length > 0
+            ? {
+                deniedLaneRoots: [
+                  ...(baseConfig.lanes?.deniedLaneRoots ?? []),
+                  ...denyLaneRoots,
+                ],
+              }
+            : {}),
+          ...(denyLanes.length > 0
+            ? {
+                deniedLanes: [...(baseConfig.lanes?.deniedLanes ?? []), ...denyLanes],
+              }
+            : {}),
+          ...(allowLaneRoots.length > 0
+            ? {
+                allowedLaneRoots: [
+                  ...(baseConfig.lanes?.allowedLaneRoots ?? []),
+                  ...allowLaneRoots,
+                ],
+              }
+            : {}),
+          ...(allowLanes.length > 0
+            ? {
+                allowedLanes: [...(baseConfig.lanes?.allowedLanes ?? []), ...allowLanes],
+              }
+            : {}),
+        }
+      : undefined;
+
   return {
     help: false,
     options: {
@@ -348,6 +492,7 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
       paths: mergedPaths,
       ...(topLevelExcludeProjects ? { excludeProjects: topLevelExcludeProjects } : {}),
       tools: mergedTools,
+      ...(mergedLanes ? { lanes: mergedLanes } : {}),
     },
     maxLineBytes,
     command: cmdPart[0]!,
@@ -827,6 +972,216 @@ async function runCheck(argv: string[]): Promise<number> {
   return scanRes.matched ? 1 : 0;
 }
 
+function parsePayloadText(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      // Fall back to scanning raw text as a string payload
+      return rawText;
+    }
+  }
+  return rawText;
+}
+
+async function runCheckLane(argv: string[]): Promise<number> {
+  let sink: string | undefined;
+  const paths: string[] = [];
+  let cwd: string | undefined;
+  let repoPath: string | undefined;
+  let lane: string | undefined;
+  let policyFilePath: string | undefined;
+  let stackConfigPath: string | undefined;
+  const restrictedSinks: string[] = [];
+  const deniedLaneRoots: string[] = [];
+  const deniedLanes: string[] = [];
+  const allowedLaneRoots: string[] = [];
+  const allowedLanes: string[] = [];
+  let inlinePayload: string | undefined;
+  let payloadFile: string | undefined;
+  let useEnv = true;
+  let jsonMode = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const rawArg = argv[i]!;
+    const { flag, inlineValue } = splitLongFlag(rawArg);
+
+    switch (flag) {
+      case '--sink': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        sink = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--path': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        paths.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--cwd': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        cwd = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--repo-path':
+      case '--repo': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        repoPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--lane': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        lane = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--policy': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        policyFilePath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--stack-yaml':
+      case '--stack-config': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        stackConfigPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--restricted-sink': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        restrictedSinks.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--deny-root':
+      case '--deny-lane-root': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        deniedLaneRoots.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--deny-lane': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        deniedLanes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-root':
+      case '--allow-lane-root': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        allowedLaneRoots.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-lane': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        allowedLanes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--payload': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        inlinePayload = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--payload-file': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        payloadFile = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--no-env':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        useEnv = false;
+        break;
+      case '--json':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        jsonMode = true;
+        break;
+      case '-h':
+      case '--help':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        printHelp();
+        return 0;
+      default:
+        throw new Error(`Unknown check-lane option: ${rawArg}`);
+    }
+  }
+
+  if (inlinePayload !== undefined && payloadFile !== undefined) {
+    throw new Error('Options --payload and --payload-file are mutually exclusive.');
+  }
+
+  const hasEnvPolicyFile = useEnv && Boolean(process.env.MCP_CORDON_LANE_POLICY_FILE?.trim());
+  if ((!sink || sink.trim().length === 0) && !policyFilePath && !hasEnvPolicyFile) {
+    throw new Error('Missing required option --sink <name>.');
+  }
+
+  let payload: unknown;
+  if (inlinePayload !== undefined) {
+    payload = parsePayloadText(inlinePayload);
+  } else if (payloadFile !== undefined) {
+    const rawText =
+      payloadFile === '-'
+        ? await readAllStdin()
+        : readFileSync(payloadFile, 'utf8');
+    payload = parsePayloadText(rawText);
+  }
+
+  const input: LaneCheckInput = {
+    ...(sink !== undefined ? { sink } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(repoPath !== undefined ? { repoPath } : {}),
+    ...(lane !== undefined ? { lane } : {}),
+    ...(paths.length > 0 ? { paths } : {}),
+    ...(payload !== undefined ? { payload } : {}),
+  };
+
+  const policy: LaneIsolationPolicyOptions = {
+    ...(sink !== undefined ? { sink } : {}),
+    useEnv,
+    ...(policyFilePath !== undefined ? { policyFilePath } : {}),
+    ...(stackConfigPath !== undefined ? { stackConfigPath } : {}),
+    ...(restrictedSinks.length > 0 ? { restrictedSinks } : {}),
+    ...(deniedLaneRoots.length > 0 ? { deniedLaneRoots } : {}),
+    ...(deniedLanes.length > 0 ? { deniedLanes } : {}),
+    ...(allowedLaneRoots.length > 0 ? { allowedLaneRoots } : {}),
+    ...(allowedLanes.length > 0 ? { allowedLanes } : {}),
+  };
+
+  const result = checkLaneIsolation(input, policy);
+
+  if (jsonMode) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else if (result.allowed) {
+    const laneSuffix = result.resolvedLane ? ` (lane: ${result.resolvedLane})` : '';
+    const restrictionNote = result.restrictedSink ? '' : ' [non-restricted sink]';
+    process.stdout.write(`ALLOW: sink=${result.sink}${laneSuffix}${restrictionNote}\n`);
+  } else {
+    const pathSuffix = result.matchedPath ? ` (matchedPath: ${result.matchedPath})` : '';
+    process.stderr.write(
+      `DENY [${result.code ?? 'LANE_ISOLATION_DENIED'}]: sink=${result.sink} - ${result.reason ?? 'Policy denied'}${pathSuffix}\n`
+    );
+  }
+
+  return result.allowed ? 0 : MCP_CORDON_LANE_DENIED_EXIT_CODE;
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const [command, ...rest] = argv;
 
@@ -846,6 +1201,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   if (command === 'check') {
     return runCheck(rest);
+  }
+
+  if (command === 'check-lane') {
+    return runCheckLane(rest);
   }
 
   throw new Error(`Unknown command "${command}". Run "mcp-cordon --help" for usage.`);
