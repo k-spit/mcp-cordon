@@ -20,6 +20,7 @@ MCP servers routinely read local files, query APIs, and return rich text or erro
 - **32 ReDoS-safe secret detectors** (`spec/rules.v1.json`) with Shannon entropy checks, false-positive allowlists, and deterministic `[REDACTED:<ruleId>]` scrubbing across inbound args, outbound results, and thrown `Error` stack traces.
 - **Symlink-safe path confinement** (`fs.realpathSync` + dangling-symlink & nearest-ancestor resolution), null-byte rejection, default sensitive dotfile deny globs (`.env`, `.ssh`, `.aws`, `.gnupg`, `.git/config`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`), and **segment-exact `excludeProjects`** (`corp` blocks `work/corp/notes.md` and `corp.md` without ever false-positiving on `memory/incorporate.md`).
 - **Tool allow/deny globs & payload size caps** (`deny` always beats `allow`, plus UTF-8-safe `maxResponseBytes` truncation or `-32001` blocking).
+- **Outbound network, SSRF, download & untrusted-content guardrails**: deny-by-default outbound URL/protocol/port allowlists, full IPv4/IPv6 SSRF blocking (including decimal/hex/octal/short IPv4 and IPv4-mapped IPv6), injectable DNS-resolution & redirect-chain re-validation, magic-byte download inspection (`autoExecute: false`), and structured untrusted-data envelopes with boundary escaping & ReDoS-safe prompt-injection scanning (`spec/injection-rules.v1.json`).
 - **Zero-secret telemetry**: `ViolationEvent` callbacks report rule IDs, categories, directions, field paths, and match counts — **never** the raw secret.
 - **Zero runtime dependencies**: `"dependencies": {}`, ships dual ESM + CJS + `.d.ts` + standalone CLI binary with the ruleset bundled in.
 
@@ -92,6 +93,53 @@ npx mcp-cordon check --json ./payload.json
 
 # Stream redacted output cleanly to stdout
 cat response.txt | npx mcp-cordon check --redact
+```
+
+### 4. Guard Outbound URLs, SSRF, Redirects, Downloads & Untrusted Content
+
+```ts
+import {
+  checkOutboundUrl,
+  validateResolvedAddresses,
+  validateRedirectChain,
+  inspectDownload,
+  wrapUntrustedContent,
+} from 'mcp-cordon';
+
+const policy = {
+  allowedDomains: ['api.example.com', '*.cdn.example.com'],
+  blockedCidrs: ['192.168.50.0/24'],
+  maxRedirects: 5,
+};
+
+// 1. Deny-by-default URL & SSRF check (blocks http:, userinfo, localhost, RFC1918, metadata, octal/hex/mapped IPs)
+const urlCheck = checkOutboundUrl('https://api.example.com/v1/report', policy);
+
+// 2. Re-validate DNS-resolved IPs before opening a socket (blocks DNS rebinding)
+const dnsCheck = validateResolvedAddresses('https://api.example.com/v1/report', ['93.184.216.34'], policy);
+
+// 3. Re-validate every redirect hop (relative targets, loops, HTTPS downgrades, SSRF)
+const redirectCheck = validateRedirectChain(
+  'https://api.example.com/download',
+  [{ location: 'https://assets.cdn.example.com/report.pdf', resolvedIps: ['93.184.216.34'] }],
+  policy
+);
+
+// 4. Inspect downloaded artifacts by extension, Content-Type, size, and leading magic bytes
+const dl = inspectDownload({
+  filename: 'report.pdf',
+  contentType: 'application/pdf',
+  bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]),
+});
+// dl.verdict === 'allow' | 'quarantine' | 'block', dl.autoExecute === false (always)
+
+// 5. Separate untrusted external data from control instructions & scan for prompt-injection patterns
+const envelope = wrapUntrustedContent(fetchedText, {
+  sourceKind: 'web',
+  origin: 'https://api.example.com/v1/report',
+});
+// envelope.trust === 'untrusted', envelope.instructionsAllowed === false
+// envelope.framedText escapes fake </untrusted_data> closing tags; envelope.injectionScan flags risks
 ```
 
 ---

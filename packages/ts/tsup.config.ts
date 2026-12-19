@@ -8,6 +8,8 @@ const repoRoot = resolve(__dirname, '../..');
 const distDir = resolve(__dirname, 'dist');
 const rulesPath = resolve(repoRoot, 'spec/rules.v1.json');
 const rulesJson = JSON.parse(readFileSync(rulesPath, 'utf8'));
+const injectionRulesPath = resolve(repoRoot, 'spec/injection-rules.v1.json');
+const injectionRulesJson = JSON.parse(readFileSync(injectionRulesPath, 'utf8'));
 const pkgJson = JSON.parse(
   readFileSync(resolve(__dirname, 'package.json'), 'utf8')
 ) as { version: string };
@@ -27,10 +29,12 @@ export default defineConfig([
     splitting: false,
     define: {
       __BUNDLED_RULES_V1__: JSON.stringify(rulesJson),
+      __BUNDLED_INJECTION_RULES_V1__: JSON.stringify(injectionRulesJson),
     },
     onSuccess: async () => {
       mkdirSync(distDir, { recursive: true });
       copyFileSync(rulesPath, resolve(distDir, 'rules.v1.json'));
+      copyFileSync(injectionRulesPath, resolve(distDir, 'injection-rules.v1.json'));
       copyFileSync(resolve(repoRoot, 'README.md'), resolve(__dirname, 'README.md'));
       copyFileSync(resolve(repoRoot, 'LICENSE'), resolve(__dirname, 'LICENSE'));
     },
@@ -49,6 +53,7 @@ export default defineConfig([
     },
     define: {
       __BUNDLED_RULES_V1__: JSON.stringify(rulesJson),
+      __BUNDLED_INJECTION_RULES_V1__: JSON.stringify(injectionRulesJson),
       __MCP_CORDON_VERSION__: JSON.stringify(pkgJson.version),
     },
   },

@@ -22,7 +22,9 @@ from .secrets import SecretScanOptions, coerce_secret_scan_options, redact_text
 
 MCP_CORDON_BLOCKED_CODE = -32001
 
-ViolationCategory = Literal["secret", "path", "project", "tool", "size"]
+ViolationCategory = Literal[
+    "secret", "path", "project", "tool", "size", "egress", "download", "injection"
+]
 ViolationDirection = Literal["inbound", "outbound", "error"]
 ViolationAction = Literal["blocked", "redacted", "truncated", "audited"]
 OversizeAction = Literal["truncate", "block"]

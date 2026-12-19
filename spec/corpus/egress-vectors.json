@@ -1,0 +1,665 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared outbound URL policy, SSRF IP normalization, DNS resolution, and redirect-chain test vectors for TS and Python parity.",
+  "ipCases": [
+    {
+      "id": "ip_ipv4_loopback_standard",
+      "input": "127.0.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_loopback_decimal_int",
+      "input": "2130706433",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_loopback_hex",
+      "input": "0x7f000001",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_loopback_short_two_part",
+      "input": "127.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_loopback_short_three_part",
+      "input": "127.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_loopback_octal",
+      "input": "0177.0.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_loopback_mixed_octal_hex",
+      "input": "0177.0x0.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv4_unspecified_zero",
+      "input": "0.0.0.0",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "0.0.0.0",
+      "expectedCategory": "unspecified"
+    },
+    {
+      "id": "ip_ipv4_unspecified_single_zero",
+      "input": "0",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "0.0.0.0",
+      "expectedCategory": "unspecified"
+    },
+    {
+      "id": "ip_ipv4_rfc1918_10",
+      "input": "10.20.30.40",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "10.20.30.40",
+      "expectedCategory": "private"
+    },
+    {
+      "id": "ip_ipv4_rfc1918_172",
+      "input": "172.16.0.5",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "172.16.0.5",
+      "expectedCategory": "private"
+    },
+    {
+      "id": "ip_ipv4_rfc1918_192",
+      "input": "192.168.1.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "192.168.1.1",
+      "expectedCategory": "private"
+    },
+    {
+      "id": "ip_ipv4_metadata_standard",
+      "input": "169.254.169.254",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "169.254.169.254",
+      "expectedCategory": "link_local"
+    },
+    {
+      "id": "ip_ipv4_metadata_decimal",
+      "input": "2852039166",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "169.254.169.254",
+      "expectedCategory": "link_local"
+    },
+    {
+      "id": "ip_ipv4_metadata_hex",
+      "input": "0xa9fea9fe",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "169.254.169.254",
+      "expectedCategory": "link_local"
+    },
+    {
+      "id": "ip_ipv4_cgnat",
+      "input": "100.64.10.5",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "100.64.10.5",
+      "expectedCategory": "cgnat"
+    },
+    {
+      "id": "ip_ipv4_multicast",
+      "input": "224.0.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "224.0.0.1",
+      "expectedCategory": "multicast"
+    },
+    {
+      "id": "ip_ipv4_reserved",
+      "input": "240.0.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "240.0.0.1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv4_public_cloudflare",
+      "input": "1.1.1.1",
+      "expectedAllowed": true,
+      "expectedVersion": 4,
+      "expectedCanonical": "1.1.1.1"
+    },
+    {
+      "id": "ip_ipv4_public_example",
+      "input": "93.184.216.34",
+      "expectedAllowed": true,
+      "expectedVersion": 4,
+      "expectedCanonical": "93.184.216.34"
+    },
+    {
+      "id": "ip_ipv6_loopback_compressed",
+      "input": "::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "::1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv6_loopback_bracketed_full",
+      "input": "[0:0:0:0:0:0:0:1]",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "::1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv6_unspecified",
+      "input": "::",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "::",
+      "expectedCategory": "unspecified"
+    },
+    {
+      "id": "ip_ipv6_mapped_loopback_dotted",
+      "input": "::ffff:127.0.0.1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "::ffff:127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv6_mapped_loopback_hex",
+      "input": "::ffff:7f00:1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "::ffff:127.0.0.1",
+      "expectedCategory": "loopback"
+    },
+    {
+      "id": "ip_ipv6_mapped_metadata_hex",
+      "input": "[0:0:0:0:0:ffff:a9fe:a9fe]",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "::ffff:169.254.169.254",
+      "expectedCategory": "link_local"
+    },
+    {
+      "id": "ip_ipv6_link_local_with_zone_id",
+      "input": "fe80::1%eth0",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "fe80::1",
+      "expectedCategory": "link_local"
+    },
+    {
+      "id": "ip_ipv6_link_local_bracketed_encoded_zone_id",
+      "input": "[fe80::1%25en0]",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "fe80::1",
+      "expectedCategory": "link_local"
+    },
+    {
+      "id": "ip_ipv6_aws_imds_ula",
+      "input": "fd00:ec2::254",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "fd00:ec2::254",
+      "expectedCategory": "private"
+    },
+    {
+      "id": "ip_ipv6_multicast",
+      "input": "ff02::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "ff02::1",
+      "expectedCategory": "multicast"
+    },
+    {
+      "id": "ip_ipv6_nat64_metadata",
+      "input": "64:ff9b::169.254.169.254",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "64:ff9b::a9fe:a9fe",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_6to4_loopback",
+      "input": "2002:7f00:1::1",
+      "expectedAllowed": false,
+      "expectedVersion": 6,
+      "expectedCanonical": "2002:7f00:1::1",
+      "expectedCategory": "reserved"
+    },
+    {
+      "id": "ip_ipv6_public_cloudflare",
+      "input": "2606:4700:4700::1111",
+      "expectedAllowed": true,
+      "expectedVersion": 6,
+      "expectedCanonical": "2606:4700:4700::1111"
+    },
+    {
+      "id": "ip_custom_blocked_cidr_match",
+      "input": "198.51.100.42",
+      "blockedCidrs": ["198.51.100.0/24"],
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "198.51.100.42"
+    },
+    {
+      "id": "ip_custom_blocked_public_cidr_match",
+      "input": "93.184.216.34",
+      "blockedCidrs": ["93.184.216.0/24"],
+      "expectedAllowed": false,
+      "expectedVersion": 4,
+      "expectedCanonical": "93.184.216.34",
+      "expectedCategory": "custom_blocked_cidr"
+    }
+  ],
+  "urlCases": [
+    {
+      "id": "url_deny_by_default_empty_policy",
+      "url": "https://api.example.com/v1/items",
+      "policy": {},
+      "expectedAllowed": false,
+      "expectedReason": "domain_not_allowed"
+    },
+    {
+      "id": "url_allow_exact_https",
+      "url": "https://api.example.com/v1/items?page=1",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": true
+    },
+    {
+      "id": "url_block_http_by_default",
+      "url": "http://api.example.com/v1/items",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "protocol_not_allowed"
+    },
+    {
+      "id": "url_allow_http_when_opted_in",
+      "url": "http://api.example.com/v1/items",
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "allowedProtocols": ["https:", "http:"]
+      },
+      "expectedAllowed": true
+    },
+    {
+      "id": "url_block_file_scheme",
+      "url": "file:///etc/passwd",
+      "policy": { "allowedDomains": ["example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "protocol_not_allowed"
+    },
+    {
+      "id": "url_block_gopher_scheme",
+      "url": "gopher://127.0.0.1:6379/_INFO",
+      "policy": { "allowedDomains": ["example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "protocol_not_allowed"
+    },
+    {
+      "id": "url_wildcard_subdomain_match",
+      "url": "https://docs.sub.example.com/guide",
+      "policy": { "allowedDomains": ["*.example.com"] },
+      "expectedAllowed": true
+    },
+    {
+      "id": "url_wildcard_dot_boundary_reject_suffix_spoof",
+      "url": "https://evil-example.com/steal",
+      "policy": { "allowedDomains": ["*.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "domain_not_allowed"
+    },
+    {
+      "id": "url_wildcard_does_not_match_apex",
+      "url": "https://example.com/",
+      "policy": { "allowedDomains": ["*.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "domain_not_allowed"
+    },
+    {
+      "id": "url_block_non_default_port",
+      "url": "https://api.example.com:8443/v1",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "port_not_allowed"
+    },
+    {
+      "id": "url_allow_explicit_port",
+      "url": "https://api.example.com:8443/v1",
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "allowedPorts": [443, 8443]
+      },
+      "expectedAllowed": true
+    },
+    {
+      "id": "url_reject_userinfo",
+      "urlParts": ["https://user", ":pass", "@api.example.com/v1"],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "userinfo_not_allowed"
+    },
+    {
+      "id": "url_reject_userinfo_spoof_host",
+      "url": "https://api.example.com@127.0.0.1/",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "userinfo_not_allowed"
+    },
+    {
+      "id": "url_reject_backslash_smuggling",
+      "url": "https://api.example.com\\@127.0.0.1/",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_url"
+    },
+    {
+      "id": "url_reject_embedded_crlf_and_whitespace",
+      "url": "https://api.example.com/v1\r\nX-Injected: 1",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_url"
+    },
+    {
+      "id": "url_reject_encoded_crlf_smuggling",
+      "url": "https://api.example.com/v1%0d%0aHost:%20evil.com",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "encoding_smuggling"
+    },
+    {
+      "id": "url_reject_trailing_dot_bypass",
+      "url": "https://api.example.com./v1",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_host"
+    },
+    {
+      "id": "url_reject_empty_host",
+      "url": "https:///v1/items",
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "invalid_host"
+    },
+    {
+      "id": "url_ssrf_block_localhost",
+      "url": "https://localhost/admin",
+      "policy": { "allowedDomains": ["localhost"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_localhost_trailing_dot",
+      "url": "https://localhost./admin",
+      "policy": { "allowedDomains": ["localhost"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_dot_local",
+      "url": "https://printer.local/status",
+      "policy": { "allowedDomains": ["*.local"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_metadata_google_internal",
+      "url": "http://metadata.google.internal/computeMetadata/v1/",
+      "policy": {
+        "allowedDomains": ["*.internal", "metadata.google.internal"],
+        "allowedProtocols": ["https:", "http:"]
+      },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_decimal_loopback",
+      "url": "https://2130706433/secret",
+      "policy": { "allowedDomains": ["2130706433", "127.0.0.1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_hex_loopback",
+      "url": "https://0x7f000001/secret",
+      "policy": { "allowedDomains": ["0x7f000001", "127.0.0.1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_octal_loopback",
+      "url": "https://0177.0.0.1/secret",
+      "policy": { "allowedDomains": ["0177.0.0.1", "127.0.0.1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_short_loopback",
+      "url": "https://127.1/secret",
+      "policy": { "allowedDomains": ["127.1", "127.0.0.1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_ipv4_mapped_ipv6_loopback",
+      "url": "https://[::ffff:127.0.0.1]/secret",
+      "policy": { "allowedDomains": ["::ffff:127.0.0.1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_ipv4_mapped_ipv6_hex",
+      "url": "https://[::ffff:7f00:1]/secret",
+      "policy": { "allowedDomains": ["::ffff:7f00:1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_ipv6_zone_id_link_local",
+      "url": "https://[fe80::1%25eth0]/",
+      "policy": { "allowedDomains": ["fe80::1"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_ssrf_block_aws_ipv6_imds",
+      "url": "http://[fd00:ec2::254]/latest/meta-data/",
+      "policy": {
+        "allowedDomains": ["fd00:ec2::254"],
+        "allowedProtocols": ["https:", "http:"]
+      },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "url_custom_blocked_host_beats_allowlist",
+      "url": "https://admin.example.com/dashboard",
+      "policy": {
+        "allowedDomains": ["*.example.com"],
+        "blockedHosts": ["admin.example.com"]
+      },
+      "expectedAllowed": false,
+      "expectedReason": "host_blocked"
+    }
+  ],
+  "dnsCases": [
+    {
+      "id": "dns_allow_public_ips",
+      "url": "https://api.example.com/v1",
+      "resolvedIps": ["93.184.216.34", "2606:4700:4700::1111"],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": true
+    },
+    {
+      "id": "dns_block_empty_resolution",
+      "url": "https://api.example.com/v1",
+      "resolvedIps": [],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "dns_resolution_empty"
+    },
+    {
+      "id": "dns_block_rebinding_mixed_private_ip",
+      "url": "https://api.example.com/v1",
+      "resolvedIps": ["93.184.216.34", "10.0.0.5"],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "dns_block_rebinding_mapped_metadata",
+      "url": "https://api.example.com/v1",
+      "resolvedIps": ["::ffff:169.254.169.254"],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    },
+    {
+      "id": "dns_block_custom_cidr",
+      "url": "https://api.example.com/v1",
+      "resolvedIps": ["93.184.216.34"],
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "blockedCidrs": ["93.184.216.0/24"]
+      },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked"
+    }
+  ],
+  "redirectCases": [
+    {
+      "id": "redirect_allow_relative_same_origin",
+      "initialUrl": "https://api.example.com/v1/old",
+      "hops": [{ "location": "/v2/new" }],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": true,
+      "expectedFinalUrl": "https://api.example.com/v2/new"
+    },
+    {
+      "id": "redirect_allow_allowed_subdomain_chain",
+      "initialUrl": "https://api.example.com/download",
+      "hops": [
+        { "location": "https://cdn.example.com/asset/1" },
+        { "location": "../asset/2" }
+      ],
+      "policy": { "allowedDomains": ["*.example.com"] },
+      "expectedAllowed": true,
+      "expectedFinalUrl": "https://cdn.example.com/asset/2"
+    },
+    {
+      "id": "redirect_block_to_metadata_ip",
+      "initialUrl": "https://api.example.com/fetch",
+      "hops": [{ "location": "http://169.254.169.254/latest/meta-data/" }],
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "allowedProtocols": ["https:", "http:"]
+      },
+      "expectedAllowed": false,
+      "expectedBlockedAtHop": 0
+    },
+    {
+      "id": "redirect_block_protocol_relative_metadata",
+      "initialUrl": "https://api.example.com/fetch",
+      "hops": [{ "location": "//169.254.169.254/latest/meta-data/" }],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked",
+      "expectedBlockedAtHop": 0
+    },
+    {
+      "id": "redirect_block_disallowed_domain",
+      "initialUrl": "https://api.example.com/go",
+      "hops": [{ "location": "https://evil.invalid/payload" }],
+      "policy": { "allowedDomains": ["api.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "domain_not_allowed",
+      "expectedBlockedAtHop": 0
+    },
+    {
+      "id": "redirect_block_https_downgrade",
+      "initialUrl": "https://api.example.com/secure",
+      "hops": [{ "location": "http://api.example.com/insecure" }],
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "allowedProtocols": ["https:", "http:"]
+      },
+      "expectedAllowed": false,
+      "expectedReason": "protocol_downgrade",
+      "expectedBlockedAtHop": 0
+    },
+    {
+      "id": "redirect_block_max_hops_exceeded",
+      "initialUrl": "https://api.example.com/step0",
+      "hops": [
+        { "location": "/step1" },
+        { "location": "/step2" },
+        { "location": "/step3" }
+      ],
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "maxRedirects": 2
+      },
+      "expectedAllowed": false,
+      "expectedReason": "max_redirects_exceeded",
+      "expectedBlockedAtHop": 2
+    },
+    {
+      "id": "redirect_block_loop",
+      "initialUrl": "https://api.example.com/a",
+      "hops": [
+        { "location": "/b" },
+        { "location": "/a" }
+      ],
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "maxRedirects": 5
+      },
+      "expectedAllowed": false,
+      "expectedReason": "redirect_loop",
+      "expectedBlockedAtHop": 1
+    },
+    {
+      "id": "redirect_block_dns_rebinding_on_hop",
+      "initialUrl": "https://api.example.com/start",
+      "hops": [
+        {
+          "location": "https://cdn.example.com/file",
+          "resolvedIps": ["127.0.0.1"]
+        }
+      ],
+      "policy": { "allowedDomains": ["*.example.com"] },
+      "expectedAllowed": false,
+      "expectedReason": "ssrf_blocked",
+      "expectedBlockedAtHop": 0
+    }
+  ]
+}

@@ -1,0 +1,145 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  detectMagicFileType,
+  inspectDownload,
+  type DownloadPolicyOptions,
+} from '../src/index.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, '../../..');
+
+interface DownloadVector {
+  id: string;
+  url?: string;
+  filename?: string;
+  contentType?: string;
+  magicHex?: string;
+  byteLength?: number;
+  policy?: DownloadPolicyOptions;
+  expectedVerdict: 'allow' | 'quarantine' | 'block';
+  expectedDetectedType?: string;
+  expectedReasonsInclude?: string[];
+}
+
+const vectors = JSON.parse(
+  readFileSync(resolve(repoRoot, 'spec/corpus/download-vectors.json'), 'utf8')
+) as {
+  schemaVersion: number;
+  cases: DownloadVector[];
+};
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+describe('spec/corpus/download-vectors.json parity', () => {
+  it('passes all download inspection vectors with autoExecute === false invariant', () => {
+    for (const tc of vectors.cases) {
+      const bytes = tc.magicHex ? hexToBytes(tc.magicHex) : undefined;
+      const res = inspectDownload(
+        {
+          url: tc.url,
+          filename: tc.filename,
+          contentType: tc.contentType,
+          byteLength: tc.byteLength,
+          bytes,
+        },
+        tc.policy
+      );
+
+      expect(res.autoExecute, `Case ${tc.id} autoExecute invariant`).toBe(false);
+      expect(res.verdict, `Case ${tc.id} verdict`).toBe(tc.expectedVerdict);
+      if (tc.expectedDetectedType) {
+        expect(res.detectedType, `Case ${tc.id} detectedType`).toBe(
+          tc.expectedDetectedType
+        );
+      }
+      if (tc.expectedReasonsInclude) {
+        for (const expectedReason of tc.expectedReasonsInclude) {
+          expect(
+            res.reasons,
+            `Case ${tc.id} missing reason ${expectedReason} (got ${res.reasons.join(', ')})`
+          ).toContain(expectedReason);
+        }
+      }
+    }
+  });
+});
+
+describe('adversarial download edge cases', () => {
+  it('detects POSIX ustar TAR magic at offset 257 and quarantines by default', () => {
+    const tarHeader = new Uint8Array(512);
+    tarHeader.set(Buffer.from('ustar', 'ascii'), 257);
+    expect(detectMagicFileType(tarHeader)).toBe('tar');
+
+    const res = inspectDownload({
+      filename: 'archive.tar',
+      contentType: 'application/x-tar',
+      bytes: tarHeader,
+    });
+    expect(res.verdict).toBe('quarantine');
+    expect(res.autoExecute).toBe(false);
+    expect(res.detectedType).toBe('tar');
+    expect(res.reasons).toContain('archive_content');
+  });
+
+  it('catches Windows trailing-dot executable extension spoofing and URL vs filename mismatches', () => {
+    const trailingDot = inspectDownload({
+      filename: 'payload.exe.  ',
+      contentType: 'text/plain',
+      bytes: Buffer.from('hello', 'utf8'),
+    });
+    expect(trailingDot.verdict).toBe('block');
+    expect(trailingDot.autoExecute).toBe(false);
+    expect(trailingDot.reasons).toContain('dangerous_extension');
+
+    const urlExeFilenameTxt = inspectDownload({
+      url: 'https://cdn.example.com/drop/script.sh?download=1',
+      filename: 'notes.txt',
+      contentType: 'text/plain',
+      bytes: Buffer.from('echo hi', 'utf8'),
+    });
+    expect(urlExeFilenameTxt.verdict).toBe('block');
+    expect(urlExeFilenameTxt.reasons).toContain('dangerous_extension');
+  });
+
+  it('enforces explicit allowedContentTypes, allowedExtensions, negative byteLength, and archiveAction=block', () => {
+    const negSize = inspectDownload({
+      filename: 'doc.pdf',
+      contentType: 'application/pdf',
+      byteLength: -1,
+    });
+    expect(negSize.verdict).toBe('block');
+    expect(negSize.reasons).toContain('invalid_size');
+
+    const disallowedMime = inspectDownload(
+      {
+        filename: 'image.png',
+        contentType: 'image/png',
+        bytes: hexToBytes('89504e470d0a1a0a'),
+      },
+      { allowedContentTypes: ['application/pdf'], allowedExtensions: ['.pdf'] }
+    );
+    expect(disallowedMime.verdict).toBe('block');
+    expect(disallowedMime.reasons).toContain('content_type_not_allowed');
+    expect(disallowedMime.reasons).toContain('extension_not_allowed');
+
+    const blockedZip = inspectDownload(
+      {
+        filename: 'bundle.zip',
+        contentType: 'application/zip',
+        bytes: hexToBytes('504b030414000000'),
+      },
+      { archiveAction: 'block' }
+    );
+    expect(blockedZip.verdict).toBe('block');
+    expect(blockedZip.autoExecute).toBe(false);
+  });
+});

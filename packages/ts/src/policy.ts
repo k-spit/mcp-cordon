@@ -3,7 +3,15 @@ import type { SecretScanOptions } from './secrets.js';
 
 export const MCP_CORDON_BLOCKED_CODE = -32001;
 
-export type ViolationCategory = 'secret' | 'path' | 'project' | 'tool' | 'size';
+export type ViolationCategory =
+  | 'secret'
+  | 'path'
+  | 'project'
+  | 'tool'
+  | 'size'
+  | 'egress'
+  | 'download'
+  | 'injection';
 export type ViolationDirection = 'inbound' | 'outbound' | 'error';
 export type ViolationAction = 'blocked' | 'redacted' | 'truncated' | 'audited';
 

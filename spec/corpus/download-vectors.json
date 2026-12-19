@@ -1,0 +1,229 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared download content-type, magic-byte, executable, mismatch, and zero-auto-execution test vectors for TS and Python parity.",
+  "cases": [
+    {
+      "id": "dl_allow_valid_pdf",
+      "filename": "report.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 4096,
+      "expectedVerdict": "allow",
+      "expectedDetectedType": "pdf"
+    },
+    {
+      "id": "dl_allow_valid_png",
+      "url": "https://cdn.example.com/images/chart.png?v=2",
+      "contentType": "image/png",
+      "magicHex": "89504e470d0a1a0a0000000d49484452",
+      "byteLength": 2048,
+      "expectedVerdict": "allow",
+      "expectedDetectedType": "png"
+    },
+    {
+      "id": "dl_allow_valid_json",
+      "filename": "data.json",
+      "contentType": "application/json; charset=utf-8",
+      "magicHex": "7b226f6b223a747275657d",
+      "byteLength": 11,
+      "expectedVerdict": "allow"
+    },
+    {
+      "id": "dl_allow_valid_docx_zip_container",
+      "filename": "memo.docx",
+      "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "magicHex": "504b030414000600",
+      "byteLength": 8192,
+      "expectedVerdict": "allow",
+      "expectedDetectedType": "zip"
+    },
+    {
+      "id": "dl_block_spoofed_pdf_with_elf",
+      "filename": "invoice.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "7f454c4602010100",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "elf",
+      "expectedReasonsInclude": ["executable_magic", "content_mismatch"]
+    },
+    {
+      "id": "dl_block_spoofed_png_with_pe_mz",
+      "filename": "avatar.png",
+      "contentType": "image/png",
+      "magicHex": "4d5a900003000000",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "pe_mz",
+      "expectedReasonsInclude": ["executable_magic", "content_mismatch"]
+    },
+    {
+      "id": "dl_block_spoofed_pdf_with_shebang",
+      "filename": "readme.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "23212f62696e2f73680a",
+      "byteLength": 128,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "shebang_script",
+      "expectedReasonsInclude": ["executable_magic", "content_mismatch"]
+    },
+    {
+      "id": "dl_block_macho_64_le",
+      "filename": "helper.dat",
+      "contentType": "application/octet-stream",
+      "magicHex": "cffaedfe07000001",
+      "byteLength": 2048,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "macho_64",
+      "expectedReasonsInclude": ["executable_magic"]
+    },
+    {
+      "id": "dl_block_macho_32_be",
+      "filename": "tool.bin",
+      "contentType": "application/octet-stream",
+      "magicHex": "feedface00000007",
+      "byteLength": 2048,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "macho_32",
+      "expectedReasonsInclude": ["executable_magic"]
+    },
+    {
+      "id": "dl_block_macho_universal",
+      "filename": "fatbin",
+      "contentType": "application/octet-stream",
+      "magicHex": "cafebabe00000002",
+      "byteLength": 4096,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "macho_universal",
+      "expectedReasonsInclude": ["executable_magic"]
+    },
+    {
+      "id": "dl_block_java_class",
+      "filename": "Payload.dat",
+      "contentType": "application/octet-stream",
+      "magicHex": "cafebabe0000003d",
+      "byteLength": 512,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "java_class",
+      "expectedReasonsInclude": ["executable_magic"]
+    },
+    {
+      "id": "dl_block_windows_lnk",
+      "filename": "document.lnk",
+      "contentType": "application/octet-stream",
+      "magicHex": "4c0000000114020000000000c000000000000046",
+      "byteLength": 512,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "windows_lnk",
+      "expectedReasonsInclude": ["executable_magic", "dangerous_extension"]
+    },
+    {
+      "id": "dl_block_msi_ole",
+      "filename": "installer.msi",
+      "contentType": "application/x-msi",
+      "magicHex": "d0cf11e0a1b11ae1",
+      "byteLength": 4096,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "ole_compound",
+      "expectedReasonsInclude": ["dangerous_extension", "dangerous_content_type"]
+    },
+    {
+      "id": "dl_block_wasm",
+      "filename": "module.bin",
+      "contentType": "application/octet-stream",
+      "magicHex": "0061736d01000000",
+      "byteLength": 256,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "wasm",
+      "expectedReasonsInclude": ["executable_magic"]
+    },
+    {
+      "id": "dl_block_double_extension_exe",
+      "filename": "statement.pdf.exe",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["dangerous_extension"]
+    },
+    {
+      "id": "dl_block_dangerous_content_type",
+      "filename": "update.txt",
+      "contentType": "application/x-msdownload",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["dangerous_content_type"]
+    },
+    {
+      "id": "dl_block_size_limit_exceeded",
+      "filename": "huge.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 20000000,
+      "policy": { "maxBytes": 1048576 },
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["max_bytes_exceeded"]
+    },
+    {
+      "id": "dl_quarantine_zip_archive",
+      "filename": "bundle.zip",
+      "contentType": "application/zip",
+      "magicHex": "504b030414000000",
+      "byteLength": 1024,
+      "expectedVerdict": "quarantine",
+      "expectedDetectedType": "zip",
+      "expectedReasonsInclude": ["archive_content"]
+    },
+    {
+      "id": "dl_quarantine_gzip_archive",
+      "filename": "logs.tar.gz",
+      "contentType": "application/gzip",
+      "magicHex": "1f8b080000000000",
+      "byteLength": 1024,
+      "expectedVerdict": "quarantine",
+      "expectedDetectedType": "gzip",
+      "expectedReasonsInclude": ["archive_content"]
+    },
+    {
+      "id": "dl_quarantine_rar_archive",
+      "filename": "backup.rar",
+      "contentType": "application/vnd.rar",
+      "magicHex": "526172211a070100",
+      "byteLength": 1024,
+      "expectedVerdict": "quarantine",
+      "expectedDetectedType": "rar",
+      "expectedReasonsInclude": ["archive_content"]
+    },
+    {
+      "id": "dl_quarantine_ole_legacy_doc",
+      "filename": "legacy.doc",
+      "contentType": "application/msword",
+      "magicHex": "d0cf11e0a1b11ae1",
+      "byteLength": 4096,
+      "expectedVerdict": "quarantine",
+      "expectedDetectedType": "ole_compound",
+      "expectedReasonsInclude": ["ole_compound_content"]
+    },
+    {
+      "id": "dl_block_spoofed_pdf_with_zip",
+      "filename": "fake.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "504b030414000000",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "zip",
+      "expectedReasonsInclude": ["content_mismatch"]
+    },
+    {
+      "id": "dl_block_spoofed_png_with_ole",
+      "filename": "photo.png",
+      "contentType": "image/png",
+      "magicHex": "d0cf11e0a1b11ae1",
+      "byteLength": 1024,
+      "expectedVerdict": "block",
+      "expectedDetectedType": "ole_compound",
+      "expectedReasonsInclude": ["content_mismatch"]
+    }
+  ]
+}

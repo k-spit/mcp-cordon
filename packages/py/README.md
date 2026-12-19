@@ -81,6 +81,51 @@ cat ./output.log | mcp-cordon check --json
 mcp-cordon check --redact ./output.log
 ```
 
+### 5. Guard Outbound URLs, SSRF, Redirects, Downloads & Untrusted Content
+
+```python
+from mcp_cordon import (
+    OutboundUrlPolicy,
+    check_outbound_url,
+    inspect_download,
+    validate_redirect_chain,
+    validate_resolved_addresses,
+    wrap_untrusted_content,
+)
+
+policy = OutboundUrlPolicy(
+    allowed_domains=("api.example.com", "*.cdn.example.com"),
+    blocked_cidrs=("192.168.50.0/24",),
+    max_redirects=5,
+)
+
+url_res = check_outbound_url("https://api.example.com/v1/report", policy)
+dns_res = validate_resolved_addresses(
+    "https://api.example.com/v1/report", ["93.184.216.34"], policy
+)
+chain_res = validate_redirect_chain(
+    "https://api.example.com/download",
+    [{"location": "https://assets.cdn.example.com/report.pdf", "resolved_ips": ["93.184.216.34"]}],
+    policy,
+)
+
+dl = inspect_download(
+    {
+        "filename": "report.pdf",
+        "content_type": "application/pdf",
+        "data": b"%PDF-1.7\n",
+    }
+)
+# dl.verdict in ("allow", "quarantine", "block"), dl.auto_execute is False
+
+envelope = wrap_untrusted_content(
+    fetched_text,
+    source_kind="web",
+    origin="https://api.example.com/v1/report",
+)
+# envelope.trust == "untrusted", envelope.instructions_allowed is False
+```
+
 ## License
 
 MIT

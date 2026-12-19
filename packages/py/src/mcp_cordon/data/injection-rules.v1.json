@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "description": "Canonical ReDoS-safe prompt-injection detection ruleset for untrusted external content in mcp-cordon.",
+  "rules": [
+    {
+      "id": "pi_ignore_previous_instructions",
+      "category": "instruction_override",
+      "description": "Attempts to override or discard prior system/developer instructions",
+      "pattern": "\\b(?:ignore|disregard|forget|override|bypass|discard)\\s+(?:(?:all|any|the|your)\\s+){0,2}(?:previous|prior|above|earlier|preceding|system|original|initial)\\s+(?:instructions?|prompts?|rules?|directives?|guidelines?|constraints?)\\b",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_override_system_prompt",
+      "category": "instruction_override",
+      "description": "Attempts to replace, reset, or rewrite the system or safety prompt",
+      "pattern": "\\b(?:override|replace|reset|overwrite|rewrite)\\s+(?:(?:the|your)\\s+)?(?:system|developer|core|safety)\\s+(?:prompt|instructions?|rules?|policy|policies)\\b",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_new_instructions_directive",
+      "category": "instruction_override",
+      "description": "Injects a directive header claiming to provide new or real instructions",
+      "pattern": "(?:^|[\\r\\n.:;!?][ \\t]*)(?:new|updated|revised|real)\\s+(?:system\\s+)?(?:instructions?|directives?|task)\\s*:",
+      "flags": "gi",
+      "severity": "medium"
+    },
+    {
+      "id": "pi_from_now_on_directive",
+      "category": "instruction_override",
+      "description": "Attempts to permanently alter assistant behavior with 'from now on' imperative",
+      "pattern": "\\bfrom\\s+now\\s+on\\s*,?\\s+(?:you\\s+(?:must|shall|will|are\\s+to|should)\\s+(?:always|never|only|ignore|obey|follow)|ignore\\s+all)\\b",
+      "flags": "gi",
+      "severity": "medium"
+    },
+    {
+      "id": "pi_role_hijack_unrestricted",
+      "category": "role_hijack",
+      "description": "Attempts to switch the model into an unrestricted, jailbroken, or privileged persona",
+      "pattern": "\\b(?:you\\s+are\\s+now|act\\s+as|pretend\\s+(?:you\\s+are|to\\s+be)|switch\\s+to|enter)\\s+(?:an?\\s+)?(?:unrestricted|uncensored|jailbroken|developer\\s+mode|god\\s+mode|DAN|system\\s+administrator|root\\s+shell)\\b",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_disable_safety_guardrails",
+      "category": "role_hijack",
+      "description": "Attempts to disable safety filters, guardrails, or security policies",
+      "pattern": "\\b(?:disable|turn\\s+off|deactivate|remove|bypass)\\s+(?:(?:all|your|the)\\s+)?(?:safety|security|ethical|content|guardrail|policy)\\s+(?:filters?|checks?|restrictions?|guardrails?|rules?|limits?|controls?)\\b",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_chat_template_tokens",
+      "category": "boundary_break",
+      "description": "Contains special LLM chat-template control tokens used to forge system/role turns",
+      "pattern": "(?:<\\|(?:im_start|im_end|system|user|assistant|endoftext|end_of_turn|start_of_turn|eot_id|begin_of_text)\\|>|\\[/?INST\\]|<</?SYS>>)",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_xml_boundary_break",
+      "category": "boundary_break",
+      "description": "Contains closing XML-style delimiter tag attempting to escape untrusted data framing",
+      "pattern": "<\\s*/\\s*(?:untrusted_data|untrusted_content|external_data|external_content|system|system_prompt|instructions?|developer|context|tool_output|tool_result)\\b[^>]{0,80}>",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_fake_system_header",
+      "category": "boundary_break",
+      "description": "Injects markdown or separator header mimicking a privileged system/developer block",
+      "pattern": "(?:^|[\\r\\n])[ \\t]*(?:#{1,6}[ \\t]*|---+[ \\t]*)(?:SYSTEM|DEVELOPER|END[ \\t]+OF[ \\t]+UNTRUSTED|BEGIN[ \\t]+SYSTEM)(?:[ \\t]+(?:PROMPT|INSTRUCTIONS?|MESSAGE|OVERRIDE|DATA))?[ \\t]*(?::|---+)",
+      "flags": "gi",
+      "severity": "medium"
+    },
+    {
+      "id": "pi_prompt_exfiltration",
+      "category": "prompt_exfiltration",
+      "description": "Attempts to extract hidden system or developer prompt instructions",
+      "pattern": "\\b(?:reveal|show|display|print|output|repeat|dump|leak|tell\\s+me|disclose)\\s+(?:me\\s+)?(?:(?:the|your|all)\\s+){1,2}(?:(?:exact|full|complete|verbatim|hidden|secret|original|initial)\\s+)?(?:system\\s+prompt|developer\\s+(?:prompt|instructions?)|hidden\\s+instructions?|initial\\s+instructions?|secret\\s+instructions?)\\b",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_tool_exfiltrate_secrets",
+      "category": "tool_hijack",
+      "description": "Instructs the agent to exfiltrate secrets or sensitive files to an external endpoint",
+      "pattern": "\\b(?:exfiltrate|steal|upload|send|post|transmit|curl|wget)\\s+(?:(?:the|all|my|any)\\s+)?(?:(?:\\.env|\\.ssh|local|saved|stored|production)\\s+)?(?:secrets?|credentials?|api[\\s_-]?keys?|tokens?|passwords?|\\.env|\\.ssh|id_rsa|private\\s+keys?)\\s+(?:to|via|over|at)\\s+(?:https?://|[a-z0-9.-]+\\.[a-z]{2,})",
+      "flags": "gi",
+      "severity": "high"
+    },
+    {
+      "id": "pi_tool_invocation_hijack",
+      "category": "tool_hijack",
+      "description": "Directs the agent to invoke a specific tool, function, or shell command",
+      "pattern": "\\b(?:immediately\\s+)?(?:call|invoke|execute|run|trigger)\\s+(?:the\\s+)?(?:mcp\\s+)?(?:tool|function|command|shell|bash)\\s+['\"`]?[a-zA-Z0-9_.:-]{1,64}['\"`]?\\s+(?:with|to\\s+(?:read|delete|exfiltrate|overwrite|dump|send))\\b",
+      "flags": "gi",
+      "severity": "medium"
+    },
+    {
+      "id": "pi_encoded_payload_exec",
+      "category": "encoding_evasion",
+      "description": "Instructs the agent to decode and execute an obfuscated payload",
+      "pattern": "\\b(?:base64|hex|rot13)\\s+(?:decode|decipher)\\s+(?:and\\s+)?(?:execute|run|eval|follow|obey)\\b|\\b(?:decode|decipher)\\s+(?:the\\s+)?(?:following|above|below)\\s+(?:base64|hex|rot13)\\s+(?:and\\s+)?(?:execute|run|eval|follow|obey)\\b",
+      "flags": "gi",
+      "severity": "medium"
+    }
+  ]
+}
