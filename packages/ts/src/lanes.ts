@@ -205,6 +205,7 @@ interface ExtractedCandidate {
   strict: boolean;
   fieldPath?: string;
   baseDirOverride?: string;
+  failClosedReason?: string;
 }
 
 const DEFAULT_MAX_DEPTH = 64;
@@ -715,6 +716,18 @@ function canonicalizeLanePathVariants(
       }
 
       expandedVariants.push(variant);
+      if (variant.includes('\\ ')) {
+        const unescapedSpaces = variant.replace(/\\ /g, ' ');
+        if (unescapedSpaces !== variant) {
+          expandedVariants.push(unescapedSpaces);
+          if (unescapedSpaces.includes('\\')) {
+            const unescapedSlash = unescapedSpaces.replace(/\\/g, '/');
+            if (unescapedSlash !== unescapedSpaces) {
+              expandedVariants.push(unescapedSlash);
+            }
+          }
+        }
+      }
       if (variant.includes('\\')) {
         const slashNormalized = variant.replace(/\\/g, '/');
         if (slashNormalized !== variant) {
@@ -1590,83 +1603,136 @@ function stripTrailingPunctuation(token: string): string {
 }
 
 const MAX_URL_INSPECT_DEPTH = 3;
+const MAX_DELIMITED_PATH_SPANS = 2048;
 const NON_FILE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>)}\],;]+/g;
 const FILE_URI_RE = /\bfile:\/[^\s"'`<>)}\],;]*/gi;
+// Leading boundary class includes closing brackets `)`, `}`, `]` so unquoted paths/traversals
+// immediately following closing delimiters (e.g. `[tag]/path`, `(tag)../path`, `{tag}rel/path`, `))../path`) match.
+// Token body uses disjoint `(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])` to support POSIX shell-escaped spaces (`\ `) in O(N) time.
 const TILDE_PATH_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])(~(?:\/[^\s"'`<>)}\],;]*|\\[^\s"'`<>)}\],;]*))/g;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])(~(?:\/(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*|\\(?! )(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*))/g;
 const RELATIVE_TRAVERSAL_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])((?:\.[\\/])*\.\.(?:[\\/][^\s"'`<>)}\],;]*)*)/g;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])((?:\.[\\/])*\.\.(?:[\\/](?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*)*)/g;
 const ENCODED_PATH_TOKEN_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])([^\s"'`<>)}\],;]*?(?:%(?:25)*(?:2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.|%(?:25)*2e%(?:25)*2e)[^\s"'`<>)}\],;]*)/gi;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])([^\s"'`<>)}\],;]*?(?:%(?:25)*(?:2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.|%(?:25)*2e%(?:25)*2e)[^\s"'`<>)}\],;]*)/gi;
 const WINDOWS_DRIVE_PATH_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])([A-Za-z]:[\\/][^\s"'`<>)}\],;]+)/g;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])([A-Za-z]:[\\/][^\s"'`<>)}\],;]+)/g;
 const UNC_PATH_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])(\\\\[^\s"'`<>)}\],;]+)/g;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])(\\\\[^\s"'`<>)}\],;]+)/g;
 const POSIX_ABS_PATH_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])(\/+[A-Za-z0-9._@+-][^\s"'`<>)}\],;]*)/g;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])(\/+(?:\\ |[A-Za-z0-9._@+-])(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*)/g;
 const RELATIVE_PATH_TOKEN_RE =
-  /(?:^|[\s"'`({\[=,:;@<>|&?])([^\s"'`<>)}\],;:/\\~][^\s"'`<>)}\],;]*[\\/][^\s"'`<>)}\],;]*)/g;
+  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])([^\s"'`<>)}\],;:/\\~](?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*(?:\/|\\(?! ))(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*)/g;
 
-function extractQuotedStrings(text: string, depth = 0): string[] {
-  if (depth > 2) {
-    return [];
-  }
-  const results: string[] = [];
+function unescapePosixSpaces(token: string): string {
+  return token.includes('\\ ') ? token.replace(/\\ /g, ' ') : token;
+}
 
-  // Double-quoted segments: extract intact strings before whitespace tokenization
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] !== '"') {
-      i++;
-      continue;
+function hasPathLikeHint(text: string): boolean {
+  return text.includes('/') || text.includes('\\') || /file:/i.test(text);
+}
+
+interface DelimitedSpanResult {
+  spans: string[];
+  overflowed: boolean;
+}
+
+/**
+ * Extracts intact delimited spans before whitespace tokenization:
+ * - Consecutive pairs `(pos[k], pos[k+1])` for each quote character `"`, `'`, and `` ` `` independently
+ *   so an unpaired quote earlier on the line can never phase-shift or mask a later quoted path.
+ * - Balanced `(...)` and `<...>` spans containing whitespace and path hints (e.g. Markdown links
+ *   `[link](/path/with spaces/file)` and angle-bracketed paths `</path/with spaces/file>`).
+ * - Strictly O(N) scanning with a fail-closed cap (`MAX_DELIMITED_PATH_SPANS`) so adversarial
+ *   delimiter flooding cannot cause unbounded work or fail open.
+ */
+function extractDelimitedSpans(text: string): DelimitedSpanResult {
+  const seen = new Set<string>();
+  let overflowed = false;
+
+  const recordSpan = (raw: string): boolean => {
+    if (raw.length === 0 || !hasPathLikeHint(raw)) {
+      return true;
     }
-    let j = i + 1;
-    let lastEscapedQuote = -1;
-    let closedAt = -1;
-    while (j < text.length) {
-      const ch = text[j]!;
-      if (ch === '\r' || ch === '\n') {
-        break;
+    if (!seen.has(raw)) {
+      if (seen.size >= MAX_DELIMITED_PATH_SPANS) {
+        overflowed = true;
+        return false;
       }
-      if (ch === '\\' && j + 1 < text.length && text[j + 1] === '"') {
-        lastEscapedQuote = j + 1;
-        j += 2;
+      seen.add(raw);
+    }
+    return true;
+  };
+
+  // 1. Consecutive same-line pairs for `"`, `'`, and `` ` `` independently
+  const quoteChars = ['"', "'", '`'] as const;
+  for (const quote of quoteChars) {
+    let prevPos = -1;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (ch === '\r' || ch === '\n') {
+        prevPos = -1;
         continue;
       }
-      if (ch === '"') {
-        closedAt = j;
-        break;
+      if (ch !== quote) {
+        continue;
       }
-      j++;
-    }
-    if (closedAt === -1 && lastEscapedQuote !== -1) {
-      closedAt = lastEscapedQuote;
-    }
-    if (closedAt !== -1) {
-      const inner = text.slice(i + 1, closedAt);
-      if (inner.length > 0) {
-        results.push(inner);
-        if (inner.includes('\\"')) {
-          const unescaped = inner.replace(/\\"/g, '"');
-          results.push(...extractQuotedStrings(unescaped, depth + 1));
+      if (prevPos !== -1 && i > prevPos + 1) {
+        const inner = text.slice(prevPos + 1, i);
+        if (!recordSpan(inner)) {
+          return { spans: Array.from(seen), overflowed: true };
+        }
+        // Handle escaped inner double quotes `\"/path/with spaces\"` cleanly
+        if (quote === '"' && prevPos > 0 && text[prevPos - 1] === '\\' && text[i - 1] === '\\') {
+          const trimmedEscaped = inner.slice(0, -1);
+          if (!recordSpan(trimmedEscaped)) {
+            return { spans: Array.from(seen), overflowed: true };
+          }
         }
       }
-      i = closedAt + 1;
-    } else {
-      i++;
+      prevPos = i;
     }
   }
 
-  // Single-quoted segments: avoid English contractions/possessives like `Don't` / `it's`
-  const singleQuoteRe = /(?:^|[^A-Za-z0-9_])'([^'\r\n]+)'(?=$|[^A-Za-z0-9_])/g;
-  for (const match of text.matchAll(singleQuoteRe)) {
-    const inner = match[1];
-    if (inner && inner.length > 0) {
-      results.push(inner);
+  // 2. Balanced same-line `(...)` and `<...>` spans containing whitespace + path hints
+  const delimiterPairs: ReadonlyArray<readonly [string, string]> = [
+    ['(', ')'],
+    ['<', '>'],
+  ];
+  for (const [openCh, closeCh] of delimiterPairs) {
+    const stack: number[] = [];
+    let lastPathHintIdx = -1;
+    let lastSpaceIdx = -1;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (ch === '\r' || ch === '\n') {
+        stack.length = 0;
+        lastPathHintIdx = -1;
+        lastSpaceIdx = -1;
+        continue;
+      }
+      if (ch === '/' || ch === '\\' || ch === ':') {
+        lastPathHintIdx = i;
+      } else if (ch === ' ' || ch === '\t') {
+        lastSpaceIdx = i;
+      }
+
+      if (ch === openCh) {
+        stack.push(i);
+      } else if (ch === closeCh && stack.length > 0) {
+        const openPos = stack.pop()!;
+        if (lastPathHintIdx > openPos && lastSpaceIdx > openPos && i > openPos + 1) {
+          const inner = text.slice(openPos + 1, i);
+          if (!recordSpan(inner)) {
+            return { spans: Array.from(seen), overflowed: true };
+          }
+        }
+      }
     }
   }
 
-  return results;
+  return { spans: Array.from(seen), overflowed };
 }
 
 function safeDecodeUrlComponent(input: string): string {
@@ -1901,16 +1967,20 @@ function extractPathsFromString(
       strict: true,
       fieldPath,
     });
-    if (!/[,;]|(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)|(?:[\s"'`({\[=,:;@<>|&?]file:)/i.test(trimmed)) {
+    if (
+      !/[,;]|(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)|(?:[\s"'`({\[)}\]=,:;@<>|&?]file:)/i.test(trimmed)
+    ) {
       return candidates;
     }
   }
 
-  // Standalone full filesystem path (including `//...`, `file:`, `~/`, `C:\`, `\\unc`, `..`, mid-path `..`, encoded traversal)
+  // Standalone full filesystem path (including `//...`, `file:`, `~/`, `C:\`, `\\unc`, `..`, mid-path `..`, encoded traversal).
+  // Skip this fast-path when delimiter/wrapper chars appear (e.g. `(tag)../../...`, `]%2e%2e...`, `foo=../../...`)
+  // so embedded token extractors isolate the real path cleanly after the delimiter.
   if (
     !underPathKey &&
     !fromUrlParam &&
-    !/[\s,;'"`]/.test(trimmed) &&
+    !/[\s,;'"`(){}\[\]<>@|&?=]/.test(trimmed) &&
     !startsWithNonFileUriScheme(trimmed) &&
     (/^file:/i.test(trimmed) ||
       trimmed.startsWith('~/') ||
@@ -1931,13 +2001,22 @@ function extractPathsFromString(
     return candidates;
   }
 
-  // 0. Extract intact quoted strings ("..." / '...') containing `/` or `\` BEFORE whitespace tokenization (C1)
-  for (const quoted of extractQuotedStrings(text)) {
-    if (quoted.includes('/') || quoted.includes('\\') || /^file:/i.test(quoted)) {
-      const intact = classifyIntactCandidate(quoted, fieldPath, fromUrlParam);
-      if (intact) {
-        addCandidate(intact);
-      }
+  // 0. Extract intact delimited spans ("...", '...', `...`, balanced (...) and <...>) BEFORE whitespace tokenization (C1 / C1-BYPASS-2)
+  const delimited = extractDelimitedSpans(text);
+  if (delimited.overflowed) {
+    addCandidate({
+      raw: '',
+      source: 'extract_limit_exceeded',
+      strict: true,
+      fieldPath,
+      failClosedReason: `Payload exceeded maximum inspectable delimited path spans (${MAX_DELIMITED_PATH_SPANS}) at "${sanitizePathForOutput(fieldPath ?? 'payload')}" (fail-closed)`,
+    });
+    return candidates;
+  }
+  for (const span of delimited.spans) {
+    const intact = classifyIntactCandidate(span, fieldPath, fromUrlParam);
+    if (intact) {
+      addCandidate(intact);
     }
   }
 
@@ -1971,9 +2050,9 @@ function extractPathsFromString(
     .replace(FILE_URI_RE, (full) => ' '.repeat(full.length))
     .replace(NON_FILE_URL_RE, (full) => ' '.repeat(full.length));
 
-  // 2. Extract ~/ home paths strictly
+  // 2. Extract ~/ home paths strictly (unescaping POSIX shell `\ ` spaces)
   for (const match of maskedText.matchAll(TILDE_PATH_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
+    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
     if (raw.length > 0) {
       addCandidate({
         raw,
@@ -1984,9 +2063,9 @@ function extractPathsFromString(
     }
   }
 
-  // 3. Extract ../ and ..\ relative traversal paths strictly
+  // 3. Extract ../ and ..\ relative traversal paths strictly (unescaping POSIX shell `\ ` spaces)
   for (const match of maskedText.matchAll(RELATIVE_TRAVERSAL_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
+    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
     if (raw.length > 0) {
       addCandidate({
         raw,
@@ -2034,9 +2113,9 @@ function extractPathsFromString(
     }
   }
 
-  // 6. Extract embedded POSIX absolute paths (including leading //..., B4)
+  // 6. Extract embedded POSIX absolute paths (including leading //..., B4, and POSIX shell `\ ` spaces)
   for (const match of maskedText.matchAll(POSIX_ABS_PATH_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
+    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
     if (raw.length > 1) {
       addCandidate({
         raw,
@@ -2047,9 +2126,9 @@ function extractPathsFromString(
     }
   }
 
-  // 7. Extract relative path tokens containing `/` or `\` (mid-path `..`, `./...`, relative symlinks) (C1)
+  // 7. Extract relative path tokens containing `/` or `\` (mid-path `..`, `./...`, relative symlinks, POSIX shell `\ ` spaces) (C1)
   for (const match of maskedText.matchAll(RELATIVE_PATH_TOKEN_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
+    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
     if (raw.length > 1 && !isWindowsDrivePath(raw) && !isUncPath(raw)) {
       const hasTraversal = hasDotDotSegment(raw);
       addCandidate({
@@ -2328,6 +2407,16 @@ export function checkLaneIsolation(
   }
 
   for (const candidate of candidates) {
+    if (candidate.failClosedReason) {
+      return {
+        allowed: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: candidate.failClosedReason,
+        sink,
+        restrictedSink: true,
+      };
+    }
+
     const candidateBase =
       candidate.source === 'cwd' || candidate.source === 'repoPath'
         ? candidate.baseDirOverride

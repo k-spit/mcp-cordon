@@ -2074,5 +2074,156 @@ rl.on('line', (line) => {
         expect(badRes.code).toBe('LANE_POLICY_INVALID_FAIL_CLOSED');
       }
     });
+
+    it('C1-BYPASS-1: extracts denied paths, traversals, symlinks, and ~/ paths immediately after closing brackets ), }, ]', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+
+      const fromPersonalRepoPayloads = [
+        `[tag]${join(workRepo, 'secret.ts')}`,
+        `(tag)../../work/secret-app/secret.ts`,
+        `{tag}escape-link/secret.ts`,
+        `[tag]~/work/client-service/src/app.ts`,
+        `))../../work/secret-app/secret.ts`,
+        `]%2e%2e%2f%2e%2e%2fwork/secret-app/secret.ts`,
+      ];
+
+      for (const prompt of fromPersonalRepoPayloads) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // Single-level traversal directly after closing delimiters from personalRoot
+      for (const prompt of [
+        '(tag)../work/secret-app/secret.ts',
+        '))../work/secret-app/secret.ts',
+      ]) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRoot, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // Closing delimiter before Windows drive / UNC paths also fails closed
+      for (const prompt of [
+        '[tag]C:\\Users\\alice\\work\\secret.ts',
+        '{tag}\\\\fileserver\\work\\secret.ts',
+      ]) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+      }
+    });
+
+    it('C1-BYPASS-2: closes backtick, unpaired-quote phase-shift, shell backslash-space, and Markdown ()/<> space-path bypasses', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+
+      const spacedDir = join(personalRepo, 'dir with spaces');
+      mkdirSync(spacedDir, { recursive: true });
+      const spacedWorkLink = join(spacedDir, 'work_link');
+      symlinkSync(workRepo, spacedWorkLink);
+      const spacedSecretAbs = join(spacedWorkLink, 'secret.ts');
+      const spacedSecretEscapedAbs = `${personalRepo}/dir\\ with\\ spaces/work_link/secret.ts`;
+
+      // Also create a spaced directory inside fakeHome/work to test tilde + `\ `
+      const homeSpacedWorkDir = join(fakeHome, 'work', 'spaced dir');
+      mkdirSync(homeSpacedWorkDir, { recursive: true });
+      writeFileSync(join(homeSpacedWorkDir, 'secret.ts'), 'export const homeSpaced = 1;\n');
+
+      const bypassPrompts = [
+        // (a) Backtick inline-code space paths
+        `read \`${spacedSecretAbs}\``,
+        'read `dir with spaces/work_link/secret.ts`',
+        // (b) Unpaired quotes phase-shifting `"`, `'`, and `` ` `` independently
+        `15" monitor read "${spacedSecretAbs}"`,
+        `Note 'draft and read '${spacedSecretAbs}'`,
+        `note \`draft and \`${spacedSecretAbs}\``,
+        // Multiple unpaired quotes before quoted space path
+        `15" monitor and 20" screen read "${spacedSecretAbs}"`,
+        // High count of harmless quotes before quoted space path must NOT fail open
+        `${'"ok" '.repeat(300)}read "${spacedSecretAbs}"`,
+        // (c) POSIX shell backslash-escaped spaces (`\ `)
+        `cat ${spacedSecretEscapedAbs}`,
+        'cat dir\\ with\\ spaces/work_link/secret.ts',
+        'cat ~/work/spaced\\ dir/secret.ts',
+        'cat ../../work/secret-app/secret.ts',
+        // (d) Balanced Markdown `(...)` and `<...>` space-containing paths
+        `[link](${spacedSecretAbs})`,
+        '[link](dir with spaces/work_link/secret.ts)',
+        `<${spacedSecretAbs}>`,
+        `[link](<${spacedSecretAbs}>)`,
+        `note (draft [link](${spacedSecretAbs})`,
+        `if a < b then <${spacedSecretAbs}>`,
+      ];
+
+      for (const prompt of bypassPrompts) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed, `Expected prompt to be blocked: ${prompt}`).toBe(false);
+        expect(res.code, `Expected LANE_ISOLATION_DENIED for: ${prompt}`).toBe(
+          'LANE_ISOLATION_DENIED'
+        );
+      }
+
+      // Adversarial flooding beyond MAX_DELIMITED_PATH_SPANS fails closed (never fails open)
+      const floodPayload = Array.from({ length: 2200 }, (_, idx) => `"a/${idx}"`).join(' ');
+      const floodRes = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: { prompt: `${floodPayload} "${spacedSecretAbs}"` },
+        },
+        policy
+      );
+      expect(floodRes.allowed).toBe(false);
+      expect(floodRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      // Benign prose with unpaired quotes, backticks, parens, angle brackets, Markdown links, and MIME types stays ALLOWED
+      const benignProse = [
+        'Use 15" monitor with `application/json` and (yes/no) options',
+        "Don't break `text/plain` or [docs](https://api.example.com/v2/items \"API Docs\") when it's live",
+        'Check <div>hello</div> and Map<string, number> with (HTTP/1.1 or HTTP/2) over GET /api/v1/users',
+        'Read dir\\ with\\ spaces/safe-nonexistent.ts or (see application/json for details)',
+      ];
+      for (const prompt of benignProse) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed, `Unexpected false positive on benign prompt: ${prompt}`).toBe(true);
+        expect(res.resolvedLane).toBe('personal');
+      }
+
+      // Windows path non-regression: backslashes preceding non-space chars still fail closed cleanly
+      const winDriveRes = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: { prompt: 'Open C:\\Users\\alice\\project\\secret.ts' },
+        },
+        policy
+      );
+      expect(winDriveRes.allowed).toBe(false);
+
+      const winBackslashTraversal = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: { prompt: 'Read ..\\..\\work\\secret-app\\secret.ts' },
+        },
+        policy
+      );
+      expect(winBackslashTraversal.allowed).toBe(false);
+      expect(winBackslashTraversal.code).toBe('LANE_ISOLATION_DENIED');
+    });
   });
 });
