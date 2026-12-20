@@ -449,9 +449,12 @@ function parseScalarOrFlow(rawValue: string, lineNum: number): unknown {
     throw new YamlParseError(`Unexpected ":" in plain scalar "${trimmed}"`, lineNum);
   }
 
-  if (trimmed === 'true') return true;
-  if (trimmed === 'false') return false;
-  if (trimmed === 'null' || trimmed === '~') return null;
+  // YAML 1.2 Core Schema booleans and null
+  if (trimmed === 'true' || trimmed === 'True' || trimmed === 'TRUE') return true;
+  if (trimmed === 'false' || trimmed === 'False' || trimmed === 'FALSE') return false;
+  if (trimmed === 'null' || trimmed === 'Null' || trimmed === 'NULL' || trimmed === '~') {
+    return null;
+  }
 
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
     const num = Number(trimmed);

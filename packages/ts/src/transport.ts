@@ -199,11 +199,16 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
     }
 
     const resolvedSink = resolveRequestSink(lanePolicy, { method, toolName, params });
+    const hasEnvLanePolicyFile =
+      (lanePolicy.useEnv ?? true) &&
+      Boolean((lanePolicy.env ?? process.env).MCP_CORDON_LANE_POLICY_FILE?.trim());
     if (
       resolvedSink === undefined &&
-      (lanePolicy.toolSinkMap !== undefined || lanePolicy.resolveSink !== undefined) &&
+      ((method === 'tools/call' && toolName !== undefined && lanePolicy.toolSinkMap !== undefined) ||
+        lanePolicy.resolveSink !== undefined) &&
       lanePolicy.sink === undefined &&
-      lanePolicy.policyFilePath === undefined
+      lanePolicy.policyFilePath === undefined &&
+      !hasEnvLanePolicyFile
     ) {
       // Dynamic/per-tool sink mapping did not map this request to a sink.
       return undefined;

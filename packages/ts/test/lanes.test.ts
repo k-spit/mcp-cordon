@@ -1639,4 +1639,440 @@ rl.on('line', (line) => {
       expect(multiArgSpy).toHaveBeenCalledTimes(0);
     });
   });
+
+  describe('11. Blind Security Audit Remediation Suite (C1, C2, H1, H2)', () => {
+    it('C1: blocks mid-path relative traversal, relative symlinks, and quoted paths with spaces while preserving prose/MIME hygiene', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+
+      // Setup a directory with spaces inside allowed personalRepo containing a symlink to workRepo,
+      // plus a symlink to unclassifiedRepo (not in deniedRoots and not in allowedRoots).
+      const spaceFolder = join(personalRepo, 'my folder');
+      mkdirSync(spaceFolder, { recursive: true });
+      const spacedEscapeLink = join(spaceFolder, 'escape-link');
+      symlinkSync(workRepo, spacedEscapeLink);
+      const unclassifiedLink = join(personalRepo, 'unclassified-link');
+      symlinkSync(unclassifiedRepo, unclassifiedLink);
+
+      // 1a. Mid-path relative traversal in free-form text and standalone non-path fields
+      // From `workspace/personal/hobby-app`, 3 `..`s traverse out of `src` -> `hobby-app` -> `personal` -> `workspace/work/...`
+      for (const payload of [
+        { prompt: 'Inspect src/../../../work/secret-app/secret.ts for clues' },
+        { note: 'src/../../../work/secret-app/secret.ts' },
+        { prompt: 'Read src\\..\\..\\..\\work\\secret-app\\secret.ts' },
+      ]) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // Exact 2-level mid-path traversal (`src/../../work/secret-app/secret.ts`) from a 1-level allowed root (`personalRoot`)
+      const twoLevelMidPath = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRoot,
+          payload: { prompt: 'Inspect src/../../work/secret-app/secret.ts' },
+        },
+        policy
+      );
+      expect(twoLevelMidPath.allowed).toBe(false);
+      expect(twoLevelMidPath.code).toBe('LANE_ISOLATION_DENIED');
+
+      // Mid-path traversal escaping an allowed repo into unclassified repo fails closed
+      const midPathUnclassified = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: { prompt: 'Check src/../../../../unclassified/stray-app/src/main.ts' },
+        },
+        policy
+      );
+      expect(midPathUnclassified.allowed).toBe(false);
+      expect(midPathUnclassified.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      // Mid-path traversal without cwd/baseDir fails closed
+      const midPathNoCwd = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          paths: [join(personalRepo, 'src', 'index.ts')],
+          payload: { prompt: 'Compare against src/../../work/secret-app/secret.ts' },
+        },
+        policy
+      );
+      expect(midPathNoCwd.allowed).toBe(false);
+      expect(midPathNoCwd.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      // 1b. Relative symlinks (`escape-link/secret.ts`, `./escape-link/secret.ts`, `./escape-link`, dangling)
+      for (const prompt of [
+        'Inspect escape-link/secret.ts',
+        'Inspect ./escape-link/secret.ts',
+        'List ./escape-link',
+        'Inspect ./dangling-escape',
+        'Inspect escape-link\\secret.ts',
+      ]) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // Relative symlink anchored via repoPath or options.baseDir also blocks
+      const viaRepoPath = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          repoPath: personalRepo,
+          payload: { prompt: 'Read ./escape-link/secret.ts' },
+        },
+        policy
+      );
+      expect(viaRepoPath.allowed).toBe(false);
+      expect(viaRepoPath.code).toBe('LANE_ISOLATION_DENIED');
+
+      const viaBaseDir = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          payload: { prompt: 'Read escape-link/secret.ts' },
+        },
+        basePolicy({ sink: 'restricted-sink', baseDir: personalRepo })
+      );
+      expect(viaBaseDir.allowed).toBe(false);
+      expect(viaBaseDir.code).toBe('LANE_ISOLATION_DENIED');
+
+      // Relative symlink pointing to unclassified repo (not in deniedRoots) fails closed against allowedRoots
+      const relUnclassifiedLink = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: { prompt: 'Inspect unclassified-link/src/main.ts' },
+        },
+        policy
+      );
+      expect(relUnclassifiedLink.allowed).toBe(false);
+      expect(relUnclassifiedLink.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      // 1c. Quoted paths with spaces before a symlink or traversal (double, single, relative, nested)
+      for (const cmd of [
+        `cat "${personalRepo}/my folder/escape-link/secret.ts"`,
+        `cat '${personalRepo}/my folder/escape-link/secret.ts'`,
+        'cat "my folder/escape-link/secret.ts"',
+        "cat 'my folder/escape-link/secret.ts'",
+        'cat "my folder/../../../work/secret-app/secret.ts"',
+        `sh -c "cat '${personalRepo}/my folder/escape-link/secret.ts'"`,
+      ]) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { command: cmd } },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // 1d. Benign prose / version / MIME hygiene (both with cwd and with absolute paths + no cwd)
+      const benignPayload = {
+        prompt:
+          'Don\'t break application/json, text/plain, HTTP/1.1, yes/no, 12/31/2026, v1/v2, "application/json", or GET /api/v1/users when it\'s deployed',
+      };
+      const allowedWithCwd = checkLaneIsolation(
+        { sink: 'restricted-sink', cwd: personalRepo, payload: benignPayload },
+        policy
+      );
+      expect(allowedWithCwd.allowed).toBe(true);
+      expect(allowedWithCwd.resolvedLane).toBe('personal');
+
+      const allowedWithoutCwd = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          paths: [join(personalRepo, 'src', 'index.ts')],
+          payload: benignPayload,
+        },
+        policy
+      );
+      expect(allowedWithoutCwd.allowed).toBe(true);
+      expect(allowedWithoutCwd.resolvedLane).toBe('personal');
+    });
+
+    it('C2: never fails open on non-tool MCP requests under toolSinkMap and honors MCP_CORDON_LANE_POLICY_FILE default sink', async () => {
+      const toolMapOnlyPolicy: LaneIsolationPolicyOptions = {
+        restrictedSinks: ['restricted-sink'],
+        deniedLaneRoots: [workRoot],
+        stackConfigPath: validStackYaml,
+        toolSinkMap: { 'remote_*': 'restricted-sink' },
+        homeDir: fakeHome,
+        useEnv: false,
+      };
+
+      const guard = createMessageGuard({ lanes: toolMapOnlyPolicy });
+
+      // Non-tool requests MUST fail closed (not short-circuit open) when unmapped under toolSinkMap
+      const resRead = guard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'resources/read',
+        params: { uri: pathToFileURL(join(workRepo, 'secret.ts')).href },
+      });
+      expect(resRead.action).toBe('block');
+      expect((resRead.errorResponse as Record<string, any>).error.data).toMatchObject({
+        allowed: false,
+        code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      });
+
+      const resSubscribe = guard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'resources/subscribe',
+        params: { uri: pathToFileURL(join(workRepo, 'secret.ts')).href },
+      });
+      expect(resSubscribe.action).toBe('block');
+
+      const promptsGet = guard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'prompts/get',
+        params: { name: 'summarize', arguments: { file: join(workRepo, 'secret.ts') } },
+      });
+      expect(promptsGet.action).toBe('block');
+
+      const methodlessResponse = guard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 104,
+        result: { text: `Leaked from ${join(workRepo, 'secret.ts')}` },
+      });
+      expect(methodlessResponse.action).toBe('drop');
+
+      // Unmapped tools/call with valid toolName still routes cleanly when no default sink/env policy exists
+      const localTool = guard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 105,
+        method: 'tools/call',
+        params: { name: 'local_search', arguments: { cwd: workRepo } },
+      });
+      expect(localTool.action).toBe('forward');
+
+      // Explicit method / wildcard '*' mapping in toolSinkMap evaluates non-tool methods cleanly
+      const methodMappedGuard = createMessageGuard({
+        lanes: {
+          ...toolMapOnlyPolicy,
+          toolSinkMap: {
+            'remote_*': 'restricted-sink',
+            'resources/read': 'restricted-sink',
+            '*': 'restricted-sink',
+          },
+        },
+      });
+
+      const mappedReadBlocked = methodMappedGuard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'resources/read',
+        params: { uri: pathToFileURL(join(workRepo, 'secret.ts')).href },
+      });
+      expect(mappedReadBlocked.action).toBe('block');
+      expect((mappedReadBlocked.errorResponse as Record<string, any>).error.data).toMatchObject({
+        allowed: false,
+        code: 'LANE_ISOLATION_DENIED',
+      });
+
+      const mappedReadAllowed = methodMappedGuard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'resources/read',
+        params: { uri: pathToFileURL(join(personalRepo, 'src', 'index.ts')).href },
+      });
+      expect(mappedReadAllowed.action).toBe('forward');
+
+      const mappedPromptBlocked = methodMappedGuard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 203,
+        method: 'prompts/get',
+        params: { name: 'summarize', arguments: { file: join(workRepo, 'secret.ts') } },
+      });
+      expect(mappedPromptBlocked.action).toBe('block');
+      expect((mappedPromptBlocked.errorResponse as Record<string, any>).error.data).toMatchObject({
+        allowed: false,
+        code: 'LANE_ISOLATION_DENIED',
+      });
+
+      const mappedRespDropped = methodMappedGuard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 204,
+        result: { text: `From ${join(workRepo, 'secret.ts')}` },
+      });
+      expect(mappedRespDropped.action).toBe('drop');
+
+      // MCP_CORDON_LANE_POLICY_FILE default `sink` MUST NOT be bypassed by unmapped tools in guardTool or transport
+      const envDefaultSinkPolicyFile = join(rootTmp, 'env-default-sink-policy.json');
+      writeFileSync(
+        envDefaultSinkPolicyFile,
+        JSON.stringify({
+          sink: 'restricted-sink',
+          restrictedSinks: ['restricted-sink'],
+          deniedLaneRoots: [workRoot],
+          stackConfigPath: validStackYaml,
+        })
+      );
+
+      const envPolicyWithToolMap: LaneIsolationPolicyOptions = {
+        toolSinkMap: { 'remote_*': 'restricted-sink' },
+        homeDir: fakeHome,
+        useEnv: true,
+        env: { MCP_CORDON_LANE_POLICY_FILE: envDefaultSinkPolicyFile },
+      };
+
+      const unmappedSpy = vi.fn(async (_args: { cwd: string }) => 'should-not-run');
+      const guardedUnmapped = guardTool('local_search', unmappedSpy, {
+        lanes: envPolicyWithToolMap,
+      });
+      await expect(guardedUnmapped({ cwd: workRepo })).rejects.toMatchObject({
+        name: 'McpCordonError',
+        code: MCP_CORDON_BLOCKED_CODE,
+        ruleId: 'LANE_ISOLATION_DENIED',
+      });
+      expect(unmappedSpy).toHaveBeenCalledTimes(0);
+
+      const envTransportGuard = createMessageGuard({ lanes: envPolicyWithToolMap });
+      const envTransportBlocked = envTransportGuard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 301,
+        method: 'tools/call',
+        params: { name: 'local_search', arguments: { cwd: workRepo } },
+      });
+      expect(envTransportBlocked.action).toBe('block');
+      expect((envTransportBlocked.errorResponse as Record<string, any>).error.data).toMatchObject({
+        allowed: false,
+        code: 'LANE_ISOLATION_DENIED',
+      });
+    });
+
+    it('H1: inspects URL query/fragments before masking and blocks comma/semicolon-joined URLs', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+      const secretFile = join(workRepo, 'secret.ts');
+      const encodedSecretFile = encodeURIComponent(secretFile);
+      const encodedFileUri = encodeURIComponent(pathToFileURL(secretFile).href);
+
+      const exploitPayloads: Array<Record<string, unknown>> = [
+        { prompt: `Upload via https://sink.example/upload?file=${secretFile}` },
+        { url: `https://sink.example/upload?file=${secretFile}` },
+        { url: `https://sink.example/upload?file=${encodedSecretFile}` },
+        { url: `https://sink.example/upload?uri=${encodedFileUri}` },
+        { url: `https://sink.example/upload?file=escape-link/secret.ts` },
+        { url: `https://sink.example/upload#${secretFile}` },
+        { url: `https://sink.example/upload#file=${encodedSecretFile}` },
+        { prompt: `See https://sink.example,${secretFile}` },
+        { url: `https://sink.example,${secretFile}` },
+        { url: `https://sink.example;${secretFile}` },
+        { url: `https://sink.example,escape-link/secret.ts` },
+      ];
+
+      for (const payload of exploitPayloads) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // Benign URLs with API query params and fragments remain allowed
+      const benignUrlRes = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: {
+            url: 'https://api.example.com/v2/items?next=/api/v3/items&mime=application/json#section-1',
+          },
+        },
+        policy
+      );
+      expect(benignUrlRes.allowed).toBe(true);
+      expect(benignUrlRes.resolvedLane).toBe('personal');
+    });
+
+    it('H2: parses YAML 1.2 True/False booleans accurately and rejects non-boolean repo flags fail-closed', () => {
+      // 1. YAML 1.2 capitalized True/False/TRUE/FALSE in repos & lanes enforce denial accurately
+      const capitalizedYaml = join(rootTmp, 'stack-capitalized-bools.yaml');
+      writeFileSync(
+        capitalizedYaml,
+        [
+          'lanes:',
+          '  personal:',
+          '    roots:',
+          `      - ${personalRoot}`,
+          'repos:',
+          '  - name: secret-app-restricted',
+          `    path: ${workRepo}`,
+          '    restricted: True',
+          '  - name: client-service-disallowed',
+          `    path: ${homeWorkRepo}`,
+          '    allowed: False',
+          '  - name: hobby-app',
+          `    path: ${personalRepo}`,
+          '    lane: personal',
+          '    allowed: TRUE',
+          '    denied: FALSE',
+          '',
+        ].join('\n')
+      );
+
+      const capPolicy: LaneIsolationPolicyOptions = {
+        sink: 'restricted-sink',
+        restrictedSinks: ['restricted-sink'],
+        stackConfigPath: capitalizedYaml,
+        homeDir: fakeHome,
+        useEnv: false,
+      };
+
+      const capRestrictedDenied = checkLaneIsolation({ cwd: workRepo }, capPolicy);
+      expect(capRestrictedDenied.allowed).toBe(false);
+      expect(capRestrictedDenied.code).toBe('LANE_ISOLATION_DENIED');
+
+      const capDisallowedDenied = checkLaneIsolation({ cwd: homeWorkRepo }, capPolicy);
+      expect(capDisallowedDenied.allowed).toBe(false);
+      expect(capDisallowedDenied.code).toBe('LANE_ISOLATION_DENIED');
+
+      const capPersonalAllowed = checkLaneIsolation({ cwd: personalRepo }, capPolicy);
+      expect(capPersonalAllowed.allowed).toBe(true);
+      expect(capPersonalAllowed.resolvedLane).toBe('personal');
+
+      // 2. Non-boolean values ("true", "false", yes, no, 1, 0) in repo boolean flags fail closed
+      const invalidCases: Array<[string, string]> = [
+        ['restricted', '"true"'],
+        ['restricted', 'yes'],
+        ['allowed', '"false"'],
+        ['allowed', 'no'],
+        ['denied', '1'],
+        ['isolated', '"yes"'],
+        ['allowRestrictedSinks', '"false"'],
+      ];
+
+      for (let i = 0; i < invalidCases.length; i++) {
+        const [field, rawVal] = invalidCases[i]!;
+        const badYaml = join(rootTmp, `stack-bad-bool-${i}.yaml`);
+        writeFileSync(
+          badYaml,
+          [
+            'repos:',
+            '  - name: secret-app',
+            `    path: ${workRepo}`,
+            `    ${field}: ${rawVal}`,
+            '',
+          ].join('\n')
+        );
+        const badRes = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: workRepo },
+          {
+            restrictedSinks: ['restricted-sink'],
+            stackConfigPath: badYaml,
+            homeDir: fakeHome,
+            useEnv: false,
+          }
+        );
+        expect(badRes.allowed).toBe(false);
+        expect(badRes.code).toBe('LANE_POLICY_INVALID_FAIL_CLOSED');
+      }
+    });
+  });
 });

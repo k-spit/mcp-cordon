@@ -186,11 +186,15 @@ export function guardTool<TArgs extends unknown[], TResult>(
         toolName: name,
         params: combinedArgs !== undefined ? { name, arguments: combinedArgs } : { name },
       });
+      const hasEnvLanePolicyFile =
+        (lanePolicy.useEnv ?? true) &&
+        Boolean((lanePolicy.env ?? process.env).MCP_CORDON_LANE_POLICY_FILE?.trim());
       const skipUnmapped =
         resolvedSink === undefined &&
         (lanePolicy.toolSinkMap !== undefined || lanePolicy.resolveSink !== undefined) &&
         lanePolicy.sink === undefined &&
-        lanePolicy.policyFilePath === undefined;
+        lanePolicy.policyFilePath === undefined &&
+        !hasEnvLanePolicyFile;
 
       if (!skipUnmapped) {
         const laneInput = buildLaneCheckInputFromMcp(

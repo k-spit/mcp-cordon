@@ -508,7 +508,22 @@ function isNonFileUri(input: string): boolean {
   if (isWindowsDrivePath(trimmed)) {
     return false;
   }
+  return (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s,;]+$/.test(trimmed) &&
+    !/^file:/i.test(trimmed)
+  );
+}
+
+function startsWithNonFileUriScheme(input: string): boolean {
+  const trimmed = input.trim();
+  if (isWindowsDrivePath(trimmed)) {
+    return false;
+  }
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) && !/^file:/i.test(trimmed);
+}
+
+function hasDotDotSegment(value: string): boolean {
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
 }
 
 export interface CanonicalizedLanePath {
@@ -887,6 +902,18 @@ function parseRepoCollection(
         throw new Error(`Invalid "lane" in ${label}`);
       }
       lane = item.lane.trim().toLowerCase();
+    }
+
+    for (const boolKey of [
+      'denied',
+      'restricted',
+      'isolated',
+      'allowed',
+      'allowRestrictedSinks',
+    ] as const) {
+      if (item[boolKey] !== undefined && typeof item[boolKey] !== 'boolean') {
+        throw new Error(`Expected boolean for "${label}.${boolKey}"`);
+      }
     }
 
     const explicitlyDenied =
@@ -1562,7 +1589,8 @@ function stripTrailingPunctuation(token: string): string {
   return out;
 }
 
-const NON_FILE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>)}\]]+/g;
+const MAX_URL_INSPECT_DEPTH = 3;
+const NON_FILE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>)}\],;]+/g;
 const FILE_URI_RE = /\bfile:\/[^\s"'`<>)}\],;]*/gi;
 const TILDE_PATH_RE =
   /(?:^|[\s"'`({\[=,:;@<>|&?])(~(?:\/[^\s"'`<>)}\],;]*|\\[^\s"'`<>)}\],;]*))/g;
@@ -1576,45 +1604,325 @@ const UNC_PATH_RE =
   /(?:^|[\s"'`({\[=,:;@<>|&?])(\\\\[^\s"'`<>)}\],;]+)/g;
 const POSIX_ABS_PATH_RE =
   /(?:^|[\s"'`({\[=,:;@<>|&?])(\/+[A-Za-z0-9._@+-][^\s"'`<>)}\],;]*)/g;
+const RELATIVE_PATH_TOKEN_RE =
+  /(?:^|[\s"'`({\[=,:;@<>|&?])([^\s"'`<>)}\],;:/\\~][^\s"'`<>)}\],;]*[\\/][^\s"'`<>)}\],;]*)/g;
+
+function extractQuotedStrings(text: string, depth = 0): string[] {
+  if (depth > 2) {
+    return [];
+  }
+  const results: string[] = [];
+
+  // Double-quoted segments: extract intact strings before whitespace tokenization
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '"') {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    let lastEscapedQuote = -1;
+    let closedAt = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === '\r' || ch === '\n') {
+        break;
+      }
+      if (ch === '\\' && j + 1 < text.length && text[j + 1] === '"') {
+        lastEscapedQuote = j + 1;
+        j += 2;
+        continue;
+      }
+      if (ch === '"') {
+        closedAt = j;
+        break;
+      }
+      j++;
+    }
+    if (closedAt === -1 && lastEscapedQuote !== -1) {
+      closedAt = lastEscapedQuote;
+    }
+    if (closedAt !== -1) {
+      const inner = text.slice(i + 1, closedAt);
+      if (inner.length > 0) {
+        results.push(inner);
+        if (inner.includes('\\"')) {
+          const unescaped = inner.replace(/\\"/g, '"');
+          results.push(...extractQuotedStrings(unescaped, depth + 1));
+        }
+      }
+      i = closedAt + 1;
+    } else {
+      i++;
+    }
+  }
+
+  // Single-quoted segments: avoid English contractions/possessives like `Don't` / `it's`
+  const singleQuoteRe = /(?:^|[^A-Za-z0-9_])'([^'\r\n]+)'(?=$|[^A-Za-z0-9_])/g;
+  for (const match of text.matchAll(singleQuoteRe)) {
+    const inner = match[1];
+    if (inner && inner.length > 0) {
+      results.push(inner);
+    }
+  }
+
+  return results;
+}
+
+function safeDecodeUrlComponent(input: string): string {
+  try {
+    return decodeUriRepeatedly(input);
+  } catch {
+    try {
+      return input.replace(/%[0-9a-fA-F]{2}/g, (seq) => {
+        try {
+          return decodeURIComponent(seq);
+        } catch {
+          return seq;
+        }
+      });
+    } catch {
+      return input;
+    }
+  }
+}
+
+function classifyIntactCandidate(
+  raw: string,
+  fieldPath: string | undefined,
+  fromUrlParam = false
+): ExtractedCandidate | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || isNonFileUri(trimmed)) {
+    return undefined;
+  }
+  if (/^file:/i.test(trimmed)) {
+    return {
+      raw: trimmed,
+      source: fromUrlParam ? 'url_param_file_uri' : 'quoted_file_uri',
+      strict: true,
+      fieldPath,
+    };
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return {
+      raw: trimmed,
+      source: fromUrlParam ? 'url_param_tilde_path' : 'quoted_tilde_path',
+      strict: true,
+      fieldPath,
+    };
+  }
+  if (isWindowsDrivePath(trimmed) || isUncPath(trimmed)) {
+    return {
+      raw: trimmed,
+      source: fromUrlParam ? 'url_param_windows_path' : 'quoted_windows_path',
+      strict: true,
+      fieldPath,
+    };
+  }
+  if (ENCODED_TRAVERSAL_RE.test(trimmed)) {
+    return {
+      raw: trimmed,
+      source: fromUrlParam ? 'url_param_encoded_path' : 'quoted_encoded_path',
+      strict: true,
+      fieldPath,
+    };
+  }
+  if (trimmed === '..' || hasDotDotSegment(trimmed)) {
+    return {
+      raw: trimmed,
+      source: fromUrlParam ? 'url_param_traversal_path' : 'quoted_traversal_path',
+      strict: true,
+      fieldPath,
+    };
+  }
+  if (trimmed.startsWith('/')) {
+    if (trimmed.length <= 1) {
+      return undefined;
+    }
+    return {
+      raw: trimmed,
+      source: fromUrlParam ? 'url_param_posix_path' : 'quoted_posix_path',
+      strict: false,
+      fieldPath,
+    };
+  }
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    if (startsWithNonFileUriScheme(trimmed)) {
+      return undefined;
+    }
+    return {
+      raw: trimmed,
+      source: 'embedded_relative_path',
+      strict: false,
+      fieldPath,
+    };
+  }
+  return undefined;
+}
+
+function extractPathsFromNonFileUrl(
+  rawUrl: string,
+  fieldPath: string | undefined,
+  urlDepth: number
+): ExtractedCandidate[] {
+  const rawParts = new Set<string>();
+
+  const addParamText = (rawSegment: string, plusAsSpace: boolean): void => {
+    const seg = rawSegment.trim();
+    if (!seg) return;
+    rawParts.add(seg);
+    const withSpaces = plusAsSpace ? seg.replace(/\+/g, ' ') : seg;
+    if (withSpaces !== seg) {
+      rawParts.add(withSpaces);
+    }
+    const decoded = safeDecodeUrlComponent(seg);
+    if (decoded !== seg) {
+      rawParts.add(decoded);
+    }
+    if (plusAsSpace) {
+      const decodedPlus = safeDecodeUrlComponent(withSpaces);
+      if (decodedPlus !== decoded) {
+        rawParts.add(decodedPlus);
+      }
+    }
+  };
+
+  const inspectQueryString = (query: string): void => {
+    if (!query) return;
+    if (!query.includes('&') && !query.includes('=')) {
+      addParamText(query, true);
+      return;
+    }
+    for (const pair of query.split('&')) {
+      if (!pair) continue;
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx === -1) {
+        addParamText(pair, true);
+      } else {
+        addParamText(pair.slice(0, eqIdx), true);
+        addParamText(pair.slice(eqIdx + 1), true);
+      }
+    }
+  };
+
+  const inspectFragment = (fragment: string): void => {
+    if (!fragment) return;
+    addParamText(fragment, false);
+    if (fragment.includes('&') || fragment.includes('=')) {
+      for (const pair of fragment.split('&')) {
+        if (!pair) continue;
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx === -1) {
+          addParamText(pair, false);
+        } else {
+          addParamText(pair.slice(0, eqIdx), false);
+          addParamText(pair.slice(eqIdx + 1), false);
+        }
+      }
+    }
+  };
+
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    parsed = undefined;
+  }
+
+  if (parsed) {
+    if (parsed.search.length > 1) {
+      inspectQueryString(parsed.search.slice(1));
+    }
+    if (parsed.hash.length > 1) {
+      inspectFragment(parsed.hash.slice(1));
+    }
+  } else {
+    const hashIdx = rawUrl.indexOf('#');
+    const withoutHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    if (hashIdx >= 0 && hashIdx + 1 < rawUrl.length) {
+      inspectFragment(rawUrl.slice(hashIdx + 1));
+    }
+    const qIdx = withoutHash.indexOf('?');
+    if (qIdx >= 0 && qIdx + 1 < withoutHash.length) {
+      inspectQueryString(withoutHash.slice(qIdx + 1));
+    }
+  }
+
+  const out: ExtractedCandidate[] = [];
+  for (const part of rawParts) {
+    if (
+      (part.includes('/') || part.includes('\\') || /^file:/i.test(part)) &&
+      !isNonFileUri(part)
+    ) {
+      const intact = classifyIntactCandidate(part, fieldPath, true);
+      if (intact) {
+        out.push(intact);
+      }
+    }
+    out.push(...extractPathsFromString(part, fieldPath, false, urlDepth, true));
+  }
+  return out;
+}
 
 function extractPathsFromString(
   text: string,
   fieldPath: string | undefined,
-  underPathKey: boolean
+  underPathKey: boolean,
+  urlDepth = 0,
+  fromUrlParam = false
 ): ExtractedCandidate[] {
   const candidates: ExtractedCandidate[] = [];
+  const byRaw = new Map<string, number>();
+  const addCandidate = (cand: ExtractedCandidate): void => {
+    const existingIdx = byRaw.get(cand.raw);
+    if (existingIdx !== undefined) {
+      if (cand.strict && !candidates[existingIdx]!.strict) {
+        candidates[existingIdx] = cand;
+      }
+      return;
+    }
+    byRaw.set(cand.raw, candidates.length);
+    candidates.push(cand);
+  };
+
   const trimmed = text.trim();
   if (trimmed.length === 0) {
     return candidates;
   }
 
-  // If this value is under a path-like key and is not an http(s)/non-file URL, evaluate the entire string strictly.
-  if (underPathKey && !isNonFileUri(trimmed)) {
-    candidates.push({
+  // If this value is under a path-like key and does not start with a non-file URL scheme,
+  // evaluate the entire string strictly; also continue into embedded extraction if delimiters
+  // or nested URLs/file URIs appear (e.g. comma-joined paths or URLs).
+  if (underPathKey && !startsWithNonFileUriScheme(trimmed)) {
+    addCandidate({
       raw: trimmed,
       source: 'path_key',
       strict: true,
       fieldPath,
     });
-    return candidates;
+    if (!/[,;]|(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)|(?:[\s"'`({\[=,:;@<>|&?]file:)/i.test(trimmed)) {
+      return candidates;
+    }
   }
 
-  // Standalone full filesystem path (including `//...`, `file:`, `~/`, `C:\`, `\\unc`, `..`, encoded traversal)
+  // Standalone full filesystem path (including `//...`, `file:`, `~/`, `C:\`, `\\unc`, `..`, mid-path `..`, encoded traversal)
   if (
     !underPathKey &&
-    !/\s/.test(trimmed) &&
-    !isNonFileUri(trimmed) &&
+    !fromUrlParam &&
+    !/[\s,;'"`]/.test(trimmed) &&
+    !startsWithNonFileUriScheme(trimmed) &&
     (/^file:/i.test(trimmed) ||
       trimmed.startsWith('~/') ||
       trimmed.startsWith('~\\') ||
       isWindowsDrivePath(trimmed) ||
       isUncPath(trimmed) ||
       trimmed === '..' ||
-      /^(?:\.[\\/])*\.\.(?:[\\/]|$)/.test(trimmed) ||
+      hasDotDotSegment(trimmed) ||
       ENCODED_TRAVERSAL_RE.test(trimmed) ||
       /^\/+[^/]+\/[^/]+/.test(trimmed))
   ) {
-    candidates.push({
+    addCandidate({
       raw: trimmed,
       source: 'standalone_path',
       strict: true,
@@ -1623,16 +1931,38 @@ function extractPathsFromString(
     return candidates;
   }
 
+  // 0. Extract intact quoted strings ("..." / '...') containing `/` or `\` BEFORE whitespace tokenization (C1)
+  for (const quoted of extractQuotedStrings(text)) {
+    if (quoted.includes('/') || quoted.includes('\\') || /^file:/i.test(quoted)) {
+      const intact = classifyIntactCandidate(quoted, fieldPath, fromUrlParam);
+      if (intact) {
+        addCandidate(intact);
+      }
+    }
+  }
+
   // 1. Extract all file:/ URIs strictly
   for (const match of text.matchAll(FILE_URI_RE)) {
     const cleaned = stripTrailingPunctuation(match[0]);
     if (cleaned.length > 0) {
-      candidates.push({
+      addCandidate({
         raw: cleaned,
         source: 'embedded_file_uri',
         strict: true,
         fieldPath,
       });
+    }
+  }
+
+  // 1a. Before masking non-file URLs, decode and inspect URL query parameter values and fragments (H1)
+  if (urlDepth < MAX_URL_INSPECT_DEPTH) {
+    for (const match of text.matchAll(NON_FILE_URL_RE)) {
+      const cleanedUrl = stripTrailingPunctuation(match[0]);
+      if (cleanedUrl.length > 0 && !/^file:/i.test(cleanedUrl)) {
+        for (const urlCand of extractPathsFromNonFileUrl(cleanedUrl, fieldPath, urlDepth + 1)) {
+          addCandidate(urlCand);
+        }
+      }
     }
   }
 
@@ -1645,7 +1975,7 @@ function extractPathsFromString(
   for (const match of maskedText.matchAll(TILDE_PATH_RE)) {
     const raw = stripTrailingPunctuation(match[1] ?? '');
     if (raw.length > 0) {
-      candidates.push({
+      addCandidate({
         raw,
         source: 'embedded_tilde_path',
         strict: true,
@@ -1658,7 +1988,7 @@ function extractPathsFromString(
   for (const match of maskedText.matchAll(RELATIVE_TRAVERSAL_RE)) {
     const raw = stripTrailingPunctuation(match[1] ?? '');
     if (raw.length > 0) {
-      candidates.push({
+      addCandidate({
         raw,
         source: 'embedded_traversal_path',
         strict: true,
@@ -1671,7 +2001,7 @@ function extractPathsFromString(
   for (const match of maskedText.matchAll(ENCODED_PATH_TOKEN_RE)) {
     const raw = stripTrailingPunctuation(match[1] ?? '');
     if (raw.length > 0) {
-      candidates.push({
+      addCandidate({
         raw,
         source: 'embedded_encoded_path',
         strict: true,
@@ -1684,7 +2014,7 @@ function extractPathsFromString(
   for (const match of maskedText.matchAll(WINDOWS_DRIVE_PATH_RE)) {
     const raw = stripTrailingPunctuation(match[1] ?? '');
     if (raw.length > 0) {
-      candidates.push({
+      addCandidate({
         raw,
         source: 'embedded_windows_path',
         strict: true,
@@ -1695,7 +2025,7 @@ function extractPathsFromString(
   for (const match of maskedText.matchAll(UNC_PATH_RE)) {
     const raw = stripTrailingPunctuation(match[1] ?? '');
     if (raw.length > 0) {
-      candidates.push({
+      addCandidate({
         raw,
         source: 'embedded_unc_path',
         strict: true,
@@ -1708,10 +2038,24 @@ function extractPathsFromString(
   for (const match of maskedText.matchAll(POSIX_ABS_PATH_RE)) {
     const raw = stripTrailingPunctuation(match[1] ?? '');
     if (raw.length > 1) {
-      candidates.push({
+      addCandidate({
         raw,
         source: 'embedded_posix_path',
-        strict: false,
+        strict: hasDotDotSegment(raw),
+        fieldPath,
+      });
+    }
+  }
+
+  // 7. Extract relative path tokens containing `/` or `\` (mid-path `..`, `./...`, relative symlinks) (C1)
+  for (const match of maskedText.matchAll(RELATIVE_PATH_TOKEN_RE)) {
+    const raw = stripTrailingPunctuation(match[1] ?? '');
+    if (raw.length > 1 && !isWindowsDrivePath(raw) && !isUncPath(raw)) {
+      const hasTraversal = hasDotDotSegment(raw);
+      addCandidate({
+        raw,
+        source: hasTraversal ? 'embedded_traversal_path' : 'embedded_relative_path',
+        strict: hasTraversal,
         fieldPath,
       });
     }
@@ -1972,12 +2316,32 @@ export function checkLaneIsolation(
   // IMMUTABLE deniedRoots FIRST, then allowedRoots.
   const evaluatedPaths: string[] = [];
   const resolvedLanes = new Set<string>();
+  let resolvedEffectiveBaseDir: string | undefined;
+  if (effectiveBaseDir) {
+    try {
+      resolvedEffectiveBaseDir = stripTrailingSeparators(
+        resolvePathSymlinkSafe(effectiveBaseDir)
+      );
+    } catch {
+      resolvedEffectiveBaseDir = effectiveBaseDir;
+    }
+  }
 
   for (const candidate of candidates) {
     const candidateBase =
       candidate.source === 'cwd' || candidate.source === 'repoPath'
         ? candidate.baseDirOverride
         : effectiveBaseDir;
+
+    // For non-strict relative tokens in free-form prose (e.g. `application/json`, `HTTP/1.1`, `yes/no`),
+    // skip when there is no verifiable base directory to resolve them against (explicit `..` traversal is strict).
+    if (
+      !candidate.strict &&
+      candidate.source === 'embedded_relative_path' &&
+      !candidateBase
+    ) {
+      continue;
+    }
 
     const multiCanon = canonicalizeLanePathVariants(candidate.raw, {
       baseDir: candidateBase,
@@ -2018,14 +2382,27 @@ export function checkLaneIsolation(
         }
       }
 
-      // 3b. For non-strict embedded POSIX tokens in free-form prose (e.g. "GET /api/v1/users"),
-      // only enforce allowed-root membership if the path exists on disk or shares a parent with a configured root.
+      // 3b. For non-strict embedded tokens in free-form prose (e.g. "GET /api/v1/users", "application/json"),
+      // enforce allowed-root membership when anchored on disk, redirected by a symlink, or (for absolute paths)
+      // sharing a parent with a configured root.
+      const isRelativeEmbedded = candidate.source === 'embedded_relative_path';
+      const normalizedLexicalForBase =
+        isRelativeEmbedded &&
+        candidateBase &&
+        resolvedEffectiveBaseDir &&
+        candidateBase !== resolvedEffectiveBaseDir &&
+        lexicalPath.startsWith(candidateBase + sep)
+          ? resolvedEffectiveBaseDir + lexicalPath.slice(candidateBase.length)
+          : lexicalPath;
+      const redirectedBySymlink = resolvedPath !== normalizedLexicalForBase;
       const shouldEnforceAllowed =
         candidate.strict ||
         hasExistingFilesystemAnchor(resolvedPath) ||
-        Array.from(policy.knownRootParents).some((parent) =>
-          isInsideRoot(resolvedPath, parent, policy.caseInsensitiveDenied)
-        );
+        redirectedBySymlink ||
+        (!isRelativeEmbedded &&
+          Array.from(policy.knownRootParents).some((parent) =>
+            isInsideRoot(resolvedPath, parent, policy.caseInsensitiveDenied)
+          ));
 
       if (!shouldEnforceAllowed) {
         continue;
@@ -2126,10 +2503,14 @@ export function resolveRequestSink(
     }
   }
 
-  if (context.toolName && policy.toolSinkMap) {
-    for (const [pattern, mappedSink] of Object.entries(policy.toolSinkMap)) {
-      if (toolGlobToRegExp(pattern).test(context.toolName)) {
-        return mappedSink;
+  if (policy.toolSinkMap) {
+    const matchTarget =
+      context.method === 'tools/call' ? context.toolName : context.method;
+    if (matchTarget) {
+      for (const [pattern, mappedSink] of Object.entries(policy.toolSinkMap)) {
+        if (toolGlobToRegExp(pattern).test(matchTarget)) {
+          return mappedSink;
+        }
       }
     }
   }
