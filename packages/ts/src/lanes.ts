@@ -1854,8 +1854,8 @@ interface DelimitedSpanResult {
  * - Balanced same-line `(...)`, `<...>`, `[...]`, and `{...}` spans containing whitespace and path hints
  *   (e.g. Markdown `[link](/path/with spaces/file)`, `</path/with spaces/file>`, `[/path/with spaces/file]`,
  *   `{/path/with spaces/file}`).
- * - Trimmed RHS of Markdown reference-link or labeled line definitions (`[1]: /path with spaces/...`,
- *   `label: /path with spaces/...`) and bare path lines.
+ * - Uses monotonically cached newline pointers (`nextNl`/`nextCr`) so no `indexOf` call ever rescans
+ *   the remainder of the string after returning `-1`.
  * - Enforces a fail-closed cap (`MAX_DELIMITED_PATH_SPANS`) so adversarial delimiter flooding never fails open.
  */
 function extractDelimitedSpans(text: string): DelimitedSpanResult {
@@ -1876,35 +1876,42 @@ function extractDelimitedSpans(text: string): DelimitedSpanResult {
     return true;
   };
 
-  // 1. Consecutive same-line pairs for `"`, `'`, and `` ` `` independently
+  // 1. Consecutive same-line pairs for `"`, `'`, and `` ` `` independently (monotonic nextNl/nextCr pointers)
   const quoteChars = ['"', "'", '`'] as const;
   for (const quote of quoteChars) {
-    let firstIdx = text.indexOf(quote);
+    const firstIdx = text.indexOf(quote);
     if (firstIdx === -1) {
       continue;
     }
-    let nextIdx = text.indexOf(quote, firstIdx + 1);
-    if (nextIdx === -1) {
+    let i = text.indexOf(quote, firstIdx + 1);
+    if (i === -1) {
       continue;
     }
     let prevPos = firstIdx;
-    let i = nextIdx;
+    let nextNl = text.indexOf('\n', firstIdx + 1);
+    let nextCr = text.indexOf('\r', firstIdx + 1);
+
     while (i !== -1) {
-      // Only pair quotes on the same line (check for CR/LF between prevPos and i via native indexOf)
-      const nlPos = text.indexOf('\n', prevPos + 1);
-      const crPos = text.indexOf('\r', prevPos + 1);
-      const hasLineBreak =
-        (nlPos !== -1 && nlPos < i) || (crPos !== -1 && crPos < i);
-      if (!hasLineBreak && i > prevPos + 1) {
-        const inner = text.slice(prevPos + 1, i);
-        if (!recordSpan(inner)) {
-          return { spans: Array.from(seen), overflowed: true };
+      if (i > prevPos + 1) {
+        if (nextNl !== -1 && nextNl <= prevPos) {
+          nextNl = text.indexOf('\n', prevPos + 1);
         }
-        // Handle escaped inner double quotes `\"/path/with spaces\"` cleanly
-        if (quote === '"' && prevPos > 0 && text[prevPos - 1] === '\\' && text[i - 1] === '\\') {
-          const trimmedEscaped = inner.slice(0, -1);
-          if (!recordSpan(trimmedEscaped)) {
+        if (nextCr !== -1 && nextCr <= prevPos) {
+          nextCr = text.indexOf('\r', prevPos + 1);
+        }
+        const hasLineBreak =
+          (nextNl !== -1 && nextNl < i) || (nextCr !== -1 && nextCr < i);
+        if (!hasLineBreak) {
+          const inner = text.slice(prevPos + 1, i);
+          if (!recordSpan(inner)) {
             return { spans: Array.from(seen), overflowed: true };
+          }
+          // Handle escaped inner double quotes `\"/path/with spaces\"` cleanly
+          if (quote === '"' && prevPos > 0 && text[prevPos - 1] === '\\' && text[i - 1] === '\\') {
+            const trimmedEscaped = inner.slice(0, -1);
+            if (!recordSpan(trimmedEscaped)) {
+              return { spans: Array.from(seen), overflowed: true };
+            }
           }
         }
       }
@@ -1959,71 +1966,96 @@ function extractDelimitedSpans(text: string): DelimitedSpanResult {
     }
   }
 
-  // 3. Markdown reference-link / labeled line definitions (`[1]: /path with spaces/...`, `label: /path...`)
-  // and bare multi-line path lines, scanned in a single O(N) pass over lines via native `indexOf`.
-  if (text.includes(':') || text.includes('\n') || text.includes('\r')) {
-    let lineStart = 0;
-    while (lineStart <= text.length) {
-      const nlIdx = text.indexOf('\n', lineStart);
-      const crIdx = text.indexOf('\r', lineStart);
-      let lineEnd: number;
-      if (nlIdx === -1 && crIdx === -1) {
-        lineEnd = text.length;
-      } else if (nlIdx === -1) {
-        lineEnd = crIdx;
-      } else if (crIdx === -1) {
-        lineEnd = nlIdx;
-      } else {
-        lineEnd = Math.min(nlIdx, crIdx);
-      }
+  return { spans: Array.from(seen), overflowed };
+}
 
-      if (lineEnd > lineStart) {
-        const line = text.slice(lineStart, lineEnd).trim();
-        if (line.length > 0) {
-          let colonIdx = line.indexOf(':');
-          while (colonIdx !== -1) {
-            const nextCh = line[colonIdx + 1];
-            if (nextCh === ' ' || nextCh === '\t') {
-              const rhs = line.slice(colonIdx + 1).trim();
-              if (rhs.length > 0 && !isNonFileUri(rhs) && hasPathLikeHint(rhs)) {
-                if (!recordSpan(rhs)) {
-                  return { spans: Array.from(seen), overflowed: true };
-                }
-              }
-              break;
-            }
-            colonIdx = line.indexOf(':', colonIdx + 1);
-          }
-          if (
-            !isNonFileUri(line) &&
-            (line.startsWith('/') ||
-              line.startsWith('~/') ||
-              line.startsWith('~\\') ||
-              line.startsWith('./') ||
-              line.startsWith('.\\') ||
-              line.startsWith('../') ||
-              line.startsWith('..\\') ||
-              /^file:/i.test(line) ||
-              isWindowsDrivePath(line) ||
-              isUncPath(line))
-          ) {
-            if (!recordSpan(line)) {
-              return { spans: Array.from(seen), overflowed: true };
-            }
-          }
-        }
-      }
-      if (lineEnd >= text.length) {
-        break;
-      }
-      lineStart = lineEnd + 1;
-      if (text.charCodeAt(lineEnd) === 13 && text.charCodeAt(lineStart) === 10) {
-        lineStart++;
-      }
-    }
+/**
+ * Strictly O(N) line scanner for:
+ * - Markdown reference-link / labeled line definitions (`[1]: /path with spaces/...`, `label: /path...`)
+ * - Bare path-like lines inside multi-line strings (including relative space-containing paths like
+ *   `dir with spaces/work_link/secret.txt`).
+ * Uses monotonic `nextNl`/`nextCr` pointers so LF-only or CR-only inputs never rescan for the missing
+ * line-ending character, and passes candidates directly to `onCandidate` (outside `MAX_DELIMITED_PATH_SPANS`)
+ * so large benign multi-line Markdown documents with >2,048 `/` lines do not false-positive.
+ */
+function scanLineCandidates(text: string, onCandidate: (raw: string) => void): void {
+  if (
+    !text.includes('/') &&
+    !text.includes('\\') &&
+    !text.includes('%') &&
+    !text.includes('..')
+  ) {
+    return;
   }
 
-  return { spans: Array.from(seen), overflowed };
+  let nextNl = text.indexOf('\n');
+  let nextCr = text.indexOf('\r');
+  const isMultiline = nextNl !== -1 || nextCr !== -1;
+
+  // For single-line strings, Pass 0a already evaluates the whole line; only check `: ` / `:\t` label RHS.
+  if (!isMultiline && !text.includes(': ') && !text.includes(':\t')) {
+    return;
+  }
+
+  let lineStart = 0;
+  const len = text.length;
+  while (lineStart <= len) {
+    if (nextNl !== -1 && nextNl < lineStart) {
+      nextNl = text.indexOf('\n', lineStart);
+    }
+    if (nextCr !== -1 && nextCr < lineStart) {
+      nextCr = text.indexOf('\r', lineStart);
+    }
+
+    let lineEnd: number;
+    if (nextNl === -1 && nextCr === -1) {
+      lineEnd = len;
+    } else if (nextNl === -1) {
+      lineEnd = nextCr;
+    } else if (nextCr === -1) {
+      lineEnd = nextNl;
+    } else {
+      lineEnd = nextNl < nextCr ? nextNl : nextCr;
+    }
+
+    if (lineEnd - lineStart > 1) {
+      const line = text.slice(lineStart, lineEnd).trim();
+      if (line.length > 1) {
+        let colonIdx = line.indexOf(':');
+        while (colonIdx !== -1) {
+          const nextCh = line[colonIdx + 1];
+          if (nextCh === ' ' || nextCh === '\t') {
+            const rhs = line.slice(colonIdx + 1).trim();
+            if (
+              rhs.length > 0 &&
+              !isNonFileUri(rhs) &&
+              (hasPathLikeHint(rhs) || rhs === '..' || hasEncodedTraversal(rhs))
+            ) {
+              onCandidate(rhs);
+            }
+            break;
+          }
+          colonIdx = line.indexOf(':', colonIdx + 1);
+        }
+
+        if (
+          isMultiline &&
+          !isNonFileUri(line) &&
+          (hasPathLikeHint(line) || line === '..' || hasEncodedTraversal(line))
+        ) {
+          onCandidate(line);
+        }
+      }
+    }
+
+    if (lineEnd >= len) {
+      break;
+    }
+    lineStart = lineEnd + 1;
+    if (text.charCodeAt(lineEnd) === 13 && lineStart < len && text.charCodeAt(lineStart) === 10) {
+      lineStart++;
+    }
+  }
 }
 
 /**
@@ -2525,8 +2557,8 @@ function extractPathsFromString(
     addTokenVariants(trimmed);
   }
 
-  // 0b. Extract intact delimited spans ("...", '...', `...`, balanced ()/<>/[]/{}, and Markdown/labeled line RHS)
-  // BEFORE whitespace tokenization in strict O(N) time (C1 / C1-BYPASS-2 / R2-ADJ-2c)
+  // 0b. Extract intact delimited spans ("...", '...', `...`, balanced ()/<>/[]/{})
+  // BEFORE whitespace tokenization in strict O(N) time (C1 / C1-BYPASS-2 / R2-ADJ-2c / R3-PERF-1)
   const delimited = extractDelimitedSpans(text);
   if (delimited.overflowed) {
     addCandidate({
@@ -2541,6 +2573,10 @@ function extractPathsFromString(
   for (const span of delimited.spans) {
     addTokenVariants(span);
   }
+
+  // 0c. Inspect Markdown reference-link / labeled line RHS and bare multi-line path-hint lines directly
+  // (outside MAX_DELIMITED_PATH_SPANS so large benign Markdown docs with >2,048 `/` lines do not false-positive) (R3-ADJ-1)
+  scanLineCandidates(text, addTokenVariants);
 
   // 1. Extract all file:/ URIs strictly and record their spans for masking
   const maskSpans: Array<{ start: number; end: number }> = [];

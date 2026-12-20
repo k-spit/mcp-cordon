@@ -2393,5 +2393,67 @@ rl.on('line', (line) => {
         ).toBeLessThan(200);
       }
     });
+
+    it('R3-PERF-1 & R3-ADJ-1: eliminates quadratic newline indexOf rescans on 400 KB inputs and catches bare multi-line relative space paths without false-positiving on large benign Markdown docs', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+      const spacedDir = join(personalRepo, 'dir with spaces');
+      mkdirSync(spacedDir, { recursive: true });
+      const spacedWorkLink = join(spacedDir, 'work_link');
+      try {
+        symlinkSync(workRepo, spacedWorkLink);
+      } catch {
+        // Already created by previous test in same temp workspace
+      }
+
+      // (a) R3-PERF-1: 400 KB repeated quotes and 400 KB LF-only lines stay strictly linear (<200ms)
+      const r3PerfInputs: Array<[string, string]> = [
+        ['400KB-double-quotes', '"'.repeat(400_000)],
+        ['400KB-lf-lines', 'a\n'.repeat(200_000)],
+        ['400KB-lf-lines-with-slash', 'a\n'.repeat(200_000) + 'ok/end'],
+      ];
+      for (const [label, text] of r3PerfInputs) {
+        const t0 = performance.now();
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt: text } },
+          policy
+        );
+        const elapsedMs = performance.now() - t0;
+        expect(res.allowed, `R3 stress input ${label} should remain allowed`).toBe(true);
+        expect(
+          elapsedMs,
+          `R3 stress input ${label} took ${elapsedMs.toFixed(1)}ms (expected <200ms O(N))`
+        ).toBeLessThan(200);
+      }
+
+      // (b) R3-ADJ-1: bare relative space-containing symlink path inside a multi-line string fails closed
+      const multilineRelRes = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: {
+            prompt: 'Files to summarize:\ndir with spaces/work_link/secret.ts\nDone.',
+          },
+        },
+        policy
+      );
+      expect(multilineRelRes.allowed).toBe(false);
+      expect(multilineRelRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      // (c) Benign 2,500-line Markdown document containing `/` on every line does NOT exhaust MAX_DELIMITED_PATH_SPANS (2048)
+      const benignDoc = Array.from(
+        { length: 2500 },
+        (_, i) => `Note HTTP/1.1 line ${i}`
+      ).join('\n');
+      const benignDocRes = checkLaneIsolation(
+        {
+          sink: 'restricted-sink',
+          cwd: personalRepo,
+          payload: { markdown: benignDoc },
+        },
+        policy
+      );
+      expect(benignDocRes.allowed).toBe(true);
+      expect(benignDocRes.resolvedLane).toBe('personal');
+    });
   });
 });
