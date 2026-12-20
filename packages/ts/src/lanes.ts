@@ -293,10 +293,116 @@ const ALLOWED_POLICY_KEYS = new Set([
   'description',
 ]);
 
-const ENCODED_TRAVERSAL_RE =
-  /%(?:25)*(?:2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.|%(?:25)*2e%(?:25)*2e/i;
+function isHexPair(str: string, idx: number, a: string, b: string): boolean {
+  if (idx + 1 >= str.length) return false;
+  return str[idx]!.toLowerCase() === a && str[idx + 1]!.toLowerCase() === b;
+}
 
-const FILE_URI_FORBIDDEN_ENCODING_RE = /%(?:25)*(?:2e|2f|5c|00)/i;
+/**
+ * Strictly O(N) monotonic scanner for percent-encoded path traversal/separator/null sequences
+ * (`%(25)*(2f|5c|00)`, `.%(25)*2e`, `%(25)*2e.`, `%(25)*2e%(25)*2e`).
+ */
+function hasEncodedTraversal(input: string): boolean {
+  let i = input.indexOf('%');
+  while (i !== -1) {
+    const start = i;
+    let j = i + 1;
+    while (j + 1 < input.length && input[j] === '2' && input[j + 1] === '5') {
+      j += 2;
+    }
+    if (j + 1 < input.length) {
+      if (
+        isHexPair(input, j, '2', 'f') ||
+        isHexPair(input, j, '5', 'c') ||
+        isHexPair(input, j, '0', '0')
+      ) {
+        return true;
+      }
+      if (isHexPair(input, j, '2', 'e')) {
+        const after = j + 2;
+        if (start > 0 && input[start - 1] === '.') {
+          return true;
+        }
+        if (after < input.length && input[after] === '.') {
+          return true;
+        }
+        if (after < input.length && input[after] === '%') {
+          let k = after + 1;
+          while (k + 1 < input.length && input[k] === '2' && input[k + 1] === '5') {
+            k += 2;
+          }
+          if (isHexPair(input, k, '2', 'e')) {
+            return true;
+          }
+        }
+      }
+    }
+    i = input.indexOf('%', j);
+  }
+  return false;
+}
+
+/**
+ * Strictly O(N) monotonic scanner for forbidden percent-encodings in `file://` URIs
+ * (`%(25)*(2e|2f|5c|00)`).
+ */
+function hasForbiddenFileUriEncoding(input: string): boolean {
+  let i = input.indexOf('%');
+  while (i !== -1) {
+    let j = i + 1;
+    while (j + 1 < input.length && input[j] === '2' && input[j + 1] === '5') {
+      j += 2;
+    }
+    if (
+      isHexPair(input, j, '2', 'e') ||
+      isHexPair(input, j, '2', 'f') ||
+      isHexPair(input, j, '5', 'c') ||
+      isHexPair(input, j, '0', '0')
+    ) {
+      return true;
+    }
+    i = input.indexOf('%', j);
+  }
+  return false;
+}
+
+/**
+ * Strictly O(N) monotonic scanner for percent-encoded null bytes (`%(25)*00`).
+ */
+function hasEncodedNullByte(input: string): boolean {
+  let i = input.indexOf('%');
+  while (i !== -1) {
+    let j = i + 1;
+    while (j + 1 < input.length && input[j] === '2' && input[j + 1] === '5') {
+      j += 2;
+    }
+    if (isHexPair(input, j, '0', '0')) {
+      return true;
+    }
+    i = input.indexOf('%', j);
+  }
+  return false;
+}
+
+/**
+ * Checks whether `input` starts directly with a percent-encoded dot/separator/null sequence
+ * (`%(25)*(2e|2f|5c|00)`) so leading `%` delimiter stripping never corrupts `%2e%2e%2f`.
+ */
+function startsWithForbiddenEncoding(input: string): boolean {
+  if (input.length < 3 || input[0] !== '%') {
+    return false;
+  }
+  let j = 1;
+  while (j + 1 < input.length && input[j] === '2' && input[j + 1] === '5') {
+    j += 2;
+  }
+  return (
+    isHexPair(input, j, '2', 'e') ||
+    isHexPair(input, j, '2', 'f') ||
+    isHexPair(input, j, '5', 'c') ||
+    isHexPair(input, j, '0', '0')
+  );
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -465,7 +571,7 @@ function parseStrictFileUri(input: string): FileUriResolution {
   }
 
   // Reject single- or multi-encoded dots, slashes, backslashes, or null bytes in file:// URIs.
-  if (FILE_URI_FORBIDDEN_ENCODING_RE.test(parsed.pathname)) {
+  if (hasForbiddenFileUriEncoding(parsed.pathname)) {
     return {
       kind: 'error',
       reason: 'Encoded dot, separator, or null byte not permitted in file:// URI',
@@ -477,7 +583,7 @@ function parseStrictFileUri(input: string): FileUriResolution {
     if (multiDecoded.includes('\0')) {
       return { kind: 'error', reason: 'Null byte in file:// URI' };
     }
-    if (FILE_URI_FORBIDDEN_ENCODING_RE.test(multiDecoded)) {
+    if (hasForbiddenFileUriEncoding(multiDecoded)) {
       return {
         kind: 'error',
         reason: 'Nested percent-encoding not permitted in file:// URI',
@@ -492,7 +598,7 @@ function parseStrictFileUri(input: string): FileUriResolution {
     if (fsPath.includes('\0')) {
       return { kind: 'error', reason: 'Null byte in resolved file:// URI' };
     }
-    if (ENCODED_TRAVERSAL_RE.test(fsPath)) {
+    if (hasEncodedTraversal(fsPath)) {
       return {
         kind: 'error',
         reason: 'Percent-encoded traversal sequence in resolved file:// URI',
@@ -645,7 +751,7 @@ function canonicalizeLanePathVariants(
     };
   }
 
-  if (inputPath.includes('\0') || /%(?:25)*00/i.test(inputPath)) {
+  if (inputPath.includes('\0') || hasEncodedNullByte(inputPath)) {
     return {
       ok: false,
       code: 'LANE_ISOLATION_DENIED',
@@ -668,7 +774,7 @@ function canonicalizeLanePathVariants(
 
   // If percent-encoded traversal/separators appear (including mixed .%2e / %2e.),
   // evaluate BOTH the raw path AND the decoded path (never overwrite raw!).
-  if (ENCODED_TRAVERSAL_RE.test(baseFsPath)) {
+  if (hasEncodedTraversal(baseFsPath)) {
     let decoded: string;
     try {
       decoded = decodeUriRepeatedly(baseFsPath);
@@ -679,7 +785,7 @@ function canonicalizeLanePathVariants(
         reason: 'Malformed percent-encoding in path',
       };
     }
-    if (decoded.includes('\0') || ENCODED_TRAVERSAL_RE.test(decoded)) {
+    if (decoded.includes('\0') || hasEncodedTraversal(decoded)) {
       return {
         ok: false,
         code: 'LANE_ISOLATION_DENIED',
@@ -720,6 +826,7 @@ function canonicalizeLanePathVariants(
         const unescapedSpaces = variant.replace(/\\ /g, ' ');
         if (unescapedSpaces !== variant) {
           expandedVariants.push(unescapedSpaces);
+          // Only slash-normalize remaining non-space backslashes so POSIX `\ ` is never exploded into `/ `.
           if (unescapedSpaces.includes('\\')) {
             const unescapedSlash = unescapedSpaces.replace(/\\/g, '/');
             if (unescapedSlash !== unescapedSpaces) {
@@ -727,8 +834,7 @@ function canonicalizeLanePathVariants(
             }
           }
         }
-      }
-      if (variant.includes('\\')) {
+      } else if (variant.includes('\\')) {
         const slashNormalized = variant.replace(/\\/g, '/');
         if (slashNormalized !== variant) {
           expandedVariants.push(slashNormalized);
@@ -1578,14 +1684,15 @@ function resolveEffectivePolicy(
 }
 
 /**
- * Strips sentence-ending trailing punctuation without stripping `.` belonging to
- * `.`, `..`, `/.`, `/..`, `\.`, or `\..`.
+ * Strips trailing punctuation without stripping `.` belonging to `.`, `..`, `/.`, `/..`, `\.`, or `\..`.
+ * When `stripEmphasis` is true, also strips Markdown emphasis/wrapper trailers (`*`, `>`, `"`, `'`, `` ` ``).
  */
-function stripTrailingPunctuation(token: string): string {
+function stripTrailingPunctuation(token: string, stripEmphasis = false): string {
   let out = token;
+  const trailerChars = stripEmphasis ? ',:;!?)]}*>"\'`' : ',:;!?)]}';
   while (out.length > 0) {
     const last = out[out.length - 1]!;
-    if (',:;!?)]}'.includes(last)) {
+    if (trailerChars.includes(last)) {
       out = out.slice(0, -1);
       continue;
     }
@@ -1604,32 +1711,135 @@ function stripTrailingPunctuation(token: string): string {
 
 const MAX_URL_INSPECT_DEPTH = 3;
 const MAX_DELIMITED_PATH_SPANS = 2048;
-const NON_FILE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>)}\],;]+/g;
 const FILE_URI_RE = /\bfile:\/[^\s"'`<>)}\],;]*/gi;
-// Leading boundary class includes closing brackets `)`, `}`, `]` so unquoted paths/traversals
-// immediately following closing delimiters (e.g. `[tag]/path`, `(tag)../path`, `{tag}rel/path`, `))../path`) match.
-// Token body uses disjoint `(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])` to support POSIX shell-escaped spaces (`\ `) in O(N) time.
-const TILDE_PATH_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])(~(?:\/(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*|\\(?! )(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*))/g;
-const RELATIVE_TRAVERSAL_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])((?:\.[\\/])*\.\.(?:[\\/](?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*)*)/g;
-const ENCODED_PATH_TOKEN_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])([^\s"'`<>)}\],;]*?(?:%(?:25)*(?:2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.|%(?:25)*2e%(?:25)*2e)[^\s"'`<>)}\],;]*)/gi;
-const WINDOWS_DRIVE_PATH_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])([A-Za-z]:[\\/][^\s"'`<>)}\],;]+)/g;
-const UNC_PATH_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])(\\\\[^\s"'`<>)}\],;]+)/g;
-const POSIX_ABS_PATH_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])(\/+(?:\\ |[A-Za-z0-9._@+-])(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*)/g;
-const RELATIVE_PATH_TOKEN_RE =
-  /(?:^|[\s"'`({\[)}\]=,:;@<>|&?])([^\s"'`<>)}\],;:/\\~](?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*(?:\/|\\(?! ))(?:\\ |\\(?! )|[^\s"'`<>)}\],;\\])*)/g;
 
-function unescapePosixSpaces(token: string): string {
-  return token.includes('\\ ') ? token.replace(/\\ /g, ' ') : token;
+const LEADING_DELIMITER_CHARS = new Set(
+  '*+!#-$^%])}([{<>"\'`=,:;@|&?'.split('')
+);
+const HARD_SPLIT_TABLE = new Uint8Array(128);
+for (const ch of ' \t\r\n"\'`()[]{}<>,;=@|&?') {
+  HARD_SPLIT_TABLE[ch.charCodeAt(0)] = 1;
+}
+const URL_STOP_TABLE = new Uint8Array(128);
+for (const ch of ' \t\r\n"\'`<>)}],;') {
+  URL_STOP_TABLE[ch.charCodeAt(0)] = 1;
+}
+
+function isHardTokenSplit(code: number): boolean {
+  return code < 128 && HARD_SPLIT_TABLE[code] === 1;
+}
+
+function isUrlStopChar(code: number): boolean {
+  return code < 128 && URL_STOP_TABLE[code] === 1;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isUrlSchemeChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // '+'
+    code === 45 || // '-'
+    code === 46 // '.'
+  );
+}
+
+function isWordChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 95;
+}
+
+/**
+ * Strictly O(N) scanner for non-file URLs (`scheme://...`) using native `indexOf('://')`
+ * with monotonic forward advance so adversarial inputs like `'a-'.repeat(50000)` never backtrack.
+ */
+function findNonFileUrlSpans(text: string): Array<{ start: number; end: number; raw: string }> {
+  const spans: Array<{ start: number; end: number; raw: string }> = [];
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    const idx = text.indexOf('://', searchFrom);
+    if (idx === -1) {
+      break;
+    }
+    let start = idx;
+    const minStart = Math.max(0, idx - 32);
+    while (start > minStart && isUrlSchemeChar(text.charCodeAt(start - 1))) {
+      start--;
+    }
+    // Trim any leading non-letter scheme chars (RFC 3986 scheme starts with ALPHA)
+    while (start < idx && !isAsciiLetter(text.charCodeAt(start))) {
+      start++;
+    }
+    if (
+      start < idx &&
+      (start === 0 || !isWordChar(text.charCodeAt(start - 1)))
+    ) {
+      const scheme = text.slice(start, idx).toLowerCase();
+      let end = idx + 3;
+      while (end < text.length && !isUrlStopChar(text.charCodeAt(end))) {
+        end++;
+      }
+      if (end > idx + 3 && scheme !== 'file') {
+        spans.push({ start, end, raw: text.slice(start, end) });
+        searchFrom = end;
+        continue;
+      }
+    }
+    searchFrom = idx + 3;
+  }
+  return spans;
+}
+
+/**
+ * Masks an array of `[start, end)` spans with ASCII spaces in strictly O(N) time.
+ */
+function maskSpansWithSpaces(
+  text: string,
+  spans: ReadonlyArray<{ start: number; end: number }>
+): string {
+  if (spans.length === 0) {
+    return text;
+  }
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of sorted) {
+    const s = Math.max(cursor, span.start);
+    const e = Math.max(s, span.end);
+    if (s > cursor) {
+      parts.push(text.slice(cursor, s));
+    }
+    if (e > s) {
+      parts.push(' '.repeat(e - s));
+    }
+    cursor = e;
+  }
+  if (cursor < text.length) {
+    parts.push(text.slice(cursor));
+  }
+  return parts.join('');
 }
 
 function hasPathLikeHint(text: string): boolean {
   return text.includes('/') || text.includes('\\') || /file:/i.test(text);
+}
+
+function stripLeadingDelimiters(token: string): string {
+  let start = 0;
+  while (start < token.length) {
+    const ch = token[start]!;
+    if (!LEADING_DELIMITER_CHARS.has(ch)) {
+      break;
+    }
+    // Preserve leading `%` when it begins a percent-encoded dot/separator/null sequence (`%2e%2e%2f`).
+    if (ch === '%' && startsWithForbiddenEncoding(token.slice(start))) {
+      break;
+    }
+    start++;
+  }
+  return start === 0 ? token : token.slice(start);
 }
 
 interface DelimitedSpanResult {
@@ -1638,13 +1848,15 @@ interface DelimitedSpanResult {
 }
 
 /**
- * Extracts intact delimited spans before whitespace tokenization:
- * - Consecutive pairs `(pos[k], pos[k+1])` for each quote character `"`, `'`, and `` ` `` independently
+ * Extracts intact delimited spans in strictly O(N) time before whitespace tokenization:
+ * - Consecutive same-line pairs `(pos[k], pos[k+1])` for each quote character `"`, `'`, and `` ` `` independently
  *   so an unpaired quote earlier on the line can never phase-shift or mask a later quoted path.
- * - Balanced `(...)` and `<...>` spans containing whitespace and path hints (e.g. Markdown links
- *   `[link](/path/with spaces/file)` and angle-bracketed paths `</path/with spaces/file>`).
- * - Strictly O(N) scanning with a fail-closed cap (`MAX_DELIMITED_PATH_SPANS`) so adversarial
- *   delimiter flooding cannot cause unbounded work or fail open.
+ * - Balanced same-line `(...)`, `<...>`, `[...]`, and `{...}` spans containing whitespace and path hints
+ *   (e.g. Markdown `[link](/path/with spaces/file)`, `</path/with spaces/file>`, `[/path/with spaces/file]`,
+ *   `{/path/with spaces/file}`).
+ * - Trimmed RHS of Markdown reference-link or labeled line definitions (`[1]: /path with spaces/...`,
+ *   `label: /path with spaces/...`) and bare path lines.
+ * - Enforces a fail-closed cap (`MAX_DELIMITED_PATH_SPANS`) so adversarial delimiter flooding never fails open.
  */
 function extractDelimitedSpans(text: string): DelimitedSpanResult {
   const seen = new Set<string>();
@@ -1667,17 +1879,23 @@ function extractDelimitedSpans(text: string): DelimitedSpanResult {
   // 1. Consecutive same-line pairs for `"`, `'`, and `` ` `` independently
   const quoteChars = ['"', "'", '`'] as const;
   for (const quote of quoteChars) {
-    let prevPos = -1;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i]!;
-      if (ch === '\r' || ch === '\n') {
-        prevPos = -1;
-        continue;
-      }
-      if (ch !== quote) {
-        continue;
-      }
-      if (prevPos !== -1 && i > prevPos + 1) {
+    let firstIdx = text.indexOf(quote);
+    if (firstIdx === -1) {
+      continue;
+    }
+    let nextIdx = text.indexOf(quote, firstIdx + 1);
+    if (nextIdx === -1) {
+      continue;
+    }
+    let prevPos = firstIdx;
+    let i = nextIdx;
+    while (i !== -1) {
+      // Only pair quotes on the same line (check for CR/LF between prevPos and i via native indexOf)
+      const nlPos = text.indexOf('\n', prevPos + 1);
+      const crPos = text.indexOf('\r', prevPos + 1);
+      const hasLineBreak =
+        (nlPos !== -1 && nlPos < i) || (crPos !== -1 && crPos < i);
+      if (!hasLineBreak && i > prevPos + 1) {
         const inner = text.slice(prevPos + 1, i);
         if (!recordSpan(inner)) {
           return { spans: Array.from(seen), overflowed: true };
@@ -1691,36 +1909,45 @@ function extractDelimitedSpans(text: string): DelimitedSpanResult {
         }
       }
       prevPos = i;
+      i = text.indexOf(quote, i + 1);
     }
   }
 
-  // 2. Balanced same-line `(...)` and `<...>` spans containing whitespace + path hints
+  // 2. Balanced same-line `(...)`, `<...>`, `[...]`, and `{...}` spans containing whitespace + path hints
   const delimiterPairs: ReadonlyArray<readonly [string, string]> = [
     ['(', ')'],
     ['<', '>'],
+    ['[', ']'],
+    ['{', '}'],
   ];
   for (const [openCh, closeCh] of delimiterPairs) {
+    const firstOpen = text.indexOf(openCh);
+    if (firstOpen === -1 || text.indexOf(closeCh, firstOpen + 1) === -1) {
+      continue;
+    }
+    const openCode = openCh.charCodeAt(0);
+    const closeCode = closeCh.charCodeAt(0);
     const stack: number[] = [];
     let lastPathHintIdx = -1;
     let lastSpaceIdx = -1;
 
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i]!;
-      if (ch === '\r' || ch === '\n') {
+    for (let i = firstOpen; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 13 || code === 10) {
         stack.length = 0;
         lastPathHintIdx = -1;
         lastSpaceIdx = -1;
         continue;
       }
-      if (ch === '/' || ch === '\\' || ch === ':') {
+      if (code === 47 || code === 92 || code === 58) {
         lastPathHintIdx = i;
-      } else if (ch === ' ' || ch === '\t') {
+      } else if (code === 32 || code === 9) {
         lastSpaceIdx = i;
       }
 
-      if (ch === openCh) {
+      if (code === openCode) {
         stack.push(i);
-      } else if (ch === closeCh && stack.length > 0) {
+      } else if (code === closeCode && stack.length > 0) {
         const openPos = stack.pop()!;
         if (lastPathHintIdx > openPos && lastSpaceIdx > openPos && i > openPos + 1) {
           const inner = text.slice(openPos + 1, i);
@@ -1732,7 +1959,231 @@ function extractDelimitedSpans(text: string): DelimitedSpanResult {
     }
   }
 
+  // 3. Markdown reference-link / labeled line definitions (`[1]: /path with spaces/...`, `label: /path...`)
+  // and bare multi-line path lines, scanned in a single O(N) pass over lines via native `indexOf`.
+  if (text.includes(':') || text.includes('\n') || text.includes('\r')) {
+    let lineStart = 0;
+    while (lineStart <= text.length) {
+      const nlIdx = text.indexOf('\n', lineStart);
+      const crIdx = text.indexOf('\r', lineStart);
+      let lineEnd: number;
+      if (nlIdx === -1 && crIdx === -1) {
+        lineEnd = text.length;
+      } else if (nlIdx === -1) {
+        lineEnd = crIdx;
+      } else if (crIdx === -1) {
+        lineEnd = nlIdx;
+      } else {
+        lineEnd = Math.min(nlIdx, crIdx);
+      }
+
+      if (lineEnd > lineStart) {
+        const line = text.slice(lineStart, lineEnd).trim();
+        if (line.length > 0) {
+          let colonIdx = line.indexOf(':');
+          while (colonIdx !== -1) {
+            const nextCh = line[colonIdx + 1];
+            if (nextCh === ' ' || nextCh === '\t') {
+              const rhs = line.slice(colonIdx + 1).trim();
+              if (rhs.length > 0 && !isNonFileUri(rhs) && hasPathLikeHint(rhs)) {
+                if (!recordSpan(rhs)) {
+                  return { spans: Array.from(seen), overflowed: true };
+                }
+              }
+              break;
+            }
+            colonIdx = line.indexOf(':', colonIdx + 1);
+          }
+          if (
+            !isNonFileUri(line) &&
+            (line.startsWith('/') ||
+              line.startsWith('~/') ||
+              line.startsWith('~\\') ||
+              line.startsWith('./') ||
+              line.startsWith('.\\') ||
+              line.startsWith('../') ||
+              line.startsWith('..\\') ||
+              /^file:/i.test(line) ||
+              isWindowsDrivePath(line) ||
+              isUncPath(line))
+          ) {
+            if (!recordSpan(line)) {
+              return { spans: Array.from(seen), overflowed: true };
+            }
+          }
+        }
+      }
+      if (lineEnd >= text.length) {
+        break;
+      }
+      lineStart = lineEnd + 1;
+      if (text.charCodeAt(lineEnd) === 13 && text.charCodeAt(lineStart) === 10) {
+        lineStart++;
+      }
+    }
+  }
+
   return { spans: Array.from(seen), overflowed };
+}
+
+/**
+ * Single-pass O(N) POSIX shell-word tokenizer/dequoter per line.
+ * Handles both POSIX backslash-escaped spaces (`\ `) and partial-segment inline quotes
+ * (e.g. `/tmp/personal/"dir with spaces"/work_link/secret.txt`, `dir" "with" "spaces/work_link/secret.txt`,
+ * `'dir with spaces'/work_link/secret.txt`) while preserving backslashes before non-space characters
+ * (so Windows paths like `C:\Users\alice\secret.txt` remain intact).
+ */
+function extractShellWords(text: string): string[] {
+  // Fast-skip when no POSIX quoting or backslash-space escaping appears (scanDelimitedTokens handles plain words).
+  if (!text.includes('"') && !text.includes("'") && !text.includes('\\ ') && !text.includes('\\\t')) {
+    return [];
+  }
+
+  const words = new Set<string>();
+  const parts: string[] = [];
+  let segStart = -1;
+  let quote = 0; // 0 = unquoted, 34 = '"', 39 = "'"
+
+  const flushSeg = (end: number): void => {
+    if (segStart !== -1 && end > segStart) {
+      parts.push(text.slice(segStart, end));
+    }
+    segStart = -1;
+  };
+
+  const flushWord = (end: number): void => {
+    flushSeg(end);
+    if (parts.length === 0) {
+      return;
+    }
+    const word = parts.length === 1 ? parts[0]! : parts.join('');
+    parts.length = 0;
+    if (word.length > 0 && (hasPathLikeHint(word) || word === '..' || hasEncodedTraversal(word))) {
+      words.add(word);
+      const eqIdx = word.indexOf('=');
+      if (eqIdx > 0 && eqIdx + 1 < word.length) {
+        const rhs = word.slice(eqIdx + 1);
+        if (hasPathLikeHint(rhs) || rhs === '..' || hasEncodedTraversal(rhs)) {
+          words.add(rhs);
+        }
+      }
+    }
+  };
+
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+
+    if (code === 13 || code === 10) {
+      quote = 0;
+      flushWord(i);
+      i++;
+      continue;
+    }
+
+    if (quote === 0) {
+      // Unquoted shell word/operator separators: ' ', '\t', ';', '|', '&', '<', '>', '(', ')'
+      if (
+        code === 32 ||
+        code === 9 ||
+        code === 59 ||
+        code === 124 ||
+        code === 38 ||
+        code === 60 ||
+        code === 62 ||
+        code === 40 ||
+        code === 41
+      ) {
+        flushWord(i);
+        i++;
+        continue;
+      }
+      if (code === 34 || code === 39) {
+        flushSeg(i);
+        quote = code;
+        i++;
+        continue;
+      }
+      if (code === 92 && i + 1 < len) {
+        const nextCode = text.charCodeAt(i + 1);
+        if (nextCode === 32 || nextCode === 9) {
+          flushSeg(i);
+          parts.push(nextCode === 32 ? ' ' : '\t');
+          i += 2;
+          continue;
+        }
+      }
+      if (segStart === -1) {
+        segStart = i;
+      }
+      i++;
+      continue;
+    }
+
+    if (quote === 34) {
+      if (code === 34) {
+        flushSeg(i);
+        quote = 0;
+        i++;
+        continue;
+      }
+      if (code === 92 && i + 1 < len && text.charCodeAt(i + 1) === 34) {
+        flushSeg(i);
+        parts.push('"');
+        i += 2;
+        continue;
+      }
+      if (segStart === -1) {
+        segStart = i;
+      }
+      i++;
+      continue;
+    }
+
+    // quote === 39 ("'")
+    if (code === 39) {
+      flushSeg(i);
+      quote = 0;
+      i++;
+      continue;
+    }
+    if (segStart === -1) {
+      segStart = i;
+    }
+    i++;
+  }
+
+  flushWord(len);
+  return Array.from(words);
+}
+
+/**
+ * Strictly O(N) monotonic token scanner splitting on hard whitespace and structural delimiters.
+ * Returns deduplicated path-relevant tokens without any regex backtracking.
+ */
+function scanDelimitedTokens(text: string): string[] {
+  const tokens = new Set<string>();
+  let i = 0;
+  const len = text.length;
+
+  while (i < len) {
+    while (i < len && isHardTokenSplit(text.charCodeAt(i))) {
+      i++;
+    }
+    const start = i;
+    while (i < len && !isHardTokenSplit(text.charCodeAt(i))) {
+      i++;
+    }
+    if (i - start > 1) {
+      const token = text.slice(start, i);
+      if (hasPathLikeHint(token) || token === '..' || hasEncodedTraversal(token)) {
+        tokens.add(token);
+      }
+    }
+  }
+
+  return Array.from(tokens);
 }
 
 function safeDecodeUrlComponent(input: string): string {
@@ -1786,7 +2237,7 @@ function classifyIntactCandidate(
       fieldPath,
     };
   }
-  if (ENCODED_TRAVERSAL_RE.test(trimmed)) {
+  if (hasEncodedTraversal(trimmed)) {
     return {
       raw: trimmed,
       source: fromUrlParam ? 'url_param_encoded_path' : 'quoted_encoded_path',
@@ -1803,7 +2254,8 @@ function classifyIntactCandidate(
     };
   }
   if (trimmed.startsWith('/')) {
-    if (trimmed.length <= 1) {
+    // Reject bare `/` or slash-only sequences like `//` (JS comments) that normalize to filesystem root `/`
+    if (trimmed.length <= 1 || /^\/+$/.test(trimmed)) {
       return undefined;
     }
     return {
@@ -1975,12 +2427,12 @@ function extractPathsFromString(
   }
 
   // Standalone full filesystem path (including `//...`, `file:`, `~/`, `C:\`, `\\unc`, `..`, mid-path `..`, encoded traversal).
-  // Skip this fast-path when delimiter/wrapper chars appear (e.g. `(tag)../../...`, `]%2e%2e...`, `foo=../../...`)
+  // Skip this fast-path when delimiter/wrapper chars appear (e.g. `(tag)../../...`, `**/path**`, `]%2e%2e...`)
   // so embedded token extractors isolate the real path cleanly after the delimiter.
   if (
     !underPathKey &&
     !fromUrlParam &&
-    !/[\s,;'"`(){}\[\]<>@|&?=]/.test(trimmed) &&
+    !/[\s,;'"`(){}\[\]<>@|&?=*+!#$^%]/.test(trimmed) &&
     !startsWithNonFileUriScheme(trimmed) &&
     (/^file:/i.test(trimmed) ||
       trimmed.startsWith('~/') ||
@@ -1989,7 +2441,7 @@ function extractPathsFromString(
       isUncPath(trimmed) ||
       trimmed === '..' ||
       hasDotDotSegment(trimmed) ||
-      ENCODED_TRAVERSAL_RE.test(trimmed) ||
+      hasEncodedTraversal(trimmed) ||
       /^\/+[^/]+\/[^/]+/.test(trimmed))
   ) {
     addCandidate({
@@ -2001,7 +2453,80 @@ function extractPathsFromString(
     return candidates;
   }
 
-  // 0. Extract intact delimited spans ("...", '...', `...`, balanced (...) and <...>) BEFORE whitespace tokenization (C1 / C1-BYPASS-2)
+  // Helper that emits intact + delimiter-stripped variants for any token/word (R2-ADJ-1).
+  // Evaluates the intact token first so legitimate paths like `/opt/g++/bin` resolve cleanly,
+  // then strips leading/trailing Markdown/diff/negation/comment/operator delimiters.
+  const addTokenVariants = (rawToken: string): void => {
+    const variants = new Set<string>();
+    const intact = stripTrailingPunctuation(rawToken, false);
+    if (intact.length > 0) {
+      variants.add(intact);
+    }
+    const stripped = stripTrailingPunctuation(stripLeadingDelimiters(rawToken), true);
+    if (stripped.length > 0) {
+      variants.add(stripped);
+    }
+
+    // Expand colon-delimited tokens (`prefix:/path`, `tag:C:\Users\...`) in strict O(N) time
+    // without quadratic slicing on repeated `:` inputs or breaking Windows drive letters / `file:` URIs.
+    for (const v of Array.from(variants)) {
+      if (v.includes(':') && !isWindowsDrivePath(v) && !/^file:/i.test(v)) {
+        const parts = v.split(':');
+        for (let idx = 0; idx < parts.length; idx++) {
+          const part = parts[idx]!;
+          const next = parts[idx + 1];
+          // Recombine Windows drive letter (`tag:C:\Users\...` -> `C:\Users\...`)
+          if (
+            part.length === 1 &&
+            isAsciiLetter(part.charCodeAt(0)) &&
+            next !== undefined &&
+            (next.startsWith('\\') || next.startsWith('/'))
+          ) {
+            const winCand = `${part}:${next}`;
+            variants.add(stripTrailingPunctuation(winCand, false));
+            const strippedWin = stripTrailingPunctuation(winCand, true);
+            if (strippedWin.length > 0) {
+              variants.add(strippedWin);
+            }
+            idx++;
+            continue;
+          }
+          if (
+            idx > 0 &&
+            part.length > 0 &&
+            (hasPathLikeHint(part) || part === '..' || hasEncodedTraversal(part))
+          ) {
+            variants.add(stripTrailingPunctuation(part, false));
+            const strippedPart = stripTrailingPunctuation(stripLeadingDelimiters(part), true);
+            if (strippedPart.length > 0) {
+              variants.add(strippedPart);
+            }
+          }
+        }
+      }
+    }
+
+    for (const v of variants) {
+      const cand = classifyIntactCandidate(v, fieldPath, fromUrlParam);
+      if (cand) {
+        addCandidate(cand);
+      }
+    }
+  };
+
+  // 0a. Single-line JSON string value evaluation under ANY key/array element (e.g. argv[], target_item) (R2-ADJ-2b)
+  if (
+    !underPathKey &&
+    !fromUrlParam &&
+    !trimmed.includes('\r') &&
+    !trimmed.includes('\n') &&
+    (hasPathLikeHint(trimmed) || hasEncodedTraversal(trimmed) || trimmed === '..')
+  ) {
+    addTokenVariants(trimmed);
+  }
+
+  // 0b. Extract intact delimited spans ("...", '...', `...`, balanced ()/<>/[]/{}, and Markdown/labeled line RHS)
+  // BEFORE whitespace tokenization in strict O(N) time (C1 / C1-BYPASS-2 / R2-ADJ-2c)
   const delimited = extractDelimitedSpans(text);
   if (delimited.overflowed) {
     addCandidate({
@@ -2014,15 +2539,16 @@ function extractPathsFromString(
     return candidates;
   }
   for (const span of delimited.spans) {
-    const intact = classifyIntactCandidate(span, fieldPath, fromUrlParam);
-    if (intact) {
-      addCandidate(intact);
-    }
+    addTokenVariants(span);
   }
 
-  // 1. Extract all file:/ URIs strictly
+  // 1. Extract all file:/ URIs strictly and record their spans for masking
+  const maskSpans: Array<{ start: number; end: number }> = [];
   for (const match of text.matchAll(FILE_URI_RE)) {
-    const cleaned = stripTrailingPunctuation(match[0]);
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    maskSpans.push({ start, end });
+    const cleaned = stripTrailingPunctuation(match[0], true);
     if (cleaned.length > 0) {
       addCandidate({
         raw: cleaned,
@@ -2033,11 +2559,13 @@ function extractPathsFromString(
     }
   }
 
-  // 1a. Before masking non-file URLs, decode and inspect URL query parameter values and fragments (H1)
-  if (urlDepth < MAX_URL_INSPECT_DEPTH) {
-    for (const match of text.matchAll(NON_FILE_URL_RE)) {
-      const cleanedUrl = stripTrailingPunctuation(match[0]);
-      if (cleanedUrl.length > 0 && !/^file:/i.test(cleanedUrl)) {
+  // 1a. Strictly O(N) non-file URL scan: inspect query params & fragments BEFORE masking (H1 / R2-PERF-1)
+  const nonFileUrls = findNonFileUrlSpans(text);
+  for (const urlSpan of nonFileUrls) {
+    maskSpans.push({ start: urlSpan.start, end: urlSpan.end });
+    if (urlDepth < MAX_URL_INSPECT_DEPTH) {
+      const cleanedUrl = stripTrailingPunctuation(urlSpan.raw, true);
+      if (cleanedUrl.length > 0) {
         for (const urlCand of extractPathsFromNonFileUrl(cleanedUrl, fieldPath, urlDepth + 1)) {
           addCandidate(urlCand);
         }
@@ -2045,99 +2573,17 @@ function extractPathsFromString(
     }
   }
 
-  // Mask file: and non-file URLs (e.g. https://example.com/api/v1/users) so their path portion isn't misread as a POSIX path.
-  const maskedText = text
-    .replace(FILE_URI_RE, (full) => ' '.repeat(full.length))
-    .replace(NON_FILE_URL_RE, (full) => ' '.repeat(full.length));
+  // Mask file: and non-file URLs in O(N) so their URL path portion isn't misread as a POSIX path.
+  const maskedText = maskSpansWithSpaces(text, maskSpans);
 
-  // 2. Extract ~/ home paths strictly (unescaping POSIX shell `\ ` spaces)
-  for (const match of maskedText.matchAll(TILDE_PATH_RE)) {
-    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
-    if (raw.length > 0) {
-      addCandidate({
-        raw,
-        source: 'embedded_tilde_path',
-        strict: true,
-        fieldPath,
-      });
-    }
+  // 2. Single-pass O(N) POSIX shell-word tokenizer/dequoter (backslash-space + partial-segment inline quotes) (R2-ADJ-2a)
+  for (const word of extractShellWords(maskedText)) {
+    addTokenVariants(word);
   }
 
-  // 3. Extract ../ and ..\ relative traversal paths strictly (unescaping POSIX shell `\ ` spaces)
-  for (const match of maskedText.matchAll(RELATIVE_TRAVERSAL_RE)) {
-    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
-    if (raw.length > 0) {
-      addCandidate({
-        raw,
-        source: 'embedded_traversal_path',
-        strict: true,
-        fieldPath,
-      });
-    }
-  }
-
-  // 4. Extract percent-encoded traversal tokens strictly (B3)
-  for (const match of maskedText.matchAll(ENCODED_PATH_TOKEN_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
-    if (raw.length > 0) {
-      addCandidate({
-        raw,
-        source: 'embedded_encoded_path',
-        strict: true,
-        fieldPath,
-      });
-    }
-  }
-
-  // 5. Extract Windows drive and UNC paths strictly (B7)
-  for (const match of maskedText.matchAll(WINDOWS_DRIVE_PATH_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
-    if (raw.length > 0) {
-      addCandidate({
-        raw,
-        source: 'embedded_windows_path',
-        strict: true,
-        fieldPath,
-      });
-    }
-  }
-  for (const match of maskedText.matchAll(UNC_PATH_RE)) {
-    const raw = stripTrailingPunctuation(match[1] ?? '');
-    if (raw.length > 0) {
-      addCandidate({
-        raw,
-        source: 'embedded_unc_path',
-        strict: true,
-        fieldPath,
-      });
-    }
-  }
-
-  // 6. Extract embedded POSIX absolute paths (including leading //..., B4, and POSIX shell `\ ` spaces)
-  for (const match of maskedText.matchAll(POSIX_ABS_PATH_RE)) {
-    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
-    if (raw.length > 1) {
-      addCandidate({
-        raw,
-        source: 'embedded_posix_path',
-        strict: hasDotDotSegment(raw),
-        fieldPath,
-      });
-    }
-  }
-
-  // 7. Extract relative path tokens containing `/` or `\` (mid-path `..`, `./...`, relative symlinks, POSIX shell `\ ` spaces) (C1)
-  for (const match of maskedText.matchAll(RELATIVE_PATH_TOKEN_RE)) {
-    const raw = unescapePosixSpaces(stripTrailingPunctuation(match[1] ?? ''));
-    if (raw.length > 1 && !isWindowsDrivePath(raw) && !isUncPath(raw)) {
-      const hasTraversal = hasDotDotSegment(raw);
-      addCandidate({
-        raw,
-        source: hasTraversal ? 'embedded_traversal_path' : 'embedded_relative_path',
-        strict: hasTraversal,
-        fieldPath,
-      });
-    }
+  // 3. Single-pass O(N) hard-delimiter token scanner with leading/trailing delimiter stripping (R2-PERF-1 / R2-ADJ-1 / C1-BYPASS-1)
+  for (const token of scanDelimitedTokens(maskedText)) {
+    addTokenVariants(token);
   }
 
   return candidates;

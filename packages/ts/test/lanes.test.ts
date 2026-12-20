@@ -2225,5 +2225,173 @@ rl.on('line', (line) => {
       expect(winBackslashTraversal.allowed).toBe(false);
       expect(winBackslashTraversal.code).toBe('LANE_ISOLATION_DENIED');
     });
+
+    it('R2-ADJ-1: strips leading/trailing Markdown, diff, negation, comment, and operator delimiters without corrupting intact paths', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+      const secretAbs = join(workRepo, 'secret.ts');
+
+      const adj1PersonalRepo = [
+        `**${secretAbs}**`,
+        '**../../work/secret-app/secret.ts**',
+        `+${secretAbs}`,
+        '+escape-link/secret.ts',
+        `!${secretAbs}`,
+        `#${secretAbs}`,
+        '-escape-link/secret.ts',
+        '*~/work/client-service/src/app.ts',
+        '*../../work/secret-app/secret.ts',
+        '*%2e%2e%2f%2e%2e%2fwork/secret-app/secret.ts',
+        '%%2e%2e%2f%2e%2e%2fwork/secret-app/secret.ts',
+      ];
+
+      for (const prompt of adj1PersonalRepo) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed, `Expected R2-ADJ-1 payload to be blocked: ${prompt}`).toBe(false);
+        expect(res.code, `Expected LANE_ISOLATION_DENIED for: ${prompt}`).toBe(
+          'LANE_ISOLATION_DENIED'
+        );
+      }
+
+      // 1-level traversal with leading Markdown bold/star delimiters from personalRoot
+      for (const prompt of ['**../work/secret-app/secret.ts**', '*../work/secret-app/secret.ts']) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRoot, payload: { prompt } },
+          policy
+        );
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+      }
+
+      // Intact legitimate path containing `+` inside path segments (like `/g++/bin`) remains allowed
+      const plusDir = join(personalRepo, 'g++', 'bin');
+      mkdirSync(plusDir, { recursive: true });
+      const plusTool = join(plusDir, 'tool.ts');
+      writeFileSync(plusTool, 'export const ok = true;\n');
+      const plusAllowed = checkLaneIsolation(
+        { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt: `Run ${plusTool}` } },
+        policy
+      );
+      expect(plusAllowed.allowed).toBe(true);
+      expect(plusAllowed.resolvedLane).toBe('personal');
+    });
+
+    it('R2-ADJ-2: blocks partial-segment shell quotes, unquoted JSON/argv space paths, []/{} spans, and Markdown [id]: path definitions', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+      const spacedDir = join(personalRepo, 'dir with spaces');
+      mkdirSync(spacedDir, { recursive: true });
+      const spacedWorkLink = join(spacedDir, 'work_link');
+      try {
+        symlinkSync(workRepo, spacedWorkLink);
+      } catch {
+        // Already created by previous test in same temp workspace
+      }
+      const spacedSecretAbs = join(spacedWorkLink, 'secret.ts');
+
+      const adj2Payloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+        // Unquoted JSON array (argv[]) & arbitrary key (target_item) space paths
+        { label: 'argv-abs-space', payload: { argv: ['cat', spacedSecretAbs] } },
+        { label: 'argv-rel-space', payload: { argv: ['cat', 'dir with spaces/work_link/secret.ts'] } },
+        { label: 'target_item-rel-space', payload: { target_item: 'dir with spaces/work_link/secret.ts' } },
+        { label: 'target_item-abs-space', payload: { target_item: spacedSecretAbs } },
+        // Partial-segment inline shell quotes
+        {
+          label: 'shell-partial-dquote-abs',
+          payload: { command: `cat ${personalRepo}/"dir with spaces"/work_link/secret.ts` },
+        },
+        {
+          label: 'shell-partial-dquote-rel',
+          payload: { command: 'cat "dir with spaces"/work_link/secret.ts' },
+        },
+        {
+          label: 'shell-inline-space-quotes',
+          payload: { command: `cat ${personalRepo}/dir" "with" "spaces/work_link/secret.ts` },
+        },
+        {
+          label: 'shell-partial-squote-abs',
+          payload: { command: `cat ${personalRepo}/'dir with spaces'/work_link/secret.ts` },
+        },
+        // Balanced `[...]` and `{...}` spans
+        { label: 'square-bracket-abs', payload: { prompt: `[${spacedSecretAbs}]` } },
+        { label: 'curly-brace-abs', payload: { prompt: `{${spacedSecretAbs}}` } },
+        { label: 'square-bracket-rel', payload: { prompt: '[dir with spaces/work_link/secret.ts]' } },
+        { label: 'curly-brace-rel', payload: { prompt: '{dir with spaces/work_link/secret.ts}' } },
+        // Markdown reference-link and labeled line definitions
+        {
+          label: 'markdown-ref-def',
+          payload: { markdown: `[doc][1]\n[1]: ${spacedSecretAbs}` },
+        },
+        {
+          label: 'labeled-line-abs',
+          payload: { notes: `label: ${spacedSecretAbs}` },
+        },
+        {
+          label: 'labeled-line-rel',
+          payload: { notes: 'target: dir with spaces/work_link/secret.ts' },
+        },
+      ];
+
+      for (const { label, payload } of adj2Payloads) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload },
+          policy
+        );
+        expect(res.allowed, `Expected R2-ADJ-2 payload (${label}) to be blocked`).toBe(false);
+        expect(res.code, `Expected LANE_ISOLATION_DENIED for ${label}`).toBe(
+          'LANE_ISOLATION_DENIED'
+        );
+      }
+
+      // Benign prose and comments under arbitrary keys/arrays remain allowed
+      const benignPayloads: Array<Record<string, unknown>> = [
+        { note: "Don't worry about HTTP/1.1 or application/json" },
+        { argv: ['echo', "Don't worry about HTTP/1.1 or application/json"] },
+        { code: '// simple comment\n/* block comment */\nContent-Type: application/json' },
+      ];
+      for (const payload of benignPayloads) {
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload },
+          policy
+        );
+        expect(res.allowed, `Unexpected FP on benign payload: ${JSON.stringify(payload)}`).toBe(
+          true
+        );
+        expect(res.resolvedLane).toBe('personal');
+      }
+    });
+
+    it('R2-PERF-1: processes 120 KB backslash-space and 100 KB repeated-delimiter adversarial inputs in strict O(N) time (<200ms)', () => {
+      const policy = basePolicy({ sink: 'restricted-sink' });
+
+      const stressInputs: Array<[string, string]> = [
+        ['120KB-backslash-space', '/' + 'a\\ '.repeat(40_000) + 'end'],
+        ['100KB-open-paren', '('.repeat(100_000)],
+        ['100KB-open-bracket', '['.repeat(100_000)],
+        ['100KB-open-brace', '{'.repeat(100_000)],
+        ['100KB-open-angle', '<'.repeat(100_000)],
+        ['100KB-star', '*'.repeat(100_000)],
+        ['100KB-plus', '+'.repeat(100_000)],
+        ['100KB-hash', '#'.repeat(100_000)],
+        ['100KB-bang', '!'.repeat(100_000)],
+        ['120KB-percent25', '%25'.repeat(40_000)],
+        ['105KB-colons', 'ab:'.repeat(35_000) + '/b'],
+      ];
+
+      for (const [label, text] of stressInputs) {
+        const t0 = performance.now();
+        const res = checkLaneIsolation(
+          { sink: 'restricted-sink', cwd: personalRepo, payload: { prompt: text } },
+          policy
+        );
+        const elapsedMs = performance.now() - t0;
+        expect(res.allowed, `Stress input ${label} should not false-positive`).toBe(true);
+        expect(
+          elapsedMs,
+          `Stress input ${label} took ${elapsedMs.toFixed(1)}ms (expected <200ms O(N))`
+        ).toBeLessThan(200);
+      }
+    });
   });
 });
