@@ -483,6 +483,83 @@
       "byteLength": 5,
       "expectedVerdict": "block",
       "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_r2_01_block_cd_escaped_trailing_quote_exe",
+      "contentDisposition": "attachment; filename=\"payload.exe\\\"\"",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_r2_01_block_cd_unquoted_trailing_double_quote_exe",
+      "contentDisposition": "attachment; filename=payload.exe\"",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_r2_01_block_cd_unquoted_trailing_single_quote_exe",
+      "contentDisposition": "attachment; filename=payload.exe'",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_r2_01_block_cd_escaped_quote_semicolon_smuggle",
+      "contentDisposition": "attachment; filename=\"payload.exe\\\"; filename=\\\"safe.pdf\"",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 9,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_r2_02_block_cd_extensionless_dotfile_with_decoy_pdf",
+      "contentDisposition": "attachment; filename=\"decoy.pdf\"; filename*=UTF-8''.bashrc",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 9,
+      "policy": { "allowedExtensions": [".pdf"] },
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["extension_not_allowed"]
+    },
+    {
+      "id": "dl_r2_02_block_extensionless_filename_with_decoy_url_pdf",
+      "url": "https://cdn.example.com/decoy.pdf",
+      "filename": "authorized_keys",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 9,
+      "policy": { "allowedExtensions": [".pdf"] },
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["extension_not_allowed"]
+    },
+    {
+      "id": "dl_r2_01_allow_benign_apostrophe_in_quoted_cd_pdf",
+      "contentDisposition": "attachment; filename=\"O'Brien_Report.pdf\"",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 9,
+      "expectedVerdict": "allow",
+      "expectedDetectedType": "pdf"
+    },
+    {
+      "id": "dl_r2_02_allow_extensionless_api_url_with_pdf_filename",
+      "url": "https://cdn.example.com/download/12345",
+      "filename": "report.pdf",
+      "contentType": "application/pdf",
+      "magicHex": "255044462d312e370a",
+      "byteLength": 9,
+      "policy": { "allowedExtensions": [".pdf"] },
+      "expectedVerdict": "allow",
+      "expectedDetectedType": "pdf"
     }
   ]
 }

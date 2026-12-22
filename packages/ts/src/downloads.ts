@@ -563,6 +563,7 @@ const ENCODED_DOT_OR_SEP_RE =
   /%(?:25)*(?:2e|2f|5c|0[0-9a-fA-F]|1[0-9a-fA-F]|7f)/i;
 const UNICODE_DANGEROUS_NORMALIZED_RE = /[\/\\.:<>\x00-\x1f\x7f]/;
 const UNICODE_EXTRA_LOOKALIKE_RE = /[\u3002\uff61\u2215\u2216\u29f5]/;
+const ILLEGAL_FILENAME_CHARS_RE = /["<>|?*;]/;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 function decodePercentRunsStrictUtf8(input: string): string | null {
@@ -654,7 +655,7 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
     pushRule('download_path_traversal_filename');
   }
 
-  if (rawName.includes(':')) {
+  if (rawName.includes(':') || ILLEGAL_FILENAME_CHARS_RE.test(rawName)) {
     pushRule('download_invalid_filename');
   }
 
@@ -678,6 +679,19 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
 
   // Extract raw extension
   pushExt(extractExtensionFromName(rawName));
+
+  // Catch trailing-quote extension smuggling on raw filenames (e.g. `payload.exe'` or `payload.exe"`),
+  // while preserving benign interior apostrophes like `O'Brien_Report.pdf`.
+  const trimmedRight = rawName.replace(/[ ]+$/, '');
+  if (trimmedRight.endsWith("'") || trimmedRight.endsWith('"')) {
+    const quoteStrippedExt = extractExtensionFromName(
+      trimmedRight.replace(/['". ]+$/, '')
+    );
+    if (quoteStrippedExt && DANGEROUS_EXTENSIONS.has(quoteStrippedExt)) {
+      pushRule('download_invalid_filename');
+      pushExt(quoteStrippedExt);
+    }
+  }
 
   // Check Unicode NFKC/NFKD compatibility spoofs (e.g. payload\uff0eexe)
   if (hasUnicodeFilenameSpoof(rawName)) {
@@ -714,7 +728,8 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
         current.includes('\\') ||
         current === '..' ||
         /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(current) ||
-        current.includes(':')
+        current.includes(':') ||
+        ILLEGAL_FILENAME_CHARS_RE.test(current)
       ) {
         pushRule('download_encoded_filename');
       }
@@ -734,7 +749,10 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
   return { invalidRuleIds, extensions };
 }
 
-function splitContentDispositionParams(header: string): string[] {
+function splitContentDispositionParams(header: string): {
+  parts: string[];
+  unclosedQuote: boolean;
+} {
   const parts: string[] = [];
   let current = '';
   let quoteChar: '"' | "'" | null = null;
@@ -792,18 +810,41 @@ function splitContentDispositionParams(header: string): string[] {
   if (current) {
     parts.push(current);
   }
-  return parts;
+  return { parts, unclosedQuote: quoteChar !== null || escaped };
 }
 
 const RFC2231_CONT_KEY_RE = /^filename\*(\d+)(\*)?$/;
 const MAX_RFC2231_SECTIONS = 64;
 
-function unquoteDispositionValue(val: string): string {
-  if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+function isClosingQuoteEscaped(val: string): boolean {
+  let backslashes = 0;
+  for (let i = val.length - 2; i >= 0 && val[i] === '\\'; i--) {
+    backslashes++;
+  }
+  return backslashes % 2 === 1;
+}
+
+function unquoteDispositionValue(
+  val: string,
+  pushRule?: (ruleId: string) => void
+): string {
+  if (val.startsWith('"')) {
+    if (val.length < 2 || !val.endsWith('"') || isClosingQuoteEscaped(val)) {
+      pushRule?.('download_invalid_content_disposition');
+      return val.slice(1).replace(/\\(.)/g, '$1');
+    }
     return val.slice(1, -1).replace(/\\(.)/g, '$1');
   }
-  if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+  if (val.startsWith("'")) {
+    if (val.length < 2 || !val.endsWith("'")) {
+      pushRule?.('download_invalid_content_disposition');
+      return val.slice(1);
+    }
     return val.slice(1, -1);
+  }
+  // Unquoted token parameter values must not contain stray/unbalanced quotes (RFC 6266 / RFC 9110).
+  if (val.includes('"') || val.includes("'")) {
+    pushRule?.('download_invalid_content_disposition');
   }
   return val;
 }
@@ -813,8 +854,15 @@ function decodeRfc5987Value(
   pushRule: (ruleId: string) => void
 ): string | null {
   let val = rawVal;
-  if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+  if (val.startsWith('"')) {
+    if (val.length < 2 || !val.endsWith('"') || isClosingQuoteEscaped(val)) {
+      pushRule('download_invalid_content_disposition');
+      return null;
+    }
     val = val.slice(1, -1);
+  } else if (val.includes('"')) {
+    pushRule('download_invalid_content_disposition');
+    return null;
   } else if (
     val.length >= 2 &&
     val.startsWith("'") &&
@@ -884,7 +932,10 @@ function parseContentDisposition(header: string): {
 
   const continuations = new Map<number, { encoded: boolean; rawVal: string }>();
 
-  const parts = splitContentDispositionParams(header);
+  const { parts, unclosedQuote } = splitContentDispositionParams(header);
+  if (unclosedQuote) {
+    pushRule('download_invalid_content_disposition');
+  }
   for (let i = 0; i < parts.length; i++) {
     const param = parts[i]!.trim();
     if (!param) continue;
@@ -894,7 +945,7 @@ function parseContentDisposition(header: string): {
     const val = param.slice(eqIdx + 1).trim();
 
     if (key === 'filename') {
-      plainFilenames.push(unquoteDispositionValue(val));
+      plainFilenames.push(unquoteDispositionValue(val, pushRule));
     } else if (key === 'filename*') {
       const decoded = decodeRfc5987Value(val, pushRule);
       if (decoded !== null) {
@@ -956,7 +1007,7 @@ function parseContentDisposition(header: string): {
             sec.rawVal.endsWith('"')
             ? sec.rawVal.slice(1, -1)
             : sec.rawVal
-          : unquoteDispositionValue(sec.rawVal);
+          : unquoteDispositionValue(sec.rawVal, pushRule);
         combinedRaw += segVal;
       }
       const decoded = decodeRfc5987Value(combinedRaw, pushRule);
@@ -970,7 +1021,7 @@ function parseContentDisposition(header: string): {
         if (sec.encoded) {
           pushRule('download_invalid_content_disposition');
         }
-        combinedPlain += unquoteDispositionValue(sec.rawVal);
+        combinedPlain += unquoteDispositionValue(sec.rawVal, pushRule);
       }
       if (combinedPlain.length > 0) {
         extendedFilenames.push(combinedPlain);
@@ -1192,15 +1243,23 @@ export function inspectDownload(
   };
 
   let primaryFilenameExt: string | undefined;
+  let hasExplicitFilename = false;
   let dispositionFilenameExt: string | undefined;
+  let hasDispositionFilename = false;
   let primaryUrlExt: string | undefined;
+  let hasExtensionlessFilenameCandidate = false;
 
   if (input.filename !== undefined) {
+    hasExplicitFilename = true;
     const fnSummary = inspectFilenameCandidate(input.filename);
     for (const ruleId of fnSummary.invalidRuleIds) {
       addFinding('invalid_filename', ruleId, 'block');
     }
-    primaryFilenameExt = fnSummary.extensions[0];
+    if (fnSummary.extensions.length === 0) {
+      hasExtensionlessFilenameCandidate = true;
+    } else {
+      primaryFilenameExt = fnSummary.extensions[0];
+    }
     for (const ext of fnSummary.extensions) {
       pushCandidateExt(ext);
     }
@@ -1211,18 +1270,37 @@ export function inspectDownload(
     for (const ruleId of cdParsed.invalidRuleIds) {
       addFinding('invalid_filename', ruleId, 'block');
     }
-    // Prefer RFC 6266 §4.3 filename* / RFC 2231 extended candidates as canonical primary extension,
-    // while inspecting EVERY candidate filename (extended and plain).
-    const orderedCdNames = [
-      ...cdParsed.extendedFilenames,
-      ...cdParsed.plainFilenames,
-    ];
-    for (const cdName of orderedCdNames) {
+    const hasExtendedCd = cdParsed.extendedFilenames.length > 0;
+    const hasPlainCd = cdParsed.plainFilenames.length > 0;
+    if (hasExtendedCd || hasPlainCd) {
+      hasDispositionFilename = true;
+    }
+
+    // Prefer RFC 6266 §4.3 filename* / RFC 2231 extended candidates as canonical primary extension
+    // without falling back to plain `filename=` when `filename*` is extensionless (e.g. `.bashrc`).
+    for (const cdName of cdParsed.extendedFilenames) {
       const cdSummary = inspectFilenameCandidate(cdName);
       for (const ruleId of cdSummary.invalidRuleIds) {
         addFinding('invalid_filename', ruleId, 'block');
       }
-      if (!dispositionFilenameExt && cdSummary.extensions.length > 0) {
+      if (cdSummary.extensions.length === 0) {
+        hasExtensionlessFilenameCandidate = true;
+      } else if (!dispositionFilenameExt) {
+        dispositionFilenameExt = cdSummary.extensions[0];
+      }
+      for (const ext of cdSummary.extensions) {
+        pushCandidateExt(ext);
+      }
+    }
+
+    for (const cdName of cdParsed.plainFilenames) {
+      const cdSummary = inspectFilenameCandidate(cdName);
+      for (const ruleId of cdSummary.invalidRuleIds) {
+        addFinding('invalid_filename', ruleId, 'block');
+      }
+      if (cdSummary.extensions.length === 0) {
+        hasExtensionlessFilenameCandidate = true;
+      } else if (!hasExtendedCd && !dispositionFilenameExt) {
         dispositionFilenameExt = cdSummary.extensions[0];
       }
       for (const ext of cdSummary.extensions) {
@@ -1243,7 +1321,11 @@ export function inspectDownload(
   }
 
   const normalizedContentType = normalizeContentType(input.contentType);
-  const extension = primaryFilenameExt ?? dispositionFilenameExt ?? primaryUrlExt;
+  const extension = hasExplicitFilename
+    ? primaryFilenameExt
+    : hasDispositionFilename
+      ? dispositionFilenameExt
+      : primaryUrlExt;
   const detectedType = input.bytes ? detectMagicFileType(input.bytes) : undefined;
 
   // 1. Byte size validation
@@ -1426,21 +1508,20 @@ export function inspectDownload(
         return clean.startsWith('.') ? clean : `.${clean}`;
       })
     );
-    if (candidateExtensions.length === 0) {
+    if (hasExtensionlessFilenameCandidate || candidateExtensions.length === 0) {
       addFinding(
         'extension_not_allowed',
         'download_extension_not_allowed:missing',
         'block'
       );
-    } else {
-      for (const candExt of candidateExtensions) {
-        if (!allowedExts.has(candExt)) {
-          addFinding(
-            'extension_not_allowed',
-            `download_extension_not_allowed:${candExt}`,
-            'block'
-          );
-        }
+    }
+    for (const candExt of candidateExtensions) {
+      if (!allowedExts.has(candExt)) {
+        addFinding(
+          'extension_not_allowed',
+          `download_extension_not_allowed:${candExt}`,
+          'block'
+        );
       }
     }
   }

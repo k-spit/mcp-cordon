@@ -271,6 +271,31 @@ def test_p1_4_content_disposition_target_sanitization_and_stream_limiter(
     assert reverse_dual.verdict == "block"
     assert "archive_content" in reverse_dual.reasons
 
-    # F-06: Windows superscript / fullwidth reserved names rejected in sanitize_download_target
+    # F-06 & R2-01: Windows superscript/fullwidth reserved names & quote filenames rejected in sanitize_download_target
     assert sanitize_download_target("COM\u00b9.txt", target_root).allowed is False
     assert sanitize_download_target("\uff23\uff2f\uff2e.txt", target_root).allowed is False
+    quote_target = sanitize_download_target('payload.exe"', target_root)
+    assert quote_target.allowed is False
+    assert quote_target.reason == "invalid_filename"
+    assert sanitize_download_target("O'Brien_Report.pdf", target_root).allowed is True
+
+    # R2-01: Raw filename trailing single-quote smuggling after dangerous extension rejected
+    raw_trailing_quote = inspect_download(
+        {"filename": "payload.exe'", "content_type": "text/plain"}
+    )
+    assert raw_trailing_quote.verdict == "block"
+    assert "invalid_filename" in raw_trailing_quote.reasons
+    assert "dangerous_extension" in raw_trailing_quote.reasons
+
+    # R2-02: Extensionless filename* does not fall back to decoy plain filename extension
+    dotfile_cd = inspect_download(
+        {
+            "content_disposition": "attachment; filename=\"decoy.pdf\"; filename*=UTF-8''.bashrc",
+            "content_type": "application/pdf",
+            "data": b"%PDF-1.7\n",
+        },
+        {"allowed_extensions": [".pdf"]},
+    )
+    assert dotfile_cd.verdict == "block"
+    assert dotfile_cd.extension is None
+    assert "extension_not_allowed" in dotfile_cd.reasons

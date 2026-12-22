@@ -313,13 +313,40 @@ describe('adversarial download edge cases', () => {
     expect(reverseDualZipDocx.verdict).toBe('block');
     expect(reverseDualZipDocx.reasons).toContain('archive_content');
 
-    // F-06: Windows superscript / fullwidth reserved device names also rejected in sanitizeDownloadTarget
+    // F-06 & R2-01: Windows superscript/fullwidth reserved names and quote/illegal-char filenames rejected in sanitizeDownloadTarget
     const f06Sandbox = mkdtempSync(join(tmpdir(), 'mcp-cordon-f06-'));
     try {
       expect(sanitizeDownloadTarget('COM\u00b9.txt', f06Sandbox).allowed).toBe(false);
       expect(sanitizeDownloadTarget('\uff23\uff2f\uff2e.txt', f06Sandbox).allowed).toBe(false);
+      expect(sanitizeDownloadTarget('payload.exe"', f06Sandbox)).toMatchObject({
+        allowed: false,
+        reason: 'invalid_filename',
+      });
+      expect(sanitizeDownloadTarget("O'Brien_Report.pdf", f06Sandbox).allowed).toBe(true);
     } finally {
       rmSync(f06Sandbox, { recursive: true, force: true });
     }
+
+    // R2-01: Raw filename trailing single-quote smuggling after dangerous extension rejected
+    const rawTrailingQuote = inspectDownload({
+      filename: "payload.exe'",
+      contentType: 'text/plain',
+    });
+    expect(rawTrailingQuote.verdict).toBe('block');
+    expect(rawTrailingQuote.reasons).toContain('invalid_filename');
+    expect(rawTrailingQuote.reasons).toContain('dangerous_extension');
+
+    // R2-02: Extensionless filename* does not fall back to decoy plain filename extension
+    const dotfileCd = inspectDownload(
+      {
+        contentDisposition: 'attachment; filename="decoy.pdf"; filename*=UTF-8\'\'.bashrc',
+        contentType: 'application/pdf',
+        bytes: Buffer.from('%PDF-1.7\n'),
+      },
+      { allowedExtensions: ['.pdf'] }
+    );
+    expect(dotfileCd.verdict).toBe('block');
+    expect(dotfileCd.extension).toBeUndefined();
+    expect(dotfileCd.reasons).toContain('extension_not_allowed');
   });
 });
