@@ -239,6 +239,9 @@ class PinnedHTTPConnection(http.client.HTTPConnection):
             source_address=source_address,
             blocksize=blocksize,
         )
+        # CPython 3.10's HTTPConnection._get_hostport leaves brackets when port is not None.
+        if self.host.startswith("[") and self.host.endswith("]"):
+            self.host = self.host[1:-1]
 
     def connect(self) -> None:
         self.sock = self._create_connection(
@@ -276,6 +279,9 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
             context=context,
             blocksize=blocksize,
         )
+        # CPython 3.10's HTTPConnection._get_hostport leaves brackets when port is not None.
+        if self.host.startswith("[") and self.host.endswith("]"):
+            self.host = self.host[1:-1]
 
     def connect(self) -> None:
         raw_sock = self._create_connection(

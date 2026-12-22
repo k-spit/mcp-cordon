@@ -746,21 +746,29 @@ def test_f02_f03_f04_host_header_cname_depth_and_ipv6_connection() -> None:
         assert bad_res.allowed is False
         assert bad_res.rule_id == "egress_invalid_max_cname_depth"
 
-    # F-04: Unbracketed IPv6 literal with port=None preserves host and default port 80 / 443
-    v6_http = PinnedHTTPConnection(
-        "2606:4700:4700::1111", pinned_ip="2606:4700:4700::1111"
-    )
-    assert v6_http.host == "2606:4700:4700::1111"
-    assert v6_http.port == 80
+    # F-04 + Python 3.10 compat: both unbracketed & bracketed IPv6 literals with port=None or explicit port
+    # must consistently store unbracketed self.host and exact port (preventing double-bracketed Host headers).
+    for raw_host in ("2606:4700:4700::1111", "[2606:4700:4700::1111]"):
+        v6_http_default = PinnedHTTPConnection(
+            raw_host, pinned_ip="2606:4700:4700::1111"
+        )
+        assert v6_http_default.host == "2606:4700:4700::1111"
+        assert v6_http_default.port == 80
 
-    v6_https = PinnedHTTPSConnection(
-        "2606:4700:4700::1111", pinned_ip="2606:4700:4700::1111"
-    )
-    assert v6_https.host == "2606:4700:4700::1111"
-    assert v6_https.port == 443
+        v6_http_custom = PinnedHTTPConnection(
+            raw_host, port=8443, pinned_ip="2606:4700:4700::1111"
+        )
+        assert v6_http_custom.host == "2606:4700:4700::1111"
+        assert v6_http_custom.port == 8443
 
-    v6_https_custom = PinnedHTTPSConnection(
-        "2606:4700:4700::1111", port=8443, pinned_ip="2606:4700:4700::1111"
-    )
-    assert v6_https_custom.host == "2606:4700:4700::1111"
-    assert v6_https_custom.port == 8443
+        v6_https_default = PinnedHTTPSConnection(
+            raw_host, pinned_ip="2606:4700:4700::1111"
+        )
+        assert v6_https_default.host == "2606:4700:4700::1111"
+        assert v6_https_default.port == 443
+
+        v6_https_custom = PinnedHTTPSConnection(
+            raw_host, port=8443, pinned_ip="2606:4700:4700::1111"
+        )
+        assert v6_https_custom.host == "2606:4700:4700::1111"
+        assert v6_https_custom.port == 8443
