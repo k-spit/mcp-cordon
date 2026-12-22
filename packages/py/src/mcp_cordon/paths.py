@@ -109,7 +109,8 @@ _ENCODED_TRAVERSAL_RE = re.compile(
 _PERCENT_ESCAPE_INVALID_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _IIS_UNICODE_ESCAPE_RE = re.compile(r"%(?:25)*u[0-9a-fA-F]{4}", re.IGNORECASE)
 _DOUBLE_PERCENT_SMUGGLE_RE = re.compile(r"%%[0-9a-fA-F]{2}")
-_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+_MULTI_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){2,}")
+_ASCII_PERCENT_RE = re.compile(r"%([0-7][0-9a-fA-F])")
 _OVERLONG_HINT_RE = re.compile(r"%(?:25)*(?:c0|c1|e0%(?:25)*80)", re.IGNORECASE)
 _UNICODE_DANGEROUS_NORMALIZED_RE = re.compile(r"[/\\.<>\x00-\x1f\x7f]")
 _UNICODE_EXTRA_LOOKALIKE_RE = re.compile(r"[\u3002\uff61\u2215\u2216\u29f5]")
@@ -268,7 +269,7 @@ def _decode_uri_component_strict(text: str) -> str:
     return unquote(text, encoding="utf-8", errors="strict")
 
 
-def _decode_percent_runs_strict_utf8(text: str) -> str | None:
+def _decode_multi_byte_percent_runs_strict_utf8(text: str) -> str | None:
     failed = False
 
     def _repl(match: re.Match[str]) -> str:
@@ -283,8 +284,12 @@ def _decode_percent_runs_strict_utf8(text: str) -> str | None:
             failed = True
             return run
 
-    decoded = _PERCENT_RUN_RE.sub(_repl, text)
-    return None if failed else decoded
+    decoded = _MULTI_PERCENT_RUN_RE.sub(_repl, text)
+    if failed:
+        return None
+    # Decode single ASCII percent-escapes (e.g. %25 -> %) while avoiding false positives
+    # on benign literal `%` followed by words like `cpu_90%capacity.txt` (%ca = 0xCA >= 0x80).
+    return _ASCII_PERCENT_RE.sub(lambda m: chr(int(m.group(1), 16)), decoded)
 
 
 def _has_invalid_path_percent_encoding(text: str) -> bool:
@@ -297,7 +302,7 @@ def _has_invalid_path_percent_encoding(text: str) -> bool:
         return True
     current = text
     for _ in range(_MAX_URI_DECODE_PASSES):
-        decoded = _decode_percent_runs_strict_utf8(current)
+        decoded = _decode_multi_byte_percent_runs_strict_utf8(current)
         if decoded is None:
             return True
         if (

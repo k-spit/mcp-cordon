@@ -110,16 +110,17 @@ export const DEFAULT_MAX_PATH_LENGTH = 4096;
 
 const IIS_UNICODE_ESCAPE_RE = /%(?:25)*u[0-9a-fA-F]{4}/i;
 const DOUBLE_PERCENT_SMUGGLE_RE = /%%[0-9a-fA-F]{2}/;
-const PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2})+/g;
+const MULTI_PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2}){2,}/g;
+const ASCII_PERCENT_RE = /%([0-7][0-9a-fA-F])/g;
 const ENCODED_TRAVERSAL_OR_SEP_RE =
   /%(?:25)*(?:2e%(?:25)*2e|2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\./i;
 const UNICODE_DANGEROUS_NORMALIZED_RE = /[\/\\.<>\x00-\x1f\x7f]/;
 const UNICODE_EXTRA_LOOKALIKE_RE = /[\u3002\uff61\u2215\u2216\u29f5]/;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
-function decodePercentRunsStrictUtf8(input: string): string | null {
+function decodeMultiBytePercentRunsStrictUtf8(input: string): string | null {
   let failed = false;
-  const decoded = input.replace(PERCENT_RUN_RE, (run) => {
+  let decoded = input.replace(MULTI_PERCENT_RUN_RE, (run) => {
     if (failed) return run;
     const byteLen = run.length / 3;
     const bytes = new Uint8Array(byteLen);
@@ -133,7 +134,13 @@ function decodePercentRunsStrictUtf8(input: string): string | null {
       return run;
     }
   });
-  return failed ? null : decoded;
+  if (failed) return null;
+  // Also decode single ASCII percent-escapes (e.g. %25 -> % for nested %25c0%25af detection)
+  // without misinterpreting literal `%` + word like `cpu_90%capacity.txt` (%ca = 0xCA >= 0x80).
+  decoded = decoded.replace(ASCII_PERCENT_RE, (_, hex: string) =>
+    String.fromCharCode(parseInt(hex, 16))
+  );
+  return decoded;
 }
 
 function hasInvalidPathPercentEncoding(input: string): boolean {
@@ -145,7 +152,7 @@ function hasInvalidPathPercentEncoding(input: string): boolean {
   }
   let current = input;
   for (let pass = 0; pass < MAX_URI_DECODE_PASSES; pass++) {
-    const decoded = decodePercentRunsStrictUtf8(current);
+    const decoded = decodeMultiBytePercentRunsStrictUtf8(current);
     if (decoded === null) {
       return true;
     }

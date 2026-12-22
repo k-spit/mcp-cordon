@@ -420,6 +420,69 @@
       "byteLength": 5,
       "expectedVerdict": "block",
       "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_f01_block_dual_cd_allowed_extensions_bypass",
+      "contentDisposition": "attachment; filename=\"benign.pdf\"; filename*=UTF-8''exploit.html",
+      "contentType": "application/pdf",
+      "policy": { "allowedExtensions": [".pdf"] },
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["extension_not_allowed"]
+    },
+    {
+      "id": "dl_f01_block_dual_cd_docx_zip_archive_bypass",
+      "contentDisposition": "attachment; filename=\"memo.docx\"; filename*=UTF-8''payload.zip",
+      "magicHex": "504b030414000000",
+      "byteLength": 1024,
+      "policy": { "archiveAction": "block" },
+      "expectedVerdict": "block",
+      "expectedDetectedType": "zip",
+      "expectedReasonsInclude": ["archive_content"]
+    },
+    {
+      "id": "dl_f01_block_cd_omitted_disposition_type",
+      "contentDisposition": "filename=\"payload.exe\"",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["dangerous_extension"]
+    },
+    {
+      "id": "dl_f01_block_cd_single_quoted_filename",
+      "contentDisposition": "attachment; filename='payload.exe'",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["dangerous_extension"]
+    },
+    {
+      "id": "dl_f01_block_cd_rfc2231_continuation_exe",
+      "contentDisposition": "attachment; filename*0=\"pay\"; filename*1=\"load.exe\"",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["dangerous_extension"]
+    },
+    {
+      "id": "dl_f06_block_windows_superscript_com1",
+      "filename": "COM\u00b9.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_f06_block_windows_fullwidth_con",
+      "filename": "\uff23\uff2f\uff2e.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
     }
   ]
 }

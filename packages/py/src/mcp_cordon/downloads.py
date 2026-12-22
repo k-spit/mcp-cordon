@@ -678,13 +678,14 @@ def _inspect_filename_candidate(raw_name: str) -> tuple[list[str], list[str]]:
             push_rule("download_windows_short_filename")
 
     check_windows_names(raw_name)
+    nfkc_raw = unicodedata.normalize("NFKC", raw_name)
+    if nfkc_raw != raw_name:
+        check_windows_names(nfkc_raw)
     push_ext(_extract_extension_from_name(raw_name))
 
     if _has_unicode_filename_spoof(raw_name):
         push_rule("download_unicode_spoof_filename")
-        nfkc = unicodedata.normalize("NFKC", raw_name)
-        check_windows_names(nfkc)
-        push_ext(_extract_extension_from_name(nfkc))
+        push_ext(_extract_extension_from_name(nfkc_raw))
 
     if "%" in raw_name:
         if (
@@ -714,12 +715,13 @@ def _inspect_filename_candidate(raw_name: str) -> tuple[list[str], list[str]]:
                 or ":" in current
             ):
                 push_rule("download_encoded_filename")
+            nfkc_current = unicodedata.normalize("NFKC", current)
             if _has_unicode_filename_spoof(current):
                 push_rule("download_unicode_spoof_filename")
-                push_ext(
-                    _extract_extension_from_name(unicodedata.normalize("NFKC", current))
-                )
+                push_ext(_extract_extension_from_name(nfkc_current))
             check_windows_names(current)
+            if nfkc_current != current:
+                check_windows_names(nfkc_current)
             push_ext(_extract_extension_from_name(current))
 
     return invalid_rule_ids, extensions
@@ -728,24 +730,45 @@ def _inspect_filename_candidate(raw_name: str) -> tuple[list[str], list[str]]:
 def _split_content_disposition_params(header: str) -> list[str]:
     parts: list[str] = []
     current: list[str] = []
-    in_quotes = False
+    quote_char: str | None = None
     escaped = False
+    expecting_value = False
+
     for ch in header:
         if escaped:
             current.append(ch)
             escaped = False
             continue
-        if ch == "\\" and in_quotes:
-            escaped = True
+        if quote_char is not None:
+            if ch == "\\" and quote_char == '"':
+                escaped = True
+                current.append(ch)
+                continue
+            if ch == quote_char:
+                quote_char = None
             current.append(ch)
             continue
-        if ch == '"':
-            in_quotes = not in_quotes
+        if ch == "=":
+            expecting_value = True
             current.append(ch)
             continue
-        if ch == ";" and not in_quotes:
+        if expecting_value:
+            if ch in (" ", "\t"):
+                current.append(ch)
+                continue
+            expecting_value = False
+            if ch in ('"', "'"):
+                quote_char = ch
+                current.append(ch)
+                continue
+        elif ch == '"':
+            quote_char = '"'
+            current.append(ch)
+            continue
+        if ch == ";":
             parts.append("".join(current))
             current = []
+            expecting_value = False
             continue
         current.append(ch)
     if current:
@@ -753,8 +776,65 @@ def _split_content_disposition_params(header: str) -> list[str]:
     return parts
 
 
-def _parse_content_disposition(header: str) -> tuple[list[str], list[str]]:
-    filenames: list[str] = []
+_RFC2231_CONT_KEY_RE = re.compile(r"\Afilename\*(\d+)(\*)?\Z")
+_MAX_RFC2231_SECTIONS = 64
+
+
+def _unquote_disposition_value(val: str) -> str:
+    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        return re.sub(r"\\(.)", r"\1", val[1:-1])
+    if len(val) >= 2 and val.startswith("'") and val.endswith("'"):
+        return val[1:-1]
+    return val
+
+
+def _decode_rfc5987_value(raw_val: str, push_rule: Any) -> str | None:
+    val = raw_val
+    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        val = val[1:-1]
+    elif (
+        len(val) >= 2
+        and val.startswith("'")
+        and val.endswith("'")
+        and len(val[1:-1].split("'")) >= 3
+    ):
+        val = val[1:-1]
+
+    first_q = val.find("'")
+    second_q = val.find("'", first_q + 1) if first_q != -1 else -1
+    if first_q == -1 or second_q == -1:
+        push_rule("download_invalid_content_disposition")
+        return None
+    charset = val[:first_q].strip().lower()
+    encoded_val = val[second_q + 1 :]
+    if charset not in ("", "utf-8", "utf8", "iso-8859-1", "us-ascii"):
+        push_rule("download_invalid_content_disposition")
+        return None
+    if (
+        _MALFORMED_PERCENT_RE.search(encoded_val) is not None
+        or _IIS_UNICODE_ESCAPE_RE.search(encoded_val) is not None
+        or _ENCODED_DOT_OR_SEP_RE.search(encoded_val) is not None
+        or _has_percent_encoded_extension(encoded_val)
+    ):
+        push_rule("download_encoded_filename")
+    if charset == "iso-8859-1":
+        return re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)),
+            encoded_val,
+        )
+    decoded_opt = _decode_percent_runs_strict_utf8(encoded_val)
+    if decoded_opt is None:
+        push_rule("download_encoded_filename")
+        return None
+    return decoded_opt
+
+
+def _parse_content_disposition(
+    header: str,
+) -> tuple[list[str], list[str], list[str]]:
+    extended_filenames: list[str] = []
+    plain_filenames: list[str] = []
     invalid_rule_ids: list[str] = []
 
     def push_rule(rule_id: str) -> None:
@@ -766,8 +846,10 @@ def _parse_content_disposition(header: str) -> tuple[list[str], list[str]]:
     if _CONTROL_OR_CRLF_RE.search(header) is not None:
         push_rule("download_control_char_filename")
 
+    continuations: dict[int, tuple[bool, str]] = {}
+
     parts = _split_content_disposition_params(header)
-    for raw_param in parts[1:]:
+    for raw_param in parts:
         param = raw_param.strip()
         if not param or "=" not in param:
             continue
@@ -776,44 +858,69 @@ def _parse_content_disposition(header: str) -> tuple[list[str], list[str]]:
         val = val.strip()
 
         if key == "filename":
-            if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
-                val = re.sub(r"\\(.)", r"\1", val[1:-1])
-            filenames.append(val)
+            plain_filenames.append(_unquote_disposition_value(val))
         elif key == "filename*":
-            if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
-                val = val[1:-1]
-            first_q = val.find("'")
-            second_q = val.find("'", first_q + 1) if first_q != -1 else -1
-            if first_q == -1 or second_q == -1:
-                push_rule("download_invalid_content_disposition")
-                continue
-            charset = val[:first_q].strip().lower()
-            encoded_val = val[second_q + 1 :]
-            if charset not in ("", "utf-8", "utf8", "iso-8859-1", "us-ascii"):
-                push_rule("download_invalid_content_disposition")
-                continue
-            if (
-                _MALFORMED_PERCENT_RE.search(encoded_val) is not None
-                or _IIS_UNICODE_ESCAPE_RE.search(encoded_val) is not None
-                or _ENCODED_DOT_OR_SEP_RE.search(encoded_val) is not None
-                or _has_percent_encoded_extension(encoded_val)
-            ):
-                push_rule("download_encoded_filename")
-            if charset == "iso-8859-1":
-                decoded = re.sub(
-                    r"%([0-9a-fA-F]{2})",
-                    lambda m: chr(int(m.group(1), 16)),
-                    encoded_val,
-                )
-            else:
-                decoded_opt = _decode_percent_runs_strict_utf8(encoded_val)
-                if decoded_opt is None:
-                    push_rule("download_encoded_filename")
+            decoded = _decode_rfc5987_value(val, push_rule)
+            if decoded is not None:
+                extended_filenames.append(decoded)
+        else:
+            cont_match = _RFC2231_CONT_KEY_RE.match(key)
+            if cont_match is not None:
+                idx_str = cont_match.group(1)
+                is_encoded = cont_match.group(2) == "*"
+                if len(idx_str) > 1 and idx_str.startswith("0"):
+                    push_rule("download_invalid_content_disposition")
                     continue
-                decoded = decoded_opt
-            filenames.append(decoded)
+                sec_idx = int(idx_str, 10)
+                if sec_idx < 0 or sec_idx >= _MAX_RFC2231_SECTIONS or sec_idx in continuations:
+                    push_rule("download_invalid_content_disposition")
+                    continue
+                continuations[sec_idx] = (is_encoded, val)
 
-    return filenames, invalid_rule_ids
+    if continuations:
+        if not all(idx in continuations for idx in range(len(continuations))):
+            push_rule("download_invalid_content_disposition")
+
+        ordered_keys = sorted(continuations.keys())
+        first_section = continuations.get(0)
+        if first_section is not None and first_section[0]:
+            combined_raw = first_section[1]
+            if (
+                len(combined_raw) >= 2
+                and combined_raw.startswith('"')
+                and combined_raw.endswith('"')
+            ):
+                combined_raw = combined_raw[1:-1]
+            for sec_idx in ordered_keys:
+                if sec_idx == 0:
+                    continue
+                sec_enc, sec_val = continuations[sec_idx]
+                if sec_enc:
+                    seg = (
+                        sec_val[1:-1]
+                        if len(sec_val) >= 2
+                        and sec_val.startswith('"')
+                        and sec_val.endswith('"')
+                        else sec_val
+                    )
+                else:
+                    seg = _unquote_disposition_value(sec_val)
+                combined_raw += seg
+            decoded = _decode_rfc5987_value(combined_raw, push_rule)
+            if decoded is not None:
+                extended_filenames.append(decoded)
+        else:
+            combined_plain_parts: list[str] = []
+            for sec_idx in ordered_keys:
+                sec_enc, sec_val = continuations[sec_idx]
+                if sec_enc:
+                    push_rule("download_invalid_content_disposition")
+                combined_plain_parts.append(_unquote_disposition_value(sec_val))
+            combined_plain = "".join(combined_plain_parts)
+            if combined_plain:
+                extended_filenames.append(combined_plain)
+
+    return extended_filenames, plain_filenames, invalid_rule_ids
 
 
 def _inspect_url_filename_segment(raw_url: str) -> tuple[list[str], list[str]]:
@@ -969,10 +1076,12 @@ def inspect_download(
             push_candidate_ext(ext)
 
     if inp.content_disposition is not None:
-        cd_names, cd_rules = _parse_content_disposition(inp.content_disposition)
+        ext_names, plain_names, cd_rules = _parse_content_disposition(
+            inp.content_disposition
+        )
         for rule_id in cd_rules:
             add_finding("invalid_filename", rule_id, "block")
-        for cd_name in cd_names:
+        for cd_name in (*ext_names, *plain_names):
             name_rules, name_exts = _inspect_filename_candidate(cd_name)
             for rule_id in name_rules:
                 add_finding("invalid_filename", rule_id, "block")
@@ -1045,8 +1154,11 @@ def inspect_download(
     expected_from_ext = _EXTENSION_EXPECTED_MAGIC.get(extension) if extension else None
     expected_from_mime = _MIME_EXPECTED_MAGIC.get(norm_ct) if norm_ct else None
     is_zip_doc_ext = extension in _ZIP_CONTAINER_DOCUMENT_EXTENSIONS
+    any_zip_doc_ext = any(
+        e in _ZIP_CONTAINER_DOCUMENT_EXTENSIONS for e in candidate_extensions
+    )
     is_zip_doc_mime = norm_ct in _ZIP_CONTAINER_DOCUMENT_MIMES
-    is_archive_ext = extension in _ARCHIVE_EXTENSIONS
+    is_archive_ext = any(e in _ARCHIVE_EXTENSIONS for e in candidate_extensions)
     is_archive_mime = norm_ct in _ARCHIVE_CONTENT_TYPES
 
     if expected_from_ext and expected_from_mime and expected_from_ext != expected_from_mime:
@@ -1055,8 +1167,20 @@ def inspect_download(
             f"download_mismatch:{expected_from_ext}_vs_{expected_from_mime}",
             "block",
         )
+    for cand_ext in candidate_extensions:
+        cand_expected = _EXTENSION_EXPECTED_MAGIC.get(cand_ext)
+        if cand_expected and expected_from_mime and cand_expected != expected_from_mime:
+            add_finding(
+                "content_mismatch",
+                f"download_mismatch:{cand_expected}_vs_{expected_from_mime}",
+                "block",
+            )
 
-    if (is_archive_ext and is_zip_doc_mime) or (is_zip_doc_ext and is_archive_mime):
+    if (
+        (is_archive_ext and is_zip_doc_mime)
+        or (is_archive_ext and any_zip_doc_ext)
+        or (is_zip_doc_ext and is_archive_mime)
+    ):
         add_finding(
             "content_mismatch",
             "download_archive_document_mismatch",
@@ -1101,9 +1225,12 @@ def inspect_download(
     )
     if is_archive and not can_suppress_archive:
         if pol.archive_action != "allow":
+            archive_ext_match = next(
+                (e for e in candidate_extensions if e in _ARCHIVE_EXTENSIONS), None
+            )
             add_finding(
                 "archive_content",
-                f"download_archive:{detected or extension or norm_ct or 'archive'}",
+                f"download_archive:{detected or archive_ext_match or extension or norm_ct or 'archive'}",
                 pol.archive_action,
             )
 
@@ -1134,12 +1261,20 @@ def inspect_download(
             for e in pol.allowed_extensions
             if e.strip()
         }
-        if not extension or extension not in allowed_exts:
+        if not candidate_extensions:
             add_finding(
                 "extension_not_allowed",
-                f"download_extension_not_allowed:{extension or 'missing'}",
+                "download_extension_not_allowed:missing",
                 "block",
             )
+        else:
+            for cand_ext in candidate_extensions:
+                if cand_ext not in allowed_exts:
+                    add_finding(
+                        "extension_not_allowed",
+                        f"download_extension_not_allowed:{cand_ext}",
+                        "block",
+                    )
 
     return DownloadInspectionResult(
         verdict=verdict,

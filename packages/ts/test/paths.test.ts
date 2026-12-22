@@ -527,6 +527,9 @@ describe('paths: confinement, symlinks, deny globs, and excludeProjects', () => 
     }
     expect(checkPath(`${allowRoot}/caf\u00e9.txt`, opts).allowed).toBe(true);
 
+    // F-05: Benign plain filesystem path containing literal `%` + hex-starting word stays allowed
+    expect(checkPath(`${allowRoot}/cpu_90%capacity.txt`, opts).allowed).toBe(true);
+
     // P2-7: Path length bounds (raw and post-NFKC U+FDFA x18 expansion)
     const nfkcExpand = `${allowRoot}/${'\ufdfa'.repeat(20)}`;
     expect(nfkcExpand.length).toBeLessThan(256);

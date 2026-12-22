@@ -228,3 +228,49 @@ def test_p1_4_content_disposition_target_sanitization_and_stream_limiter(
         limiter.read_stream(stream_2mib, chunk_size=64 * 1024)
     assert limiter.exceeded is True
     assert limiter.bytes_received == max_bytes + 64 * 1024
+
+    # F-01: RFC 2231 continuations (benign, encoded spoof, non-contiguous) & reverse dual filename*
+    benign_cont = inspect_download(
+        {
+            "content_disposition": 'attachment; filename*0="quarterly_"; filename*1="report.pdf"',
+            "content_type": "application/pdf",
+            "data": bytes.fromhex("255044462d312e370a"),
+            "byte_length": 10,
+        }
+    )
+    assert benign_cont.verdict == "allow"
+    assert benign_cont.extension == ".pdf"
+
+    encoded_cont = inspect_download(
+        {
+            "content_disposition": "attachment; filename*0*=UTF-8''evil.ex; filename*1*=%65",
+            "content_type": "text/plain",
+        }
+    )
+    assert encoded_cont.verdict == "block"
+    assert "invalid_filename" in encoded_cont.reasons
+    assert "dangerous_extension" in encoded_cont.reasons
+
+    gap_cont = inspect_download(
+        {
+            "content_disposition": 'attachment; filename*1="safe.pdf"',
+            "content_type": "application/pdf",
+        }
+    )
+    assert gap_cont.verdict == "block"
+    assert "invalid_filename" in gap_cont.reasons
+
+    reverse_dual = inspect_download(
+        {
+            "content_disposition": 'attachment; filename="payload.zip"; filename*=UTF-8\'\'memo.docx',
+            "data": bytes.fromhex("504b030414000000"),
+            "byte_length": 1024,
+        },
+        {"archive_action": "block"},
+    )
+    assert reverse_dual.verdict == "block"
+    assert "archive_content" in reverse_dual.reasons
+
+    # F-06: Windows superscript / fullwidth reserved names rejected in sanitize_download_target
+    assert sanitize_download_target("COM\u00b9.txt", target_root).allowed is False
+    assert sanitize_download_target("\uff23\uff2f\uff2e.txt", target_root).allowed is False

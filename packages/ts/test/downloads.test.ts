@@ -275,5 +275,51 @@ describe('adversarial download edge cases', () => {
     ).rejects.toThrow(DownloadSizeLimitError);
     expect(limiter.exceeded).toBe(true);
     expect(limiter.bytesReceived).toBe(maxBytes + 64 * 1024);
+
+    // F-01: RFC 2231 continuations (benign, encoded spoof, non-contiguous) & reverse dual filename*
+    const benignCont = inspectDownload({
+      contentDisposition: 'attachment; filename*0="quarterly_"; filename*1="report.pdf"',
+      contentType: 'application/pdf',
+      bytes: hexToBytes('255044462d312e370a'),
+      byteLength: 10,
+    });
+    expect(benignCont.verdict).toBe('allow');
+    expect(benignCont.extension).toBe('.pdf');
+
+    const encodedCont = inspectDownload({
+      contentDisposition: "attachment; filename*0*=UTF-8''evil.ex; filename*1*=%65",
+      contentType: 'text/plain',
+    });
+    expect(encodedCont.verdict).toBe('block');
+    expect(encodedCont.reasons).toContain('invalid_filename');
+    expect(encodedCont.reasons).toContain('dangerous_extension');
+
+    const gapCont = inspectDownload({
+      contentDisposition: 'attachment; filename*1="safe.pdf"',
+      contentType: 'application/pdf',
+    });
+    expect(gapCont.verdict).toBe('block');
+    expect(gapCont.reasons).toContain('invalid_filename');
+
+    const reverseDualZipDocx = inspectDownload(
+      {
+        contentDisposition:
+          'attachment; filename="payload.zip"; filename*=UTF-8\'\'memo.docx',
+        bytes: hexToBytes('504b030414000000'),
+        byteLength: 1024,
+      },
+      { archiveAction: 'block' }
+    );
+    expect(reverseDualZipDocx.verdict).toBe('block');
+    expect(reverseDualZipDocx.reasons).toContain('archive_content');
+
+    // F-06: Windows superscript / fullwidth reserved device names also rejected in sanitizeDownloadTarget
+    const f06Sandbox = mkdtempSync(join(tmpdir(), 'mcp-cordon-f06-'));
+    try {
+      expect(sanitizeDownloadTarget('COM\u00b9.txt', f06Sandbox).allowed).toBe(false);
+      expect(sanitizeDownloadTarget('\uff23\uff2f\uff2e.txt', f06Sandbox).allowed).toBe(false);
+    } finally {
+      rmSync(f06Sandbox, { recursive: true, force: true });
+    }
   });
 });

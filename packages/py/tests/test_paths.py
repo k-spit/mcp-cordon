@@ -708,6 +708,9 @@ def test_p0_3_and_p2_7_file_uri_double_encoding_overlong_utf8_nfkc_and_length(
         assert check_path(spoof, opts).allowed is False, f"Expected {spoof} blocked"
     assert check_path(f"{root}/caf\u00e9.txt", opts).allowed is True
 
+    # F-05: Benign plain filesystem path containing literal `%` + hex-starting word stays allowed
+    assert check_path(f"{root}/cpu_90%capacity.txt", opts).allowed is True
+
     # P2-7: Path length bounds (raw and post-NFKC U+FDFA x18 expansion)
     nfkc_expand = f"{root}/" + ("\ufdfa" * 20)
     assert len(nfkc_expand) < 256

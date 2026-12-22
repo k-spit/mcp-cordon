@@ -82,6 +82,7 @@ export interface PinnedFetchOptions {
   maxResponseBytes?: number;
   resolver?: DnsResolverLike;
   resolveCnames?: boolean;
+  maxCnameDepth?: number;
   /** Optional injectable transport function for deterministic offline testing. */
   requestFn?: PinnedRequestFn;
 }
@@ -159,11 +160,20 @@ async function resolveCnameChainSafe(
 ): Promise<
   { ok: true; chain: string[] } | { ok: false; ruleId: string; chain?: string[] }
 > {
+  if (
+    typeof maxDepth !== 'number' ||
+    !Number.isFinite(maxDepth) ||
+    !Number.isInteger(maxDepth) ||
+    maxDepth < 1
+  ) {
+    return { ok: false, ruleId: 'egress_invalid_max_cname_depth' };
+  }
+
   const chain: string[] = [];
   const visited = new Set<string>([hostname.toLowerCase()]);
   let current = hostname;
 
-  for (let depth = 0; depth < maxDepth; depth++) {
+  for (let depth = 0; depth <= maxDepth; depth++) {
     let targets: readonly string[];
     try {
       targets = await resolveCnameFn(current);
@@ -172,15 +182,19 @@ async function resolveCnameChainSafe(
       if (code && NO_CNAME_ERR_CODES.has(code)) {
         break;
       }
-      // Fail closed on unexpected CNAME resolver errors when a custom resolver throws.
-      if (code === 'ESERVFAIL' || code === 'ETIMEOUT' || code === 'EREFUSED') {
-        break;
-      }
-      return { ok: false, ruleId: 'egress_cname_lookup_failed' };
+      // Fail closed on ESERVFAIL, ETIMEOUT, EREFUSED, and all unexpected CNAME resolver errors.
+      return { ok: false, ruleId: 'egress_cname_lookup_failed', chain };
     }
 
     if (!Array.isArray(targets) || targets.length === 0) {
       break;
+    }
+
+    if (depth === maxDepth) {
+      for (const target of targets) {
+        chain.push(target);
+      }
+      return { ok: false, ruleId: 'egress_max_cname_depth_exceeded', chain };
     }
 
     let nextHop: string | undefined;
@@ -234,8 +248,26 @@ export async function resolveAndValidateHost(
     ((host: string, opts: { all: true; verbatim?: boolean }) =>
       dnsPromises.lookup(host, opts) as Promise<DnsLookupAddress[]>);
 
+  const usingDefaultResolver = options.resolver === undefined;
   const shouldResolveCnames =
-    options.resolveCnames ?? Boolean(options.resolver?.resolveCname);
+    options.resolveCnames ??
+    (usingDefaultResolver ? true : Boolean(options.resolver?.resolveCname));
+
+  if (
+    options.resolveCnames === true &&
+    !usingDefaultResolver &&
+    !options.resolver?.resolveCname
+  ) {
+    return {
+      allowed: false,
+      reason: 'invalid_host',
+      ruleId: 'egress_cname_resolver_missing',
+      protocol: urlResult.protocol,
+      hostname: urlResult.hostname,
+      port: urlResult.port,
+    };
+  }
+
   const resolveCnameFn =
     options.resolver?.resolveCname ??
     (shouldResolveCnames
@@ -252,11 +284,11 @@ export async function resolveAndValidateHost(
     );
     if (!cnameRes.ok) {
       if (cnameRes.chain && cnameRes.chain.length > 0) {
-        // Validate collected targets first so SSRF CNAME loops still surface ssrf_blocked.
+        // Validate collected targets first so SSRF CNAME loops/chains still surface ssrf_blocked.
         const preCheck = validateResolvedAddresses(rawUrl, ['93.184.216.34'], policy, {
           cnameChain: cnameRes.chain,
         });
-        if (!preCheck.allowed && preCheck.reason === 'ssrf_blocked') {
+        if (!preCheck.allowed && (preCheck.reason === 'ssrf_blocked' || preCheck.reason === 'host_blocked')) {
           return {
             ...preCheck,
             cnameChain: cnameRes.chain,
@@ -427,9 +459,14 @@ export function createPinnedHttpAgent(
   });
 }
 
+function isIpLiteralHostname(hostname: string): boolean {
+  return parseIpAddress(hostname) !== null;
+}
+
 /**
  * Creates an `https.Agent` pinned to pre-validated IP addresses while preserving
- * TLS `servername` (SNI) and certificate hostname verification for `targetHostname`.
+ * TLS `servername` (SNI) and certificate hostname verification for DNS hostnames.
+ * Per RFC 6066 §3, omits `servername` when `targetHostname` is an IP literal.
  */
 export function createPinnedHttpsAgent(
   validatedAddresses: readonly (string | DnsLookupAddress)[],
@@ -443,10 +480,13 @@ export function createPinnedHttpsAgent(
     );
   }
   const lookup = createPinnedLookup(validatedAddresses);
+  const sniOpts: https.AgentOptions = isIpLiteralHostname(targetHostname)
+    ? {}
+    : { servername: targetHostname };
   return new https.Agent({
     keepAlive: false,
     ...agentOptions,
-    servername: targetHostname,
+    ...sniOpts,
     lookup,
   });
 }
@@ -457,6 +497,22 @@ function buildHostHeader(hostname: string, protocol: string, port: number): stri
     (protocol === 'https:' && port === 443) ||
     (protocol === 'http:' && port === 80);
   return isDefault ? hostPart : `${hostPart}:${port}`;
+}
+
+function matchesExpectedHostHeader(
+  rawValue: string | readonly string[],
+  hostname: string,
+  protocol: string,
+  port: number
+): boolean {
+  if (typeof rawValue !== 'string') {
+    return false;
+  }
+  const lower = rawValue.trim().toLowerCase();
+  const hostPart = hostname.includes(':') ? `[${hostname}]` : hostname;
+  const canonical = buildHostHeader(hostname, protocol, port).toLowerCase();
+  const withExplicitPort = `${hostPart}:${port}`.toLowerCase();
+  return lower === canonical || lower === withExplicitPort;
 }
 
 function extractRequestPath(normalizedUrl: string): string {
@@ -484,7 +540,9 @@ function executePinnedNodeRequest(
         method: ctx.method,
         headers: ctx.headers as http.OutgoingHttpHeaders,
         agent: ctx.agent,
-        ...(ctx.protocol === 'https:' ? { servername: ctx.hostname } : {}),
+        ...(ctx.protocol === 'https:' && !isIpLiteralHostname(ctx.hostname)
+          ? { servername: ctx.hostname }
+          : {}),
         ...(ctx.timeoutMs !== undefined ? { timeout: ctx.timeoutMs } : {}),
       },
       (res) => {
@@ -565,6 +623,7 @@ export async function safeFetchWithPinnedDns(
     const resolved = await resolveAndValidateHost(currentUrl, policy, {
       resolver: options.resolver,
       resolveCnames: options.resolveCnames,
+      maxCnameDepth: options.maxCnameDepth,
     });
     if (
       !resolved.allowed ||
@@ -600,21 +659,36 @@ export async function safeFetchWithPinnedDns(
     const normalizedUrl = resolved.normalizedUrl;
     visitedUrls.add(normalizedUrl);
 
+    const expectedHost = buildHostHeader(
+      resolved.hostname,
+      resolved.protocol,
+      resolved.port
+    );
     const requestHeaders: Record<string, string | readonly string[]> = {};
-    let hasHostHeader = false;
     for (const [k, v] of Object.entries(currentHeaders)) {
       if (k.toLowerCase() === 'host') {
-        hasHostHeader = true;
+        if (
+          !matchesExpectedHostHeader(
+            v,
+            resolved.hostname,
+            resolved.protocol,
+            resolved.port
+          )
+        ) {
+          throw new EgressBlockedError(
+            `mcp-cordon: Host header "${String(v)}" does not match validated target "${expectedHost}"`,
+            {
+              reason: 'invalid_header_value',
+              ruleId: 'egress_host_header_mismatch',
+              result: resolved,
+            }
+          );
+        }
+        continue;
       }
       requestHeaders[k] = v;
     }
-    if (!hasHostHeader) {
-      requestHeaders['Host'] = buildHostHeader(
-        resolved.hostname,
-        resolved.protocol,
-        resolved.port
-      );
-    }
+    requestHeaders['Host'] = expectedHost;
 
     const headerCheck = validateHttpHeaders(requestHeaders);
     if (!headerCheck.valid) {

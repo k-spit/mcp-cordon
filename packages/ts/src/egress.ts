@@ -201,6 +201,8 @@ const CONTROL_OR_LINE_BREAK_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const PRINTABLE_ASCII_ONLY_RE = /^[\x21-\x7e]+$/;
 const MALFORMED_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
 const PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2})+/g;
+const MULTI_PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2}){2,}/g;
+const ASCII_PERCENT_RE = /%([0-7][0-9a-fA-F])/g;
 const SMUGGLED_CONTROL_PERCENT_RE =
   /%(?:25)*(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF]|c[01]|c2%(?:25)*[89][0-9a-fA-F]|e2%(?:25)*80%(?:25)*a[89])/i;
 const URL_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/;
@@ -213,6 +215,7 @@ const SENSITIVE_REDIRECT_HEADERS = new Set([
   'authorization',
   'proxy-authorization',
   'cookie',
+  'host',
 ]);
 const PUNYCODE_DISALLOWED_CHAR_RE = /[\x00-\x20\x7f-\x9f\u2028\u2029\/\\@:?#%[\].\u3002\uff0e\uff61]/;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -389,9 +392,10 @@ function decodePunycodeLabel(encoded: string): string | null {
   return String.fromCodePoint(...output);
 }
 
-function decodePercentRunsStrictUtf8(input: string): string | null {
+function decodePercentRunsStrictUtf8(input: string, multiPass = false): string | null {
   let failed = false;
-  const decoded = input.replace(PERCENT_RUN_RE, (run) => {
+  const pattern = multiPass ? MULTI_PERCENT_RUN_RE : PERCENT_RUN_RE;
+  let decoded = input.replace(pattern, (run) => {
     if (failed) return run;
     const byteLen = run.length / 3;
     const bytes = new Uint8Array(byteLen);
@@ -405,7 +409,16 @@ function decodePercentRunsStrictUtf8(input: string): string | null {
       return run;
     }
   });
-  return failed ? null : decoded;
+  if (failed) return null;
+  if (multiPass) {
+    // On pass >= 2 (after `%25` decoded to literal `%`), decode single ASCII escapes
+    // (`%0a`, `%0d`, `%00`, `%25`) while avoiding false positives on literal `%` + word
+    // like `?q=100%25facade` -> `?q=100%facade` (`%fa` = 0xFA >= 0x80).
+    decoded = decoded.replace(ASCII_PERCENT_RE, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    );
+  }
+  return decoded;
 }
 
 function hasSmuggledOrInvalidPercentEncoding(input: string): boolean {
@@ -421,7 +434,7 @@ function hasSmuggledOrInvalidPercentEncoding(input: string): boolean {
 
   let current = input;
   for (let pass = 0; pass < 5; pass++) {
-    const decoded = decodePercentRunsStrictUtf8(current);
+    const decoded = decodePercentRunsStrictUtf8(current, pass > 0);
     if (decoded === null) {
       return true;
     }
@@ -2170,9 +2183,9 @@ function parseUrlOrigin(
 }
 
 /**
- * Strips sensitive credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`,
- * case-insensitively) on any cross-origin redirect (scheme, host, or port change),
- * while preserving them on same-origin redirects. Fails closed (strips) if either URL is invalid.
+ * Strips sensitive credential and authority headers (`Authorization`, `Proxy-Authorization`,
+ * `Cookie`, `Host`, case-insensitively) on any cross-origin redirect (scheme, host, or port
+ * change), while preserving them on same-origin redirects. Fails closed (strips) if either URL is invalid.
  */
 export function sanitizeRedirectHeaders<
   T extends Record<string, string | readonly string[]>,

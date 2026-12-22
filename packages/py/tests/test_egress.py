@@ -276,6 +276,11 @@ def test_p0_2_and_p2_7_encoding_length_and_punycode() -> None:
         ).allowed
         is True
     )
+    # F-05: single-encoded %25 followed by hex-starting ASCII text stays allowed
+    assert (
+        check_outbound_url("https://api.example.com/?q=100%25facade", policy).allowed
+        is True
+    )
 
     # URL length bounds: raw and post-NFKC (U+FDFA expands 18x)
     expanded = "https://api.example.com/" + ("\ufdfa" * 20)
@@ -614,3 +619,148 @@ def test_p0_1_and_p1_6_dns_rebinding_pinned_connections_and_cname(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_f02_f03_f04_host_header_cname_depth_and_ipv6_connection() -> None:
+    policy = OutboundUrlPolicy(
+        allowed_domains=("a.example.com", "b.example.com", "93.184.216.34")
+    )
+
+    # F-02: sanitize_redirect_headers strips Host on cross-origin and preserves on same-origin
+    hdrs = {"Host": "a.example.com", "Authorization": "Bearer tok", "X-Custom": "1"}
+    assert (
+        sanitize_redirect_headers(
+            "https://a.example.com/v1", "https://a.example.com/v2", hdrs
+        )
+        == hdrs
+    )
+    assert sanitize_redirect_headers(
+        "https://a.example.com/v1", "https://b.example.com/v2", hdrs
+    ) == {"X-Custom": "1"}
+
+    # F-02: Spoofed caller Host header fails closed BEFORE connecting
+    spoof_called = {"called": False}
+
+    def fail_conn(**_kw: Any) -> Any:
+        spoof_called["called"] = True
+        raise AssertionError("should not connect")
+
+    with pytest.raises(EgressBlockedError) as exc_info:
+        safe_request_with_pinned_dns(
+            "https://a.example.com/v1",
+            policy,
+            headers={"Host": "spoofed-internal.corp.internal"},
+            resolver=lambda _h, _p: ["93.184.216.34"],
+            connection_factory=fail_conn,
+        )
+    assert exc_info.value.rule_id == "egress_host_header_mismatch"
+    assert spoof_called["called"] is False
+
+    # F-02: Caller-supplied matching Host is updated across cross-origin 302 redirect
+    observed_hosts: list[str | None] = []
+
+    class Resp:
+        def __init__(self, status: int, r_hdrs: list[tuple[str, str]], data: bytes) -> None:
+            self.status = status
+            self._hdrs = r_hdrs
+            self._data = data
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return self._hdrs
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._data
+
+    class Conn:
+        def __init__(self, **kw: Any) -> None:
+            self._host = kw["host"]
+
+        def request(
+            self,
+            _method: str,
+            _path: str,
+            body: Any = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> None:
+            observed_hosts.append((headers or {}).get("Host"))
+
+        def getresponse(self) -> Resp:
+            if self._host == "a.example.com":
+                return Resp(302, [("Location", "https://b.example.com/final")], b"")
+            return Resp(200, [], b"ok")
+
+        def close(self) -> None:
+            pass
+
+    hop_resp = safe_request_with_pinned_dns(
+        "https://a.example.com/start",
+        policy,
+        headers={"Host": "a.example.com", "X-Keep": "ok"},
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        connection_factory=lambda **kw: Conn(**kw),
+    )
+    assert hop_resp.final_url == "https://b.example.com/final"
+    assert observed_hosts == ["a.example.com", "b.example.com"]
+
+    # F-03: CNAME chain exceeding max_cname_depth fails closed (SSRF and benign)
+    ssrf_chain = {
+        "a.example.com": ["c1.example.net"],
+        "c1.example.net": ["c2.example.net"],
+        "c2.example.net": ["c3.example.net"],
+        "c3.example.net": ["metadata.google.internal"],
+    }
+    deep_ssrf = resolve_and_validate_host(
+        "https://a.example.com/",
+        policy,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        cname_resolver=lambda h: ssrf_chain.get(h, []),
+        max_cname_depth=3,
+    )
+    assert deep_ssrf.allowed is False
+
+    benign_chain = {
+        "a.example.com": ["c1.example.net"],
+        "c1.example.net": ["c2.example.net"],
+        "c2.example.net": ["c3.example.net"],
+        "c3.example.net": ["c4.example.net"],
+    }
+    deep_benign = resolve_and_validate_host(
+        "https://a.example.com/",
+        policy,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        cname_resolver=lambda h: benign_chain.get(h, []),
+        max_cname_depth=3,
+    )
+    assert deep_benign.allowed is False
+    assert deep_benign.rule_id == "egress_max_cname_depth_exceeded"
+
+    # F-03: Invalid max_cname_depth (0, -1, NaN) fails closed
+    for bad_depth in (0, -1, float("nan")):
+        bad_res = resolve_and_validate_host(
+            "https://a.example.com/",
+            policy,
+            resolver=lambda _h, _p: ["93.184.216.34"],
+            cname_resolver=lambda _h: [],
+            max_cname_depth=bad_depth,  # type: ignore[arg-type]
+        )
+        assert bad_res.allowed is False
+        assert bad_res.rule_id == "egress_invalid_max_cname_depth"
+
+    # F-04: Unbracketed IPv6 literal with port=None preserves host and default port 80 / 443
+    v6_http = PinnedHTTPConnection(
+        "2606:4700:4700::1111", pinned_ip="2606:4700:4700::1111"
+    )
+    assert v6_http.host == "2606:4700:4700::1111"
+    assert v6_http.port == 80
+
+    v6_https = PinnedHTTPSConnection(
+        "2606:4700:4700::1111", pinned_ip="2606:4700:4700::1111"
+    )
+    assert v6_https.host == "2606:4700:4700::1111"
+    assert v6_https.port == 443
+
+    v6_https_custom = PinnedHTTPSConnection(
+        "2606:4700:4700::1111", port=8443, pinned_ip="2606:4700:4700::1111"
+    )
+    assert v6_https_custom.host == "2606:4700:4700::1111"
+    assert v6_https_custom.port == 8443

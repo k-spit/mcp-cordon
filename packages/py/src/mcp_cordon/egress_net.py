@@ -76,11 +76,18 @@ def _resolve_cname_chain_safe(
     cname_resolver: CnameResolverFn,
     max_depth: int = _DEFAULT_MAX_CNAME_DEPTH,
 ) -> tuple[bool, list[str], str | None]:
+    if (
+        isinstance(max_depth, bool)
+        or not isinstance(max_depth, int)
+        or max_depth < 1
+    ):
+        return (False, [], "egress_invalid_max_cname_depth")
+
     chain: list[str] = []
     visited: set[str] = {hostname.lower()}
     current = hostname
 
-    for _ in range(max_depth):
+    for depth in range(max_depth + 1):
         try:
             targets = cname_resolver(current)
         except Exception:
@@ -88,6 +95,11 @@ def _resolve_cname_chain_safe(
 
         if not targets:
             break
+
+        if depth == max_depth:
+            for target in targets:
+                chain.append(str(target))
+            return (False, chain, "egress_max_cname_depth_exceeded")
 
         next_hop: str | None = None
         for target in targets:
@@ -134,7 +146,10 @@ def resolve_and_validate_host(
                 pre_check = validate_resolved_addresses(
                     raw_url, ("93.184.216.34",), policy, cname_chain=chain
                 )
-                if not pre_check.allowed and pre_check.reason == "ssrf_blocked":
+                if not pre_check.allowed and pre_check.reason in (
+                    "ssrf_blocked",
+                    "host_blocked",
+                ):
                     return pre_check
             return OutboundUrlCheckResult(
                 allowed=False,
@@ -191,6 +206,16 @@ def _validate_pinned_ip_arg(pinned_ip: str) -> str:
     return parsed.canonical
 
 
+def _format_host_for_http_client(host: str) -> str:
+    if isinstance(host, str) and ":" in host and not (
+        host.startswith("[") and host.endswith("]")
+    ):
+        parsed = parse_ip_address(host)
+        if parsed is not None and parsed.version == 6:
+            return f"[{host}]"
+    return host
+
+
 class PinnedHTTPConnection(http.client.HTTPConnection):
     """`http.client.HTTPConnection` that connects directly to a pre-validated `pinned_ip`
     without re-querying DNS while preserving the original `host` for the HTTP `Host` header.
@@ -208,7 +233,7 @@ class PinnedHTTPConnection(http.client.HTTPConnection):
     ) -> None:
         self.pinned_ip = _validate_pinned_ip_arg(pinned_ip)
         super().__init__(
-            host,
+            _format_host_for_http_client(host),
             port=port,
             timeout=timeout,
             source_address=source_address,
@@ -244,7 +269,7 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         if context is None:
             context = ssl.create_default_context()
         super().__init__(
-            host,
+            _format_host_for_http_client(host),
             port=port,
             timeout=timeout,
             source_address=source_address,
@@ -287,6 +312,18 @@ def _build_host_header(hostname: str, protocol: str, port: int) -> str:
     return host_part if is_default else f"{host_part}:{port}"
 
 
+def _matches_expected_host_header(
+    raw_value: Any, hostname: str, protocol: str, port: int
+) -> bool:
+    if not isinstance(raw_value, str):
+        return False
+    lower = raw_value.strip().lower()
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    canonical = _build_host_header(hostname, protocol, port).lower()
+    with_explicit_port = f"{host_part}:{port}".lower()
+    return lower in (canonical, with_explicit_port)
+
+
 def safe_request_with_pinned_dns(
     raw_url: str,
     policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
@@ -298,6 +335,7 @@ def safe_request_with_pinned_dns(
     max_response_bytes: int | None = None,
     resolver: DnsResolverFn | None = None,
     cname_resolver: CnameResolverFn | None = None,
+    max_cname_depth: int = _DEFAULT_MAX_CNAME_DEPTH,
     ssl_context: ssl.SSLContext | None = None,
     connection_factory: Callable[..., Any] | None = None,
 ) -> PinnedHttpResponse:
@@ -327,6 +365,7 @@ def safe_request_with_pinned_dns(
             policy,
             resolver=resolver,
             cname_resolver=cname_resolver,
+            max_cname_depth=max_cname_depth,
         )
         if (
             not resolved.allowed
@@ -354,11 +393,24 @@ def safe_request_with_pinned_dns(
         normalized_url = resolved.normalized_url
         visited_urls.add(normalized_url)
 
-        request_headers = dict(current_headers)
-        if not any(k.lower() == "host" for k in request_headers):
-            request_headers["Host"] = _build_host_header(
-                resolved.hostname, resolved.protocol, resolved.port
-            )
+        expected_host = _build_host_header(
+            resolved.hostname, resolved.protocol, resolved.port
+        )
+        request_headers: dict[str, Any] = {}
+        for k, v in current_headers.items():
+            if str(k).lower() == "host":
+                if not _matches_expected_host_header(
+                    v, resolved.hostname, resolved.protocol, resolved.port
+                ):
+                    raise EgressBlockedError(
+                        f"mcp-cordon: Host header {v!r} does not match validated target {expected_host!r}",
+                        reason="invalid_header_value",
+                        rule_id="egress_host_header_mismatch",
+                        result=resolved,
+                    )
+                continue
+            request_headers[k] = v
+        request_headers["Host"] = expected_host
 
         hdr_check = validate_http_headers(request_headers)
         if not hdr_check.valid:

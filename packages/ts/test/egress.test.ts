@@ -301,10 +301,13 @@ describe('adversarial egress & SSRF edge cases', () => {
       expect(res.reason).toBe('encoding_smuggling');
     }
 
-    // Benign percent-encoded query with literal %25 stays allowed
+    // Benign percent-encoded query with literal %25 stays allowed (F-05: including %25 + hex-starting word)
     expect(
       checkOutboundUrl('https://api.example.com/search?discount=50%25&q=hello%20world', policy)
         .allowed
+    ).toBe(true);
+    expect(
+      checkOutboundUrl('https://api.example.com/?q=100%25facade', policy).allowed
     ).toBe(true);
 
     // URL length bounds: raw and post-NFKC (ﷺ U+FDFA expands 18x under NFKC)
@@ -664,5 +667,210 @@ describe('adversarial egress & SSRF edge cases', () => {
     } finally {
       await new Promise<void>((resP) => server.close(() => resP()));
     }
+  });
+
+  it('F-02, F-03, F-04: enforces Host header integrity, fail-closed CNAME depth/errors, and RFC 6066 IP-literal SNI omission', async () => {
+    const policy: OutboundUrlPolicy = {
+      allowedDomains: ['a.example.com', 'b.example.com', '93.184.216.34', '2606:4700:4700::1111'],
+    };
+
+    // F-02: sanitizeRedirectHeaders strips Host on cross-origin redirects and preserves on same-origin
+    const headersWithHost = {
+      Host: 'a.example.com',
+      Authorization: 'Bearer tok',
+      'X-Custom': '1',
+    };
+    expect(
+      sanitizeRedirectHeaders(
+        'https://a.example.com/v1',
+        'https://a.example.com/v2',
+        headersWithHost
+      )
+    ).toEqual(headersWithHost);
+    expect(
+      sanitizeRedirectHeaders(
+        'https://a.example.com/v1',
+        'https://b.example.com/v2',
+        headersWithHost
+      )
+    ).toEqual({ 'X-Custom': '1' });
+
+    // F-02: Spoofed caller Host header rejected BEFORE any request
+    let spoofCalled = false;
+    await expect(
+      safeFetchWithPinnedDns('https://a.example.com/v1', policy, {
+        headers: { Host: 'spoofed-internal.corp.internal' },
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+        },
+        requestFn: async () => {
+          spoofCalled = true;
+          return { statusCode: 200, headers: {}, body: Buffer.alloc(0) };
+        },
+      })
+    ).rejects.toThrow(EgressBlockedError);
+    expect(spoofCalled).toBe(false);
+
+    // F-02: Caller-supplied matching Host is updated on cross-origin 302 redirect (a.example.com -> b.example.com)
+    const observedHosts: Array<string | readonly string[] | undefined> = [];
+    const hopResp = await safeFetchWithPinnedDns('https://a.example.com/start', policy, {
+      headers: { Host: 'a.example.com', 'X-Keep': 'ok' },
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+      },
+      requestFn: async (ctx) => {
+        observedHosts.push(ctx.headers['Host']);
+        if (ctx.hostname === 'a.example.com') {
+          return {
+            statusCode: 302,
+            headers: { location: 'https://b.example.com/final' },
+            body: Buffer.alloc(0),
+          };
+        }
+        return { statusCode: 200, headers: {}, body: Buffer.from('ok') };
+      },
+    });
+    expect(hopResp.finalUrl).toBe('https://b.example.com/final');
+    expect(observedHosts).toEqual(['a.example.com', 'b.example.com']);
+
+    // F-03: Default Node resolver path enables resolveCnames by default (verified offline via maxCnameDepth: 0)
+    const defaultCnamePath = await resolveAndValidateHost('https://a.example.com/', policy, {
+      maxCnameDepth: 0,
+    });
+    expect(defaultCnamePath.allowed).toBe(false);
+    expect(defaultCnamePath.ruleId).toBe('egress_invalid_max_cname_depth');
+
+    // F-03: Explicit resolveCnames: true without resolver.resolveCname fails closed
+    const missingCnameRes = await resolveAndValidateHost('https://a.example.com/', policy, {
+      resolveCnames: true,
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+      },
+    });
+    expect(missingCnameRes.allowed).toBe(false);
+    expect(missingCnameRes.ruleId).toBe('egress_cname_resolver_missing');
+
+    // F-03: CNAME chain exceeding maxCnameDepth fails closed (both SSRF target and benign target)
+    const chainMap: Record<string, string[]> = {
+      'a.example.com': ['c1.example.net'],
+      'c1.example.net': ['c2.example.net'],
+      'c2.example.net': ['c3.example.net'],
+      'c3.example.net': ['metadata.google.internal'],
+    };
+    const deepSsrfCname = await resolveAndValidateHost('https://a.example.com/', policy, {
+      maxCnameDepth: 3,
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        async resolveCname(host) {
+          return chainMap[host] ?? [];
+        },
+      },
+    });
+    expect(deepSsrfCname.allowed).toBe(false);
+
+    const benignChainMap: Record<string, string[]> = {
+      'a.example.com': ['c1.example.net'],
+      'c1.example.net': ['c2.example.net'],
+      'c2.example.net': ['c3.example.net'],
+      'c3.example.net': ['c4.example.net'],
+    };
+    const deepBenignCname = await resolveAndValidateHost('https://a.example.com/', policy, {
+      maxCnameDepth: 3,
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        async resolveCname(host) {
+          return benignChainMap[host] ?? [];
+        },
+      },
+    });
+    expect(deepBenignCname.allowed).toBe(false);
+    expect(deepBenignCname.ruleId).toBe('egress_max_cname_depth_exceeded');
+
+    // F-03: Invalid maxCnameDepth (0, -1, NaN) fails closed
+    for (const badDepth of [0, -1, Number.NaN]) {
+      const badDepthRes = await resolveAndValidateHost('https://a.example.com/', policy, {
+        maxCnameDepth: badDepth,
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          async resolveCname() {
+            return [];
+          },
+        },
+      });
+      expect(badDepthRes.allowed).toBe(false);
+      expect(badDepthRes.ruleId).toBe('egress_invalid_max_cname_depth');
+    }
+
+    // F-03: ESERVFAIL / ETIMEOUT / EREFUSED during CNAME lookup fail closed, while ENODATA succeeds
+    for (const errCode of ['ESERVFAIL', 'ETIMEOUT', 'EREFUSED']) {
+      const errRes = await resolveAndValidateHost('https://a.example.com/', policy, {
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          async resolveCname() {
+            const err = new Error(errCode) as NodeJS.ErrnoException;
+            err.code = errCode;
+            throw err;
+          },
+        },
+      });
+      expect(errRes.allowed, `Expected ${errCode} to fail closed`).toBe(false);
+      expect(errRes.ruleId).toBe('egress_cname_lookup_failed');
+    }
+
+    const enodataRes = await resolveAndValidateHost('https://a.example.com/', policy, {
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        async resolveCname() {
+          const err = new Error('ENODATA') as NodeJS.ErrnoException;
+          err.code = 'ENODATA';
+          throw err;
+        },
+      },
+    });
+    expect(enodataRes.allowed).toBe(true);
+
+    // F-04: TLS servername omitted for IPv4 & IPv6 literals, preserved for DNS hostnames
+    const v4Agent = createPinnedHttpsAgent(['93.184.216.34'], '93.184.216.34');
+    const v6Agent = createPinnedHttpsAgent(['2606:4700:4700::1111'], '2606:4700:4700::1111');
+    const dnsAgent = createPinnedHttpsAgent(['93.184.216.34'], 'a.example.com');
+    expect(
+      (v4Agent as unknown as { options: { servername?: string } }).options.servername
+    ).toBeUndefined();
+    expect(
+      (v6Agent as unknown as { options: { servername?: string } }).options.servername
+    ).toBeUndefined();
+    expect(
+      (dnsAgent as unknown as { options: { servername?: string } }).options.servername
+    ).toBe('a.example.com');
+    v4Agent.destroy();
+    v6Agent.destroy();
+    dnsAgent.destroy();
+
+    let ipLiteralSni: string | undefined = 'should-be-cleared';
+    await safeFetchWithPinnedDns('https://93.184.216.34/health', policy, {
+      requestFn: async (ctx) => {
+        ipLiteralSni = (
+          ctx.agent as unknown as { options: { servername?: string } }
+        ).options.servername;
+        return { statusCode: 200, headers: {}, body: Buffer.from('ok') };
+      },
+    });
+    expect(ipLiteralSni).toBeUndefined();
   });
 });

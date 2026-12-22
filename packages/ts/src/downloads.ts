@@ -671,6 +671,10 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
     }
   };
   checkWindowsNames(rawName);
+  const nfkcRaw = rawName.normalize('NFKC');
+  if (nfkcRaw !== rawName) {
+    checkWindowsNames(nfkcRaw);
+  }
 
   // Extract raw extension
   pushExt(extractExtensionFromName(rawName));
@@ -678,9 +682,7 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
   // Check Unicode NFKC/NFKD compatibility spoofs (e.g. payload\uff0eexe)
   if (hasUnicodeFilenameSpoof(rawName)) {
     pushRule('download_unicode_spoof_filename');
-    const nfkc = rawName.normalize('NFKC');
-    checkWindowsNames(nfkc);
-    pushExt(extractExtensionFromName(nfkc));
+    pushExt(extractExtensionFromName(nfkcRaw));
   }
 
   // Check percent-encoded dots, separators, controls, malformed escapes, or percent-encoded extensions
@@ -716,11 +718,15 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
       ) {
         pushRule('download_encoded_filename');
       }
+      const nfkcCurrent = current.normalize('NFKC');
       if (hasUnicodeFilenameSpoof(current)) {
         pushRule('download_unicode_spoof_filename');
-        pushExt(extractExtensionFromName(current.normalize('NFKC')));
+        pushExt(extractExtensionFromName(nfkcCurrent));
       }
       checkWindowsNames(current);
+      if (nfkcCurrent !== current) {
+        checkWindowsNames(nfkcCurrent);
+      }
       pushExt(extractExtensionFromName(current));
     }
   }
@@ -731,8 +737,10 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
 function splitContentDispositionParams(header: string): string[] {
   const parts: string[] = [];
   let current = '';
-  let inQuotes = false;
+  let quoteChar: '"' | "'" | null = null;
   let escaped = false;
+  let expectingValue = false;
+
   for (let i = 0; i < header.length; i++) {
     const ch = header[i]!;
     if (escaped) {
@@ -740,19 +748,43 @@ function splitContentDispositionParams(header: string): string[] {
       escaped = false;
       continue;
     }
-    if (ch === '\\' && inQuotes) {
-      escaped = true;
+    if (quoteChar !== null) {
+      if (ch === '\\' && quoteChar === '"') {
+        escaped = true;
+        current += ch;
+        continue;
+      }
+      if (ch === quoteChar) {
+        quoteChar = null;
+      }
       current += ch;
       continue;
     }
-    if (ch === '"') {
-      inQuotes = !inQuotes;
+    if (ch === '=') {
+      expectingValue = true;
       current += ch;
       continue;
     }
-    if (ch === ';' && !inQuotes) {
+    if (expectingValue) {
+      if (ch === ' ' || ch === '\t') {
+        current += ch;
+        continue;
+      }
+      expectingValue = false;
+      if (ch === '"' || ch === "'") {
+        quoteChar = ch;
+        current += ch;
+        continue;
+      }
+    } else if (ch === '"') {
+      quoteChar = '"';
+      current += ch;
+      continue;
+    }
+    if (ch === ';') {
       parts.push(current);
       current = '';
+      expectingValue = false;
       continue;
     }
     current += ch;
@@ -763,11 +795,81 @@ function splitContentDispositionParams(header: string): string[] {
   return parts;
 }
 
+const RFC2231_CONT_KEY_RE = /^filename\*(\d+)(\*)?$/;
+const MAX_RFC2231_SECTIONS = 64;
+
+function unquoteDispositionValue(val: string): string {
+  if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+    return val.slice(1, -1).replace(/\\(.)/g, '$1');
+  }
+  if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+    return val.slice(1, -1);
+  }
+  return val;
+}
+
+function decodeRfc5987Value(
+  rawVal: string,
+  pushRule: (ruleId: string) => void
+): string | null {
+  let val = rawVal;
+  if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+    val = val.slice(1, -1);
+  } else if (
+    val.length >= 2 &&
+    val.startsWith("'") &&
+    val.endsWith("'") &&
+    val.slice(1, -1).split("'").length >= 3
+  ) {
+    val = val.slice(1, -1);
+  }
+
+  const firstQuote = val.indexOf("'");
+  const secondQuote = firstQuote === -1 ? -1 : val.indexOf("'", firstQuote + 1);
+  if (firstQuote === -1 || secondQuote === -1) {
+    pushRule('download_invalid_content_disposition');
+    return null;
+  }
+  const charset = val.slice(0, firstQuote).trim().toLowerCase();
+  const encodedValue = val.slice(secondQuote + 1);
+  if (
+    charset !== '' &&
+    charset !== 'utf-8' &&
+    charset !== 'utf8' &&
+    charset !== 'iso-8859-1' &&
+    charset !== 'us-ascii'
+  ) {
+    pushRule('download_invalid_content_disposition');
+    return null;
+  }
+  if (
+    MALFORMED_PERCENT_RE.test(encodedValue) ||
+    IIS_UNICODE_ESCAPE_RE.test(encodedValue) ||
+    ENCODED_DOT_OR_SEP_RE.test(encodedValue) ||
+    hasPercentEncodedExtension(encodedValue)
+  ) {
+    pushRule('download_encoded_filename');
+  }
+  const decoded =
+    charset === 'iso-8859-1'
+      ? encodedValue.replace(/%([0-9a-fA-F]{2})/g, (_, h: string) =>
+          String.fromCharCode(parseInt(h, 16))
+        )
+      : decodePercentRunsStrictUtf8(encodedValue);
+  if (decoded === null) {
+    pushRule('download_encoded_filename');
+    return null;
+  }
+  return decoded;
+}
+
 function parseContentDisposition(header: string): {
-  filenames: string[];
+  extendedFilenames: string[];
+  plainFilenames: string[];
   invalidRuleIds: string[];
 } {
-  const filenames: string[] = [];
+  const extendedFilenames: string[] = [];
+  const plainFilenames: string[] = [];
   const invalidRuleIds: string[] = [];
   const pushRule = (ruleId: string): void => {
     if (!invalidRuleIds.includes(ruleId)) invalidRuleIds.push(ruleId);
@@ -780,65 +882,103 @@ function parseContentDisposition(header: string): {
     pushRule('download_control_char_filename');
   }
 
+  const continuations = new Map<number, { encoded: boolean; rawVal: string }>();
+
   const parts = splitContentDispositionParams(header);
-  for (let i = 1; i < parts.length; i++) {
+  for (let i = 0; i < parts.length; i++) {
     const param = parts[i]!.trim();
     if (!param) continue;
     const eqIdx = param.indexOf('=');
     if (eqIdx === -1) continue;
     const key = param.slice(0, eqIdx).trim().toLowerCase();
-    let val = param.slice(eqIdx + 1).trim();
+    const val = param.slice(eqIdx + 1).trim();
 
     if (key === 'filename') {
-      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-        val = val.slice(1, -1).replace(/\\(.)/g, '$1');
-      }
-      filenames.push(val);
+      plainFilenames.push(unquoteDispositionValue(val));
     } else if (key === 'filename*') {
-      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-        val = val.slice(1, -1);
+      const decoded = decodeRfc5987Value(val, pushRule);
+      if (decoded !== null) {
+        extendedFilenames.push(decoded);
       }
-      const firstQuote = val.indexOf("'");
-      const secondQuote = firstQuote === -1 ? -1 : val.indexOf("'", firstQuote + 1);
-      if (firstQuote === -1 || secondQuote === -1) {
-        pushRule('download_invalid_content_disposition');
-        continue;
+    } else {
+      const contMatch = RFC2231_CONT_KEY_RE.exec(key);
+      if (contMatch) {
+        const idxStr = contMatch[1]!;
+        const isEncoded = contMatch[2] === '*';
+        if (idxStr.length > 1 && idxStr.startsWith('0')) {
+          pushRule('download_invalid_content_disposition');
+          continue;
+        }
+        const secIdx = Number(idxStr);
+        if (
+          !Number.isSafeInteger(secIdx) ||
+          secIdx < 0 ||
+          secIdx >= MAX_RFC2231_SECTIONS ||
+          continuations.has(secIdx)
+        ) {
+          pushRule('download_invalid_content_disposition');
+          continue;
+        }
+        continuations.set(secIdx, { encoded: isEncoded, rawVal: val });
       }
-      const charset = val.slice(0, firstQuote).trim().toLowerCase();
-      const encodedValue = val.slice(secondQuote + 1);
-      if (
-        charset !== '' &&
-        charset !== 'utf-8' &&
-        charset !== 'utf8' &&
-        charset !== 'iso-8859-1' &&
-        charset !== 'us-ascii'
-      ) {
-        pushRule('download_invalid_content_disposition');
-        continue;
-      }
-      if (
-        MALFORMED_PERCENT_RE.test(encodedValue) ||
-        IIS_UNICODE_ESCAPE_RE.test(encodedValue) ||
-        ENCODED_DOT_OR_SEP_RE.test(encodedValue) ||
-        hasPercentEncodedExtension(encodedValue)
-      ) {
-        pushRule('download_encoded_filename');
-      }
-      const decoded =
-        charset === 'iso-8859-1'
-          ? encodedValue.replace(/%([0-9a-fA-F]{2})/g, (_, h: string) =>
-              String.fromCharCode(parseInt(h, 16))
-            )
-          : decodePercentRunsStrictUtf8(encodedValue);
-      if (decoded === null) {
-        pushRule('download_encoded_filename');
-        continue;
-      }
-      filenames.push(decoded);
     }
   }
 
-  return { filenames, invalidRuleIds };
+  if (continuations.size > 0) {
+    let contiguous = true;
+    for (let idx = 0; idx < continuations.size; idx++) {
+      if (!continuations.has(idx)) {
+        contiguous = false;
+        break;
+      }
+    }
+    if (!contiguous) {
+      pushRule('download_invalid_content_disposition');
+    }
+
+    const orderedKeys = [...continuations.keys()].sort((a, b) => a - b);
+    const firstSection = continuations.get(0);
+    if (firstSection && firstSection.encoded) {
+      let combinedRaw = firstSection.rawVal;
+      if (
+        combinedRaw.length >= 2 &&
+        combinedRaw.startsWith('"') &&
+        combinedRaw.endsWith('"')
+      ) {
+        combinedRaw = combinedRaw.slice(1, -1);
+      }
+      for (const secIdx of orderedKeys) {
+        if (secIdx === 0) continue;
+        const sec = continuations.get(secIdx)!;
+        const segVal = sec.encoded
+          ? sec.rawVal.length >= 2 &&
+            sec.rawVal.startsWith('"') &&
+            sec.rawVal.endsWith('"')
+            ? sec.rawVal.slice(1, -1)
+            : sec.rawVal
+          : unquoteDispositionValue(sec.rawVal);
+        combinedRaw += segVal;
+      }
+      const decoded = decodeRfc5987Value(combinedRaw, pushRule);
+      if (decoded !== null) {
+        extendedFilenames.push(decoded);
+      }
+    } else {
+      let combinedPlain = '';
+      for (const secIdx of orderedKeys) {
+        const sec = continuations.get(secIdx)!;
+        if (sec.encoded) {
+          pushRule('download_invalid_content_disposition');
+        }
+        combinedPlain += unquoteDispositionValue(sec.rawVal);
+      }
+      if (combinedPlain.length > 0) {
+        extendedFilenames.push(combinedPlain);
+      }
+    }
+  }
+
+  return { extendedFilenames, plainFilenames, invalidRuleIds };
 }
 
 function inspectUrlFilenameSegment(rawUrl: string): FilenameInspectionSummary {
@@ -1071,7 +1211,13 @@ export function inspectDownload(
     for (const ruleId of cdParsed.invalidRuleIds) {
       addFinding('invalid_filename', ruleId, 'block');
     }
-    for (const cdName of cdParsed.filenames) {
+    // Prefer RFC 6266 §4.3 filename* / RFC 2231 extended candidates as canonical primary extension,
+    // while inspecting EVERY candidate filename (extended and plain).
+    const orderedCdNames = [
+      ...cdParsed.extendedFilenames,
+      ...cdParsed.plainFilenames,
+    ];
+    for (const cdName of orderedCdNames) {
       const cdSummary = inspectFilenameCandidate(cdName);
       for (const ruleId of cdSummary.invalidRuleIds) {
         addFinding('invalid_filename', ruleId, 'block');
@@ -1160,11 +1306,13 @@ export function inspectDownload(
 
   const isZipDocumentExt =
     extension !== undefined && ZIP_CONTAINER_DOCUMENT_EXTENSIONS.has(extension);
+  const anyZipDocumentExt = candidateExtensions.some((e) =>
+    ZIP_CONTAINER_DOCUMENT_EXTENSIONS.has(e)
+  );
   const isZipDocumentMime =
     normalizedContentType !== undefined &&
     ZIP_CONTAINER_DOCUMENT_MIMES.has(normalizedContentType);
-  const isArchiveExt =
-    extension !== undefined && ARCHIVE_EXTENSIONS.has(extension);
+  const isArchiveExt = candidateExtensions.some((e) => ARCHIVE_EXTENSIONS.has(e));
   const isArchiveMime =
     normalizedContentType !== undefined &&
     ARCHIVE_CONTENT_TYPES.has(normalizedContentType);
@@ -1176,9 +1324,23 @@ export function inspectDownload(
       'block'
     );
   }
+  for (const candExt of candidateExtensions) {
+    const candExpected = EXTENSION_EXPECTED_MAGIC[candExt];
+    if (candExpected && expectedFromMime && candExpected !== expectedFromMime) {
+      addFinding(
+        'content_mismatch',
+        `download_mismatch:${candExpected}_vs_${expectedFromMime}`,
+        'block'
+      );
+    }
+  }
 
   // Flag archive extension + ZIP-document MIME (e.g. `.zip` or `.7z` with DOCX/EPUB Content-Type) or vice-versa.
-  if ((isArchiveExt && isZipDocumentMime) || (isZipDocumentExt && isArchiveMime)) {
+  if (
+    (isArchiveExt && isZipDocumentMime) ||
+    (isArchiveExt && anyZipDocumentExt) ||
+    (isZipDocumentExt && isArchiveMime)
+  ) {
     addFinding(
       'content_mismatch',
       'download_archive_document_mismatch',
@@ -1226,9 +1388,12 @@ export function inspectDownload(
 
   if (isArchiveDetected && !canSuppressArchiveForZipDocument) {
     if (archiveAction !== 'allow') {
+      const archiveExtMatch = candidateExtensions.find((e) =>
+        ARCHIVE_EXTENSIONS.has(e)
+      );
       addFinding(
         'archive_content',
-        `download_archive:${detectedType ?? extension ?? normalizedContentType ?? 'archive'}`,
+        `download_archive:${detectedType ?? archiveExtMatch ?? extension ?? normalizedContentType ?? 'archive'}`,
         archiveAction
       );
     }
@@ -1261,12 +1426,22 @@ export function inspectDownload(
         return clean.startsWith('.') ? clean : `.${clean}`;
       })
     );
-    if (!extension || !allowedExts.has(extension)) {
+    if (candidateExtensions.length === 0) {
       addFinding(
         'extension_not_allowed',
-        `download_extension_not_allowed:${extension ?? 'missing'}`,
+        'download_extension_not_allowed:missing',
         'block'
       );
+    } else {
+      for (const candExt of candidateExtensions) {
+        if (!allowedExts.has(candExt)) {
+          addFinding(
+            'extension_not_allowed',
+            `download_extension_not_allowed:${candExt}`,
+            'block'
+          );
+        }
+      }
     }
   }
 

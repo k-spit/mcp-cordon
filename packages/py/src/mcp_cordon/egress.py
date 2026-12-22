@@ -80,6 +80,8 @@ _CONTROL_OR_LINE_BREAK_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PRINTABLE_ASCII_ONLY_RE = re.compile(r"\A[\x21-\x7e]+\Z")
 _MALFORMED_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
 _PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+_MULTI_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2}){2,}")
+_ASCII_PERCENT_RE = re.compile(r"%([0-7][0-9a-fA-F])")
 _SMUGGLED_CONTROL_PERCENT_RE = re.compile(
     r"%(?:25)*(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF]|c[01]|c2%(?:25)*[89][0-9a-fA-F]|e2%(?:25)*80%(?:25)*a[89])",
     re.IGNORECASE,
@@ -91,7 +93,7 @@ _PORT_DIGITS_RE = re.compile(r"\A[1-9][0-9]{0,4}\Z")
 _HTTP_HEADER_NAME_RE = re.compile(r"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _HTTP_HEADER_VALUE_RE = re.compile(r"\A[\x20-\x7e]*\Z")
 _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
-    {"authorization", "proxy-authorization", "cookie"}
+    {"authorization", "proxy-authorization", "cookie", "host"}
 )
 _PUNYCODE_DISALLOWED_CHAR_RE = re.compile(
     r"[\x00-\x20\x7f-\x9f\u2028\u2029/\\@:?#%[\].\u3002\uff0e\uff61]"
@@ -846,7 +848,7 @@ def _decode_punycode_label(encoded: str) -> str | None:
     return "".join(chr(cp) for cp in output)
 
 
-def _decode_percent_runs_strict_utf8(text: str) -> str | None:
+def _decode_percent_runs_strict_utf8(text: str, *, multi_pass: bool = False) -> str | None:
     failed = False
 
     def _repl(match: re.Match[str]) -> str:
@@ -861,8 +863,15 @@ def _decode_percent_runs_strict_utf8(text: str) -> str | None:
             failed = True
             return run
 
-    decoded = _PERCENT_RUN_RE.sub(_repl, text)
-    return None if failed else decoded
+    pattern = _MULTI_PERCENT_RUN_RE if multi_pass else _PERCENT_RUN_RE
+    decoded = pattern.sub(_repl, text)
+    if failed:
+        return None
+    if multi_pass:
+        # On pass >= 2 (after `%25` decoded to literal `%`), decode single ASCII escapes
+        # while avoiding false positives on literal `%` + word like `?q=100%25facade`.
+        decoded = _ASCII_PERCENT_RE.sub(lambda m: chr(int(m.group(1), 16)), decoded)
+    return decoded
 
 
 def _has_smuggled_or_invalid_percent_encoding(text: str) -> bool:
@@ -874,8 +883,8 @@ def _has_smuggled_or_invalid_percent_encoding(text: str) -> bool:
         return False
 
     current = text
-    for _ in range(5):
-        decoded = _decode_percent_runs_strict_utf8(current)
+    for pass_idx in range(5):
+        decoded = _decode_percent_runs_strict_utf8(current, multi_pass=pass_idx > 0)
         if decoded is None:
             return True
         if _CONTROL_OR_LINE_BREAK_RE.search(decoded) is not None:
@@ -1958,9 +1967,9 @@ def sanitize_redirect_headers(
     to_url: str,
     headers: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Strip Authorization, Proxy-Authorization, and Cookie on any cross-origin redirect.
+    """Strip Authorization, Proxy-Authorization, Cookie, and Host on any cross-origin redirect.
 
-    Preserves sensitive headers on same-origin redirects and fails closed (strips) on invalid URLs.
+    Preserves headers on same-origin redirects and fails closed (strips) on invalid URLs.
     """
     from_origin = _parse_url_origin(from_url)
     to_origin = _parse_url_origin(to_url)
