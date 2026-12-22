@@ -8,11 +8,13 @@ import datetime
 import decimal
 import errno
 import functools
+import math
 import os
 import posixpath
 import re
 import stat
 import types
+import unicodedata
 import uuid
 from collections import deque
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ PathDenyReason = Literal[
     "invalid_uri",
     "max_depth_exceeded",
     "unresolvable_path",
+    "path_too_long",
 ]
 
 DEFAULT_DENY_GLOBS: tuple[str, ...] = (
@@ -89,6 +92,7 @@ _PATH_KEY_SUFFIX_RE = re.compile(
 _MAX_SYMLINK_DEPTH = 40
 DEFAULT_MAX_INSPECT_DEPTH = 64
 _MAX_URI_DECODE_PASSES = 5
+DEFAULT_MAX_PATH_LENGTH = 4096
 
 _ASCII_TRIM_RE = re.compile(r"^[\x01-\x20]+|[\x01-\x20]+$")
 _URL_TAB_NEWLINE_RE = re.compile(r"[\t\r\n]")
@@ -97,12 +101,18 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _NON_FILE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
 _HIERARCHICAL_NON_FILE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+://")
 _FILE_SCHEME_RE = re.compile(r"^file:", re.IGNORECASE)
-_ENCODED_NULL_RE = re.compile(r"%00", re.IGNORECASE)
-_ENCODED_SLASH_RE = re.compile(r"%2f|%5c", re.IGNORECASE)
+_ENCODED_NULL_RE = re.compile(r"%(?:25)*00", re.IGNORECASE)
+_ENCODED_SLASH_RE = re.compile(r"%2f|%5c|%(?:25)+(?:2f|5c|2e|00)", re.IGNORECASE)
 _ENCODED_TRAVERSAL_RE = re.compile(
-    r"%(?:25)*(?:2e%(?:25)*2e|2f|5c|00)", re.IGNORECASE
+    r"%(?:25)*(?:2e%(?:25)*2e|2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\.", re.IGNORECASE
 )
 _PERCENT_ESCAPE_INVALID_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_IIS_UNICODE_ESCAPE_RE = re.compile(r"%(?:25)*u[0-9a-fA-F]{4}", re.IGNORECASE)
+_DOUBLE_PERCENT_SMUGGLE_RE = re.compile(r"%%[0-9a-fA-F]{2}")
+_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+_OVERLONG_HINT_RE = re.compile(r"%(?:25)*(?:c0|c1|e0%(?:25)*80)", re.IGNORECASE)
+_UNICODE_DANGEROUS_NORMALIZED_RE = re.compile(r"[/\\.<>\x00-\x1f\x7f]")
+_UNICODE_EXTRA_LOOKALIKE_RE = re.compile(r"[\u3002\uff61\u2215\u2216\u29f5]")
 _TRAVERSAL_PATTERN_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _ENCODED_TRAVERSAL_PATTERN_RE = re.compile(
     r"(?:^|[\\/]|%(?:25)*2f|%(?:25)*5c)%(?:25)*2e%(?:25)*2e(?:[\\/]|%(?:25)*2f|%(?:25)*5c|$)",
@@ -132,6 +142,7 @@ class PathPolicyOptions:
     exclude_projects: Sequence[str] | None = None
     base_dir: str | None = None
     max_depth: int = DEFAULT_MAX_INSPECT_DEPTH
+    max_path_length: int | float = DEFAULT_MAX_PATH_LENGTH
 
 
 @dataclass(frozen=True)
@@ -159,6 +170,7 @@ def coerce_path_policy_options(
     exclude_projects: Sequence[str] | None = None,
     base_dir: str | None = None,
     max_depth: int | None = None,
+    max_path_length: int | float | None = None,
 ) -> PathPolicyOptions:
     """Normalize PathPolicyOptions from a dataclass, dict (snake/camelCase), or kwargs."""
     if isinstance(options, PathPolicyOptions):
@@ -177,6 +189,15 @@ def coerce_path_policy_options(
         raw_depth = options.get(
             "max_depth", options.get("maxDepth", DEFAULT_MAX_INSPECT_DEPTH)
         )
+        raw_max_len = options.get(
+            "max_path_length", options.get("maxPathLength", DEFAULT_MAX_PATH_LENGTH)
+        )
+        eff_max_len: int | float = (
+            -1
+            if isinstance(raw_max_len, bool)
+            or not isinstance(raw_max_len, (int, float))
+            else raw_max_len
+        )
         base = PathPolicyOptions(
             allow_roots=tuple(raw_allow) if raw_allow is not None else None,
             deny_globs=tuple(raw_deny) if raw_deny is not None else None,
@@ -185,6 +206,7 @@ def coerce_path_policy_options(
             exclude_projects=tuple(raw_excl) if raw_excl is not None else None,
             base_dir=str(raw_base_dir) if raw_base_dir is not None else None,
             max_depth=int(raw_depth),
+            max_path_length=eff_max_len,
         )
     elif options is None:
         base = PathPolicyOptions()
@@ -209,6 +231,9 @@ def coerce_path_policy_options(
         ),
         base_dir=base_dir if base_dir is not None else base.base_dir,
         max_depth=max_depth if max_depth is not None else base.max_depth,
+        max_path_length=(
+            max_path_length if max_path_length is not None else base.max_path_length
+        ),
     )
 
 
@@ -241,6 +266,67 @@ def _decode_uri_component_strict(text: str) -> str:
     if _PERCENT_ESCAPE_INVALID_RE.search(text) is not None:
         raise ValueError("Malformed percent-encoding in URI")
     return unquote(text, encoding="utf-8", errors="strict")
+
+
+def _decode_percent_runs_strict_utf8(text: str) -> str | None:
+    failed = False
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal failed
+        if failed:
+            return match.group(0)
+        run = match.group(0)
+        raw_bytes = bytes(int(run[j + 1 : j + 3], 16) for j in range(0, len(run), 3))
+        try:
+            return raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            failed = True
+            return run
+
+    decoded = _PERCENT_RUN_RE.sub(_repl, text)
+    return None if failed else decoded
+
+
+def _has_invalid_path_percent_encoding(text: str) -> bool:
+    if "%" not in text:
+        return False
+    if (
+        _IIS_UNICODE_ESCAPE_RE.search(text) is not None
+        or _DOUBLE_PERCENT_SMUGGLE_RE.search(text) is not None
+    ):
+        return True
+    current = text
+    for _ in range(_MAX_URI_DECODE_PASSES):
+        decoded = _decode_percent_runs_strict_utf8(current)
+        if decoded is None:
+            return True
+        if (
+            "\x00" in decoded
+            or _IIS_UNICODE_ESCAPE_RE.search(decoded) is not None
+            or _DOUBLE_PERCENT_SMUGGLE_RE.search(decoded) is not None
+        ):
+            return True
+        if decoded == current:
+            break
+        current = decoded
+    return False
+
+
+def _has_unicode_compatibility_spoof(text: str) -> bool:
+    if _UNICODE_EXTRA_LOOKALIKE_RE.search(text) is not None:
+        return True
+    for ch in text:
+        if ord(ch) < 0x80:
+            continue
+        nfkc = unicodedata.normalize("NFKC", ch)
+        nfkd = unicodedata.normalize("NFKD", ch)
+        if nfkc != ch or nfkd != ch:
+            if (
+                _UNICODE_DANGEROUS_NORMALIZED_RE.search(nfkc) is not None
+                or _UNICODE_DANGEROUS_NORMALIZED_RE.search(nfkd) is not None
+            ):
+                return True
+    return False
 
 
 _FULL_MATCH_RE = re.compile(r"\A.*\Z", re.DOTALL)
@@ -740,6 +826,7 @@ def check_path(
     exclude_projects: Sequence[str] | None = None,
     base_dir: str | None = None,
     max_depth: int | None = None,
+    max_path_length: int | float | None = None,
 ) -> PathCheckResult:
     """Evaluate a path or file:/non-file URI against confinement, deny globs, and excluded projects."""
     if "\x00" in input_path or _ENCODED_NULL_RE.search(input_path) is not None:
@@ -758,7 +845,22 @@ def check_path(
         exclude_projects=exclude_projects,
         base_dir=base_dir,
         max_depth=max_depth,
+        max_path_length=max_path_length,
     )
+
+    if (
+        isinstance(opts.max_path_length, bool)
+        or not isinstance(opts.max_path_length, (int, float))
+        or not math.isfinite(opts.max_path_length)
+        or opts.max_path_length < 0
+        or len(input_path) > opts.max_path_length
+        or len(unicodedata.normalize("NFKC", input_path)) > opts.max_path_length
+    ):
+        return PathCheckResult(
+            allowed=False,
+            reason="path_too_long",
+            rule_id="path_too_long",
+        )
 
     eff_base_dir = _join_base_dir_unnormalized(opts.base_dir)
     excl_projects = tuple(opts.exclude_projects or ())
@@ -767,6 +869,41 @@ def check_path(
         eff_deny_globs.extend(DEFAULT_DENY_GLOBS)
     if opts.deny_globs:
         eff_deny_globs.extend(opts.deny_globs)
+
+    if _has_invalid_path_percent_encoding(input_path):
+        return PathCheckResult(
+            allowed=False,
+            reason="invalid_uri",
+            rule_id="path_invalid_encoding",
+        )
+
+    if _has_unicode_compatibility_spoof(input_path):
+        nfkc = unicodedata.normalize("NFKC", input_path)
+        if "\x00" in nfkc:
+            return PathCheckResult(
+                allowed=False,
+                reason="null_byte",
+                rule_id="path_null_byte",
+            )
+        nfkc_proj = _matches_excluded_project(nfkc, excl_projects)
+        if nfkc_proj is not None:
+            return PathCheckResult(
+                allowed=False,
+                reason="excluded_project",
+                rule_id=f"excluded_project:{nfkc_proj}",
+            )
+        nfkc_glob = _matches_any_glob(nfkc, eff_deny_globs, opts.case_sensitive_globs)
+        if nfkc_glob is not None:
+            return PathCheckResult(
+                allowed=False,
+                reason="denied_glob",
+                rule_id=f"denied_glob:{nfkc_glob}",
+            )
+        return PathCheckResult(
+            allowed=False,
+            reason="invalid_uri",
+            rule_id="path_unicode_compatibility",
+        )
 
     trimmed_input = _trim_ascii_whitespace_and_controls(input_path)
 
@@ -849,6 +986,29 @@ def check_path(
                     reason="null_byte",
                     rule_id="path_null_byte",
                 )
+            if _has_unicode_compatibility_spoof(candidate):
+                nfkc_cand = unicodedata.normalize("NFKC", candidate)
+                matched_proj = _matches_excluded_project(nfkc_cand, excl_projects)
+                if matched_proj is not None:
+                    return PathCheckResult(
+                        allowed=False,
+                        reason="excluded_project",
+                        rule_id=f"excluded_project:{matched_proj}",
+                    )
+                matched_glob = _matches_any_glob(
+                    nfkc_cand, eff_deny_globs, opts.case_sensitive_globs
+                )
+                if matched_glob is not None:
+                    return PathCheckResult(
+                        allowed=False,
+                        reason="denied_glob",
+                        rule_id=f"denied_glob:{matched_glob}",
+                    )
+                return PathCheckResult(
+                    allowed=False,
+                    reason="invalid_uri",
+                    rule_id="path_unicode_compatibility",
+                )
             matched_proj = _matches_excluded_project(candidate, excl_projects)
             if matched_proj is not None:
                 return PathCheckResult(
@@ -898,11 +1058,40 @@ def check_path(
             reason="null_byte",
             rule_id="path_null_byte",
         )
+    if _has_invalid_path_percent_encoding(raw_fs_path):
+        return PathCheckResult(
+            allowed=False,
+            reason="invalid_uri",
+            rule_id="path_invalid_encoding",
+        )
+    if _has_unicode_compatibility_spoof(raw_fs_path):
+        nfkc_fs = unicodedata.normalize("NFKC", raw_fs_path)
+        matched_proj = _matches_excluded_project(nfkc_fs, excl_projects)
+        if matched_proj is not None:
+            return PathCheckResult(
+                allowed=False,
+                reason="excluded_project",
+                rule_id=f"excluded_project:{matched_proj}",
+            )
+        matched_glob = _matches_any_glob(
+            nfkc_fs, eff_deny_globs, opts.case_sensitive_globs
+        )
+        if matched_glob is not None:
+            return PathCheckResult(
+                allowed=False,
+                reason="denied_glob",
+                rule_id=f"denied_glob:{matched_glob}",
+            )
+        return PathCheckResult(
+            allowed=False,
+            reason="invalid_uri",
+            rule_id="path_unicode_compatibility",
+        )
 
-    # 3b. Single- or multi-encoded traversal/separator detection on non-URI paths
-    if uri_kind == "not_file_uri" and _ENCODED_TRAVERSAL_RE.search(raw_fs_path) is not None:
+    # 3b. Single- or multi-encoded traversal/separator detection (NEVER skipped for file: URIs)
+    if _ENCODED_TRAVERSAL_RE.search(raw_fs_path) is not None:
         try:
-            decoded_raw = _decode_uri_repeatedly(raw_fs_path)
+            decoded_raw = _decode_uri_repeatedly(raw_fs_path, require_stable=True)
         except (ValueError, UnicodeDecodeError):
             return PathCheckResult(
                 allowed=False,
@@ -919,6 +1108,24 @@ def check_path(
             decoded_check = check_path(decoded_raw, opts)
             if not decoded_check.allowed:
                 return decoded_check
+            posix_decoded = _to_posix_path(decoded_raw)
+            if posix_decoded != decoded_raw:
+                posix_check = check_path(posix_decoded, opts)
+                if not posix_check.allowed:
+                    return posix_check
+        return PathCheckResult(
+            allowed=False,
+            reason="invalid_uri",
+            rule_id="path_encoded_traversal",
+        )
+
+    # 3c. On POSIX, also inspect backslash-normalized form to prevent `..\outside\secret.txt` traversal.
+    if os.name != "nt" and "\\" in raw_fs_path:
+        posix_candidate = _to_posix_path(raw_fs_path)
+        if posix_candidate != raw_fs_path:
+            posix_check = check_path(posix_candidate, opts)
+            if not posix_check.allowed:
+                return posix_check
 
     # 4. Symlink-safe resolution
     normalized_lexical = (
@@ -1017,14 +1224,23 @@ def check_path(
 def _has_path_traversal_pattern(value: str) -> bool:
     trimmed = _trim_ascii_whitespace_and_controls(value)
     stripped = _strip_url_tab_and_newlines(trimmed)
-    return (
+    if (
         value == ".."
         or _TRAVERSAL_PATTERN_RE.search(value) is not None
         or _ENCODED_TRAVERSAL_PATTERN_RE.search(value) is not None
+        or _IIS_UNICODE_ESCAPE_RE.search(value) is not None
+        or _DOUBLE_PERCENT_SMUGGLE_RE.search(value) is not None
+        or _OVERLONG_HINT_RE.search(value) is not None
         or "\x00" in value
         or _MULTI_ENCODED_NULL_RE.search(value) is not None
         or _FILE_SCHEME_RE.match(stripped) is not None
-    )
+    ):
+        return True
+    if _has_unicode_compatibility_spoof(value):
+        nfkc = unicodedata.normalize("NFKC", value)
+        if _TRAVERSAL_PATTERN_RE.search(nfkc) is not None or "/" in nfkc or "\\" in nfkc:
+            return True
+    return False
 
 
 def _get_instance_dict(node: Any) -> dict[str, Any] | None:
@@ -1148,6 +1364,7 @@ def inspect_value_paths(
     exclude_projects: Sequence[str] | None = None,
     base_dir: str | None = None,
     max_depth: int | None = None,
+    max_path_length: int | float | None = None,
 ) -> list[PathViolationFinding]:
     """Recursively inspect tool arguments for path policy violations."""
     opts = coerce_path_policy_options(
@@ -1159,6 +1376,7 @@ def inspect_value_paths(
         exclude_projects=exclude_projects,
         base_dir=base_dir,
         max_depth=max_depth,
+        max_path_length=max_path_length,
     )
 
     findings: list[PathViolationFinding] = []

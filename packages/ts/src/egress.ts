@@ -91,6 +91,8 @@ export interface OutboundUrlPolicy {
   maxRedirects?: number;
   /** Allow redirects from `https:` to `http:` when `http:` is in `allowedProtocols`. Defaults to `false`. */
   allowHttpsDowngrade?: boolean;
+  /** Maximum URL length (checked both raw and post-NFKC). Defaults to `8192`. */
+  maxUrlLength?: number;
 }
 
 export interface OutboundUrlCheckResult {
@@ -105,11 +107,19 @@ export interface OutboundUrlCheckResult {
   canonicalIp?: string;
   blockedIp?: string;
   ssrfCategory?: IpBlockCategory;
+  /** Canonical IP addresses validated for this host (for IP-pinned socket connections). */
+  validatedIps?: readonly string[];
+}
+
+export interface ResolvedAddressCheckOptions {
+  /** Optional CNAME chain targets resolved for the hostname (validated against SSRF & blockedHosts). */
+  cnameChain?: readonly string[];
 }
 
 export interface RedirectHopInput {
   location: string;
   resolvedIps?: readonly string[];
+  cnameChain?: readonly string[];
 }
 
 export interface RedirectHopCheckOptions {
@@ -117,8 +127,17 @@ export interface RedirectHopCheckOptions {
   hopIndex?: number;
   /** Optional resolved IPs for the redirect target host (for DNS-rebinding defense). */
   resolvedIps?: readonly string[];
+  /** Optional CNAME chain for the redirect target host. */
+  cnameChain?: readonly string[];
   /** Previously visited normalized URLs to detect redirect loops. */
   visitedUrls?: ReadonlySet<string>;
+}
+
+export interface RedirectChainCheckOptions {
+  /** Optional DNS-resolved IPs for the initial URL. */
+  initialResolvedIps?: readonly string[];
+  /** Optional CNAME chain for the initial URL. */
+  initialCnameChain?: readonly string[];
 }
 
 export interface RedirectChainCheckResult {
@@ -128,10 +147,19 @@ export interface RedirectChainCheckResult {
   blockedAtHop?: number;
   reason?: OutboundUrlDenyReason;
   ruleId?: string;
+  initialValidatedIps?: readonly string[];
+}
+
+export interface HttpHeaderValidationResult {
+  valid: boolean;
+  reason?: 'invalid_header_name' | 'invalid_header_value';
+  ruleId?: string;
+  headerName?: string;
 }
 
 export const DEFAULT_ALLOWED_PROTOCOLS: readonly string[] = ['https:'];
 export const DEFAULT_MAX_REDIRECTS = 5;
+export const DEFAULT_MAX_URL_LENGTH = 8192;
 
 const PROTOCOL_DEFAULT_PORTS: Readonly<Record<string, number>> = {
   'https:': 443,
@@ -169,13 +197,264 @@ const IPV4_MAPPED_PREFIX = 0xffffn << 32n;
 const IPV4_MAPPED_MASK = IPV6_MAX ^ IPV4_MAX;
 
 const ASCII_WHITESPACE_OR_CONTROL_RE = /[\x00-\x20\x7f-\x9f\u2028\u2029]/;
+const CONTROL_OR_LINE_BREAK_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const PRINTABLE_ASCII_ONLY_RE = /^[\x21-\x7e]+$/;
 const MALFORMED_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
-const SMUGGLED_CONTROL_PERCENT_RE = /%(?:25)*(?:00|0[aAdD])/i;
+const PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2})+/g;
+const SMUGGLED_CONTROL_PERCENT_RE =
+  /%(?:25)*(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF]|c[01]|c2%(?:25)*[89][0-9a-fA-F]|e2%(?:25)*80%(?:25)*a[89])/i;
 const URL_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV6_GROUP_RE = /^[0-9a-fA-F]{1,4}$/;
-const PORT_DIGITS_RE = /^[0-9]{1,5}$/;
+const PORT_DIGITS_RE = /^[1-9][0-9]{0,4}$/;
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_HEADER_VALUE_RE = /^[\x20-\x7e]*$/;
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+]);
+const PUNYCODE_DISALLOWED_CHAR_RE = /[\x00-\x20\x7f-\x9f\u2028\u2029\/\\@:?#%[\].\u3002\uff0e\uff61]/;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+const PUNY_BASE = 36;
+const PUNY_TMIN = 1;
+const PUNY_TMAX = 26;
+const PUNY_SKEW = 38;
+const PUNY_DAMP = 700;
+const PUNY_INITIAL_BIAS = 72;
+const PUNY_INITIAL_N = 128;
+const PUNY_MAX_INT = 0x7fffffff;
+const UNICODE_MAX_CP = 0x10ffff;
+
+function punycodeAdapt(delta: number, numPoints: number, firstTime: boolean): number {
+  let d = firstTime ? Math.floor(delta / PUNY_DAMP) : delta >> 1;
+  d += Math.floor(d / numPoints);
+  let k = 0;
+  const threshold = ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) >> 1;
+  while (d > threshold) {
+    d = Math.floor(d / (PUNY_BASE - PUNY_TMIN));
+    k += PUNY_BASE;
+  }
+  return k + Math.floor(((PUNY_BASE - PUNY_TMIN + 1) * d) / (d + PUNY_SKEW));
+}
+
+function punycodeDigitToValue(code: number): number {
+  if (code >= 0x61 && code <= 0x7a) return code - 0x61; // a-z -> 0..25
+  if (code >= 0x30 && code <= 0x39) return code - 0x30 + 26; // 0-9 -> 26..35
+  return -1;
+}
+
+function punycodeValueToDigit(digit: number): string {
+  return digit < 26
+    ? String.fromCharCode(0x61 + digit)
+    : String.fromCharCode(0x30 + (digit - 26));
+}
+
+function encodePunycodeCodePoints(codePoints: readonly number[]): string | null {
+  const output: string[] = [];
+  for (const cp of codePoints) {
+    if (cp < 0x80) {
+      output.push(String.fromCharCode(cp));
+    }
+  }
+  const basicLength = output.length;
+  let handled = basicLength;
+  if (basicLength > 0) {
+    output.push('-');
+  }
+  let n = PUNY_INITIAL_N;
+  let delta = 0;
+  let bias = PUNY_INITIAL_BIAS;
+
+  while (handled < codePoints.length) {
+    let m = UNICODE_MAX_CP + 1;
+    for (const cp of codePoints) {
+      if (cp >= n && cp < m) {
+        m = cp;
+      }
+    }
+    if (m - n > Math.floor((PUNY_MAX_INT - delta) / (handled + 1))) {
+      return null;
+    }
+    delta += (m - n) * (handled + 1);
+    n = m;
+
+    for (const cp of codePoints) {
+      if (cp < n) {
+        delta++;
+        if (delta > PUNY_MAX_INT) return null;
+      } else if (cp === n) {
+        let q = delta;
+        for (let k = PUNY_BASE; ; k += PUNY_BASE) {
+          const t =
+            k <= bias
+              ? PUNY_TMIN
+              : k >= bias + PUNY_TMAX
+                ? PUNY_TMAX
+                : k - bias;
+          if (q < t) break;
+          output.push(punycodeValueToDigit(t + ((q - t) % (PUNY_BASE - t))));
+          q = Math.floor((q - t) / (PUNY_BASE - t));
+        }
+        output.push(punycodeValueToDigit(q));
+        bias = punycodeAdapt(delta, handled + 1, handled === basicLength);
+        delta = 0;
+        handled++;
+      }
+    }
+    delta++;
+    n++;
+  }
+  return output.join('');
+}
+
+/**
+ * Strictly decodes an RFC 3492 punycode payload (the part after `xn--`).
+ * Verifies overflow safety, valid Unicode scalar values, at least one non-ASCII code point,
+ * and canonical round-trip equivalence.
+ */
+function decodePunycodeLabel(encoded: string): string | null {
+  if (!encoded || encoded.length > 59) return null;
+  const output: number[] = [];
+  const delim = encoded.lastIndexOf('-');
+  let pos = 0;
+  if (delim === 0) {
+    // Leading hyphen with zero basic code points is non-canonical in RFC 3492.
+    return null;
+  }
+  if (delim > 0) {
+    for (let j = 0; j < delim; j++) {
+      const cp = encoded.charCodeAt(j);
+      if (cp >= 0x80) return null;
+      output.push(cp);
+    }
+    pos = delim + 1;
+    if (pos >= encoded.length) {
+      // Trailing delimiter with no non-ASCII deltas is invalid for an A-label.
+      return null;
+    }
+  }
+
+  let n = PUNY_INITIAL_N;
+  let i = 0;
+  let bias = PUNY_INITIAL_BIAS;
+  let nonAsciiCount = 0;
+
+  while (pos < encoded.length) {
+    const oldi = i;
+    let w = 1;
+    for (let k = PUNY_BASE; ; k += PUNY_BASE) {
+      if (pos >= encoded.length) return null;
+      const digit = punycodeDigitToValue(encoded.charCodeAt(pos++));
+      if (digit < 0) return null;
+      if (digit > Math.floor((PUNY_MAX_INT - i) / w)) return null;
+      i += digit * w;
+      const t =
+        k <= bias
+          ? PUNY_TMIN
+          : k >= bias + PUNY_TMAX
+            ? PUNY_TMAX
+            : k - bias;
+      if (digit < t) break;
+      if (w > Math.floor(PUNY_MAX_INT / (PUNY_BASE - t))) return null;
+      w *= PUNY_BASE - t;
+    }
+
+    const outLen = output.length + 1;
+    bias = punycodeAdapt(i - oldi, outLen, oldi === 0);
+    const nDelta = Math.floor(i / outLen);
+    if (nDelta > UNICODE_MAX_CP - n) return null;
+    n += nDelta;
+    i %= outLen;
+
+    // Reject ASCII values encoded via delta, surrogates, and out-of-range code points.
+    if (n < 0x80 || (n >= 0xd800 && n <= 0xdfff) || n > UNICODE_MAX_CP) {
+      return null;
+    }
+    output.splice(i, 0, n);
+    nonAsciiCount++;
+    i++;
+    if (output.length > 63) return null;
+  }
+
+  if (nonAsciiCount === 0) return null;
+
+  // Enforce canonical RFC 3492 round-trip encoding.
+  const reencoded = encodePunycodeCodePoints(output);
+  if (reencoded !== encoded) {
+    return null;
+  }
+
+  return String.fromCodePoint(...output);
+}
+
+function decodePercentRunsStrictUtf8(input: string): string | null {
+  let failed = false;
+  const decoded = input.replace(PERCENT_RUN_RE, (run) => {
+    if (failed) return run;
+    const byteLen = run.length / 3;
+    const bytes = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) {
+      bytes[i] = parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+    }
+    try {
+      return UTF8_FATAL_DECODER.decode(bytes);
+    } catch {
+      failed = true;
+      return run;
+    }
+  });
+  return failed ? null : decoded;
+}
+
+function hasSmuggledOrInvalidPercentEncoding(input: string): boolean {
+  if (MALFORMED_PERCENT_RE.test(input)) {
+    return true;
+  }
+  if (SMUGGLED_CONTROL_PERCENT_RE.test(input)) {
+    return true;
+  }
+  if (!input.includes('%')) {
+    return false;
+  }
+
+  let current = input;
+  for (let pass = 0; pass < 5; pass++) {
+    const decoded = decodePercentRunsStrictUtf8(current);
+    if (decoded === null) {
+      return true;
+    }
+    if (CONTROL_OR_LINE_BREAK_RE.test(decoded)) {
+      return true;
+    }
+    if (decoded === current) {
+      break;
+    }
+    current = decoded;
+  }
+  return false;
+}
+
+function validateUrlLength(
+  rawUrl: string,
+  maxUrlLength: number
+): { ok: true } | { ok: false; ruleId: string } {
+  if (
+    typeof maxUrlLength !== 'number' ||
+    !Number.isFinite(maxUrlLength) ||
+    maxUrlLength < 0
+  ) {
+    return { ok: false, ruleId: 'egress_invalid_max_url_length' };
+  }
+  if (rawUrl.length > maxUrlLength) {
+    return { ok: false, ruleId: 'egress_url_too_long' };
+  }
+  if (rawUrl.normalize('NFKC').length > maxUrlLength) {
+    return { ok: false, ruleId: 'egress_url_too_long' };
+  }
+  return { ok: true };
+}
 
 function formatIpv4(val: bigint): string {
   const a = Number((val >> 24n) & 0xffn);
@@ -696,6 +975,119 @@ function isValidDnsHostname(hostLower: string): boolean {
   return labels.every((label) => DNS_LABEL_RE.test(label));
 }
 
+function validatePunycodeHostname(
+  hostLower: string,
+  policy: OutboundUrlPolicy
+): { ok: true } | { ok: false; reason: OutboundUrlDenyReason; ruleId: string } {
+  const labels = hostLower.split('.');
+  let hasPunycode = false;
+  const decodedLabels: string[] = [];
+
+  for (const label of labels) {
+    if (label.startsWith('xn--')) {
+      hasPunycode = true;
+      const decoded = decodePunycodeLabel(label.slice(4));
+      if (decoded === null) {
+        return {
+          ok: false,
+          reason: 'invalid_host',
+          ruleId: 'egress_invalid_punycode',
+        };
+      }
+      const nfkc = decoded.normalize('NFKC');
+      const nfkd = decoded.normalize('NFKD');
+      if (
+        PUNYCODE_DISALLOWED_CHAR_RE.test(decoded) ||
+        PUNYCODE_DISALLOWED_CHAR_RE.test(nfkc) ||
+        PUNYCODE_DISALLOWED_CHAR_RE.test(nfkd) ||
+        nfkc.length > 63
+      ) {
+        return {
+          ok: false,
+          reason: 'invalid_host',
+          ruleId: 'egress_punycode_disallowed_char',
+        };
+      }
+      decodedLabels.push(nfkc.toLowerCase());
+    } else {
+      decodedLabels.push(label);
+    }
+  }
+
+  if (!hasPunycode) {
+    return { ok: true };
+  }
+
+  const decodedHost = decodedLabels.join('.');
+  const asIp = parseIpAddress(decodedHost);
+  if (asIp) {
+    const ipCheck = checkIpAddress(decodedHost, {
+      allowPrivateNetworks: policy.allowPrivateNetworks,
+      blockedCidrs: policy.blockedCidrs,
+    });
+    if (!ipCheck.allowed) {
+      return {
+        ok: false,
+        reason: 'ssrf_blocked',
+        ruleId: ipCheck.ruleId ?? 'egress_ssrf_blocked',
+      };
+    }
+    return {
+      ok: false,
+      reason: 'invalid_host',
+      ruleId: 'egress_punycode_ip_literal',
+    };
+  }
+  if (looksLikeMalformedIpv4(decodedHost)) {
+    return {
+      ok: false,
+      reason: 'invalid_host',
+      ruleId: 'egress_punycode_ip_literal',
+    };
+  }
+  if (!policy.allowPrivateNetworks) {
+    const blockedName = isDefaultBlockedHostname(decodedHost);
+    if (blockedName) {
+      return {
+        ok: false,
+        reason: 'ssrf_blocked',
+        ruleId: `egress_ssrf_hostname:${blockedName}`,
+      };
+    }
+  }
+  if (policy.blockedHosts && policy.blockedHosts.length > 0) {
+    for (const pattern of policy.blockedHosts) {
+      if (hostMatchesPattern(decodedHost, pattern)) {
+        return {
+          ok: false,
+          reason: 'host_blocked',
+          ruleId: `egress_host_blocked:${pattern}`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function canonicalizeUrlRest(rest: string): string {
+  if (rest === '') {
+    return '/';
+  }
+  let pathEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i]!;
+    if (ch === '?' || ch === '#') {
+      pathEnd = i;
+      break;
+    }
+  }
+  const rawPath = rest.slice(0, pathEnd);
+  const suffix = rest.slice(pathEnd);
+  const canonicalPath =
+    rawPath === '' ? '/' : resolveRelativePath('/', rawPath);
+  return `${canonicalPath}${suffix}`;
+}
+
 function formatNormalizedUrl(
   protocol: string,
   normalizedHost: string,
@@ -706,7 +1098,7 @@ function formatNormalizedUrl(
   const hostPart = isIpv6 ? `[${normalizedHost}]` : normalizedHost;
   const defaultPort = PROTOCOL_DEFAULT_PORTS[protocol];
   const portPart = defaultPort === port ? '' : `:${port}`;
-  const pathPart = rest === '' ? '/' : rest.startsWith('/') ? rest : `/${rest}`;
+  const pathPart = canonicalizeUrlRest(rest);
   return `${protocol}//${hostPart}${portPart}${pathPart}`;
 }
 
@@ -726,6 +1118,17 @@ export function checkOutboundUrl(
     };
   }
 
+  // 0. Enforce URL length bounds (raw and post-NFKC) before parsing.
+  const maxUrlLength = policy.maxUrlLength ?? DEFAULT_MAX_URL_LENGTH;
+  const lengthCheck = validateUrlLength(rawUrl, maxUrlLength);
+  if (!lengthCheck.ok) {
+    return {
+      allowed: false,
+      reason: 'invalid_url',
+      ruleId: lengthCheck.ruleId,
+    };
+  }
+
   // 1. Reject raw whitespace, ASCII control chars, and backslashes before any URL parsing.
   if (ASCII_WHITESPACE_OR_CONTROL_RE.test(rawUrl) || rawUrl.includes('\\')) {
     return {
@@ -735,15 +1138,8 @@ export function checkOutboundUrl(
     };
   }
 
-  // 2. Reject malformed percent escapes and encoded null/CRLF smuggling.
-  if (MALFORMED_PERCENT_RE.test(rawUrl)) {
-    return {
-      allowed: false,
-      reason: 'encoding_smuggling',
-      ruleId: 'egress_encoding_smuggling',
-    };
-  }
-  if (SMUGGLED_CONTROL_PERCENT_RE.test(rawUrl)) {
+  // 2. Reject malformed/overlong UTF-8 percent escapes and encoded control/line-break smuggling.
+  if (hasSmuggledOrInvalidPercentEncoding(rawUrl)) {
     return {
       allowed: false,
       reason: 'encoding_smuggling',
@@ -809,6 +1205,16 @@ export function checkOutboundUrl(
       allowed: false,
       reason: 'invalid_host',
       ruleId: 'egress_non_ascii_host',
+      protocol,
+    };
+  }
+
+  // Reject non-ASCII chars across the entire URL path/query/fragment (prevents \u010d\u010a, fullwidth, etc.).
+  if (rest.length > 0 && !PRINTABLE_ASCII_ONLY_RE.test(rest)) {
+    return {
+      allowed: false,
+      reason: 'invalid_url',
+      ruleId: 'egress_non_ascii_url',
       protocol,
     };
   }
@@ -1048,6 +1454,17 @@ export function checkOutboundUrl(
           hostname: hostLower,
         };
       }
+      const punyCheck = validatePunycodeHostname(hostLower, policy);
+      if (!punyCheck.ok) {
+        return {
+          allowed: false,
+          reason: punyCheck.reason,
+          ruleId: punyCheck.ruleId,
+          protocol,
+          hostname: hostLower,
+          port: effectivePort,
+        };
+      }
       normalizedHost = hostLower;
     }
   }
@@ -1143,23 +1560,167 @@ export function checkOutboundUrl(
     hostname: normalizedHost,
     port: effectivePort,
     isIpLiteral,
-    ...(canonicalIp !== undefined ? { canonicalIp } : {}),
+    ...(canonicalIp !== undefined
+      ? { canonicalIp, validatedIps: [canonicalIp] }
+      : {}),
   };
+}
+
+function validateCnameChain(
+  cnameChain: readonly string[],
+  policy: OutboundUrlPolicy,
+  urlResult: OutboundUrlCheckResult
+): OutboundUrlCheckResult | null {
+  if (!Array.isArray(cnameChain)) {
+    return {
+      allowed: false,
+      reason: 'invalid_host',
+      ruleId: 'egress_invalid_cname_chain',
+      protocol: urlResult.protocol,
+      hostname: urlResult.hostname,
+      port: urlResult.port,
+    };
+  }
+
+  for (const rawTarget of cnameChain) {
+    if (
+      typeof rawTarget !== 'string' ||
+      rawTarget.length === 0 ||
+      !PRINTABLE_ASCII_ONLY_RE.test(rawTarget)
+    ) {
+      return {
+        allowed: false,
+        reason: 'invalid_host',
+        ruleId: 'egress_invalid_cname',
+        protocol: urlResult.protocol,
+        hostname: urlResult.hostname,
+        port: urlResult.port,
+      };
+    }
+
+    const lower = rawTarget.toLowerCase();
+    // Allow a single trailing FQDN root dot in DNS CNAME records, rejecting double dots.
+    const clean =
+      lower.endsWith('.') && !lower.endsWith('..') ? lower.slice(0, -1) : lower;
+
+    if (!clean) {
+      return {
+        allowed: false,
+        reason: 'invalid_host',
+        ruleId: 'egress_invalid_cname',
+        protocol: urlResult.protocol,
+        hostname: urlResult.hostname,
+        port: urlResult.port,
+      };
+    }
+
+    // Check IP literals in CNAME target (private/blocked CIDR -> ssrf_blocked; public IP -> invalid_host).
+    const parsedIp = parseIpAddress(clean);
+    if (parsedIp) {
+      const ipCheck = checkIpAddress(clean, {
+        allowPrivateNetworks: policy.allowPrivateNetworks,
+        blockedCidrs: policy.blockedCidrs,
+      });
+      if (!ipCheck.allowed) {
+        return {
+          allowed: false,
+          reason: 'ssrf_blocked',
+          ruleId: `egress_cname_${ipCheck.ruleId ?? 'ssrf_blocked'}`,
+          protocol: urlResult.protocol,
+          hostname: urlResult.hostname,
+          port: urlResult.port,
+          blockedIp: parsedIp.canonical,
+          ssrfCategory: ipCheck.category,
+        };
+      }
+      return {
+        allowed: false,
+        reason: 'invalid_host',
+        ruleId: 'egress_cname_ip_literal',
+        protocol: urlResult.protocol,
+        hostname: urlResult.hostname,
+        port: urlResult.port,
+      };
+    }
+
+    if (!policy.allowPrivateNetworks) {
+      const blockedName = isDefaultBlockedHostname(clean);
+      if (blockedName) {
+        return {
+          allowed: false,
+          reason: 'ssrf_blocked',
+          ruleId: `egress_cname_ssrf_hostname:${blockedName}`,
+          protocol: urlResult.protocol,
+          hostname: urlResult.hostname,
+          port: urlResult.port,
+        };
+      }
+    }
+
+    if (looksLikeMalformedIpv4(clean) || !isValidDnsHostname(clean)) {
+      return {
+        allowed: false,
+        reason: 'invalid_host',
+        ruleId: 'egress_invalid_cname',
+        protocol: urlResult.protocol,
+        hostname: urlResult.hostname,
+        port: urlResult.port,
+      };
+    }
+
+    const punyCheck = validatePunycodeHostname(clean, policy);
+    if (!punyCheck.ok) {
+      return {
+        allowed: false,
+        reason: punyCheck.reason,
+        ruleId: `egress_cname_${punyCheck.ruleId}`,
+        protocol: urlResult.protocol,
+        hostname: urlResult.hostname,
+        port: urlResult.port,
+      };
+    }
+
+    if (policy.blockedHosts && policy.blockedHosts.length > 0) {
+      for (const pattern of policy.blockedHosts) {
+        if (hostMatchesPattern(clean, pattern)) {
+          return {
+            allowed: false,
+            reason: 'host_blocked',
+            ruleId: `egress_cname_host_blocked:${pattern}`,
+            protocol: urlResult.protocol,
+            hostname: urlResult.hostname,
+            port: urlResult.port,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
  * Validates an outbound URL together with caller-supplied DNS-resolved IP addresses
- * (preventing DNS-rebinding bypasses without performing real network I/O).
- * Fails closed if the resolved list is empty or if ANY resolved IP is invalid or blocked.
+ * and optional CNAME chain targets (preventing DNS-rebinding & CNAME-cloaking bypasses
+ * without performing real network I/O).
+ * Fails closed if the resolved list is empty or if ANY resolved IP or CNAME target is invalid or blocked.
  */
 export function validateResolvedAddresses(
   rawUrl: string,
   resolvedIps: readonly string[],
-  policy: OutboundUrlPolicy = {}
+  policy: OutboundUrlPolicy = {},
+  options: ResolvedAddressCheckOptions = {}
 ): OutboundUrlCheckResult {
   const urlResult = checkOutboundUrl(rawUrl, policy);
   if (!urlResult.allowed) {
     return urlResult;
+  }
+
+  if (options.cnameChain !== undefined) {
+    const cnameFailure = validateCnameChain(options.cnameChain, policy, urlResult);
+    if (cnameFailure) {
+      return cnameFailure;
+    }
   }
 
   if (!Array.isArray(resolvedIps) || resolvedIps.length === 0) {
@@ -1172,6 +1733,9 @@ export function validateResolvedAddresses(
       port: urlResult.port,
     };
   }
+
+  const validatedIps: string[] = [];
+  const seenIps = new Set<string>();
 
   for (const ip of resolvedIps) {
     const ipCheck = checkIpAddress(ip, {
@@ -1210,9 +1774,16 @@ export function validateResolvedAddresses(
         port: urlResult.port,
       };
     }
+    if (!seenIps.has(ipCheck.parsed.canonical)) {
+      seenIps.add(ipCheck.parsed.canonical);
+      validatedIps.push(ipCheck.parsed.canonical);
+    }
   }
 
-  return urlResult;
+  return {
+    ...urlResult,
+    validatedIps,
+  };
 }
 
 function resolveRelativePath(basePath: string, relativePath: string): string {
@@ -1245,6 +1816,7 @@ function resolveLocationHeader(currentNormalizedUrl: string, location: string): 
     typeof location !== 'string' ||
     location.length === 0 ||
     ASCII_WHITESPACE_OR_CONTROL_RE.test(location) ||
+    !PRINTABLE_ASCII_ONLY_RE.test(location) ||
     location.includes('\\')
   ) {
     return null;
@@ -1369,11 +1941,20 @@ export function validateRedirectHop(
 
   const targetCheck =
     options.resolvedIps !== undefined
-      ? validateResolvedAddresses(targetUrl, options.resolvedIps, policy)
+      ? validateResolvedAddresses(targetUrl, options.resolvedIps, policy, {
+          cnameChain: options.cnameChain,
+        })
       : checkOutboundUrl(targetUrl, policy);
 
   if (!targetCheck.allowed) {
     return targetCheck;
+  }
+
+  if (options.resolvedIps === undefined && options.cnameChain !== undefined) {
+    const cnameFailure = validateCnameChain(options.cnameChain, policy, targetCheck);
+    if (cnameFailure) {
+      return cnameFailure;
+    }
   }
 
   if (
@@ -1414,14 +1995,36 @@ export function validateRedirectHop(
 
 /**
  * Validates an initial URL and a sequence of redirect hops end-to-end,
- * re-applying protocol, allowlist, SSRF, DNS, loop, and max-hop policies at every hop.
+ * re-applying protocol, allowlist, SSRF, DNS, CNAME, loop, and max-hop policies at every hop.
  */
 export function validateRedirectChain(
   initialUrl: string,
   redirectHops: ReadonlyArray<string | RedirectHopInput>,
-  policy: OutboundUrlPolicy = {}
+  policy: OutboundUrlPolicy = {},
+  options: RedirectChainCheckOptions = {}
 ): RedirectChainCheckResult {
-  const initialCheck = checkOutboundUrl(initialUrl, policy);
+  let initialCheck: OutboundUrlCheckResult;
+  if (options.initialResolvedIps !== undefined) {
+    initialCheck = validateResolvedAddresses(
+      initialUrl,
+      options.initialResolvedIps,
+      policy,
+      { cnameChain: options.initialCnameChain }
+    );
+  } else {
+    initialCheck = checkOutboundUrl(initialUrl, policy);
+    if (initialCheck.allowed && options.initialCnameChain !== undefined) {
+      const cnameFailure = validateCnameChain(
+        options.initialCnameChain,
+        policy,
+        initialCheck
+      );
+      if (cnameFailure) {
+        initialCheck = cnameFailure;
+      }
+    }
+  }
+
   if (!initialCheck.allowed || !initialCheck.normalizedUrl) {
     return {
       allowed: false,
@@ -1443,6 +2046,7 @@ export function validateRedirectChain(
     const hopResult = validateRedirectHop(currentUrl, hop.location, policy, {
       hopIndex: i,
       resolvedIps: hop.resolvedIps,
+      cnameChain: hop.cnameChain,
       visitedUrls: visited,
     });
     hops.push(hopResult);
@@ -1465,5 +2069,170 @@ export function validateRedirectChain(
     allowed: true,
     finalUrl: currentUrl,
     hops,
+    ...(initialCheck.validatedIps !== undefined
+      ? { initialValidatedIps: initialCheck.validatedIps }
+      : {}),
   };
+}
+
+function parseUrlOrigin(
+  rawUrl: string
+): { protocol: string; host: string; port: number } | null {
+  if (
+    typeof rawUrl !== 'string' ||
+    rawUrl.length === 0 ||
+    ASCII_WHITESPACE_OR_CONTROL_RE.test(rawUrl) ||
+    !PRINTABLE_ASCII_ONLY_RE.test(rawUrl) ||
+    rawUrl.includes('\\')
+  ) {
+    return null;
+  }
+  const schemeMatch = URL_SCHEME_RE.exec(rawUrl);
+  if (!schemeMatch) return null;
+  const protocol = `${schemeMatch[1]!.toLowerCase()}:`;
+  const afterScheme = schemeMatch[2]!;
+  if (!afterScheme.startsWith('//')) return null;
+
+  const afterSlashes = afterScheme.slice(2);
+  let authorityEnd = afterSlashes.length;
+  for (let i = 0; i < afterSlashes.length; i++) {
+    const ch = afterSlashes[i]!;
+    if (ch === '/' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const rawAuthority = afterSlashes.slice(0, authorityEnd);
+  if (!rawAuthority || rawAuthority.includes('@') || /%40/i.test(rawAuthority)) {
+    return null;
+  }
+
+  let rawHost: string;
+  let rawPort: string | undefined;
+  let isBracketedIpv6 = false;
+
+  if (rawAuthority.startsWith('[')) {
+    const closeIdx = rawAuthority.indexOf(']');
+    if (closeIdx === -1) return null;
+    rawHost = rawAuthority.slice(0, closeIdx + 1);
+    isBracketedIpv6 = true;
+    const remainder = rawAuthority.slice(closeIdx + 1);
+    if (remainder.length > 0) {
+      if (!remainder.startsWith(':')) return null;
+      rawPort = remainder.slice(1);
+    }
+  } else {
+    if (rawAuthority.includes('[') || rawAuthority.includes(']')) return null;
+    const firstColon = rawAuthority.indexOf(':');
+    const lastColon = rawAuthority.lastIndexOf(':');
+    if (firstColon !== lastColon) return null;
+    if (firstColon !== -1) {
+      rawHost = rawAuthority.slice(0, firstColon);
+      rawPort = rawAuthority.slice(firstColon + 1);
+    } else {
+      rawHost = rawAuthority;
+    }
+    if (rawHost.includes('%') || (rawPort !== undefined && rawPort.includes('%'))) {
+      return null;
+    }
+  }
+
+  if (!rawHost) return null;
+
+  let port: number;
+  if (rawPort !== undefined) {
+    if (!PORT_DIGITS_RE.test(rawPort)) return null;
+    port = Number(rawPort);
+    if (port < 1 || port > 65535) return null;
+  } else {
+    const defaultPort = PROTOCOL_DEFAULT_PORTS[protocol];
+    if (defaultPort === undefined) return null;
+    port = defaultPort;
+  }
+
+  let normalizedHost: string;
+  if (isBracketedIpv6) {
+    const parsed = parseIpAddress(rawHost);
+    if (!parsed || parsed.zoneId !== undefined) return null;
+    normalizedHost = parsed.canonical;
+  } else {
+    const hostLower = rawHost.toLowerCase();
+    const parsed = parseIpAddress(hostLower);
+    if (parsed && parsed.version === 4) {
+      normalizedHost = parsed.canonical;
+    } else {
+      if (!isValidDnsHostname(hostLower)) return null;
+      normalizedHost = hostLower;
+    }
+  }
+
+  return { protocol, host: normalizedHost, port };
+}
+
+/**
+ * Strips sensitive credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`,
+ * case-insensitively) on any cross-origin redirect (scheme, host, or port change),
+ * while preserving them on same-origin redirects. Fails closed (strips) if either URL is invalid.
+ */
+export function sanitizeRedirectHeaders<
+  T extends Record<string, string | readonly string[]>,
+>(fromUrl: string, toUrl: string, headers: T): Record<string, string | readonly string[]> {
+  const fromOrigin = parseUrlOrigin(fromUrl);
+  const toOrigin = parseUrlOrigin(toUrl);
+  const sameOrigin =
+    fromOrigin !== null &&
+    toOrigin !== null &&
+    fromOrigin.protocol === toOrigin.protocol &&
+    fromOrigin.host === toOrigin.host &&
+    fromOrigin.port === toOrigin.port;
+
+  const out: Record<string, string | readonly string[]> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (!sameOrigin && SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) {
+      continue;
+    }
+    out[key] = Array.isArray(value) ? [...value] : value;
+  }
+  return out;
+}
+
+/**
+ * Validates custom HTTP headers strictly against RFC 9110 token names and CRLF / control-char /
+ * non-ASCII / Unicode line-break injection (`\r`, `\n`, `\0`, `\u0085`, `\u2028`, `\u2029`, `\u010d`, `\u010a`).
+ */
+export function validateHttpHeaders(
+  headers: Readonly<Record<string, unknown>>
+): HttpHeaderValidationResult {
+  if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+    return {
+      valid: false,
+      reason: 'invalid_header_name',
+      ruleId: 'egress_invalid_headers_object',
+    };
+  }
+
+  for (const [name, rawVal] of Object.entries(headers)) {
+    if (typeof name !== 'string' || !HTTP_HEADER_NAME_RE.test(name)) {
+      return {
+        valid: false,
+        reason: 'invalid_header_name',
+        ruleId: 'egress_invalid_header_name',
+        headerName: name,
+      };
+    }
+
+    const values = Array.isArray(rawVal) ? rawVal : [rawVal];
+    for (const val of values) {
+      if (typeof val !== 'string' || !HTTP_HEADER_VALUE_RE.test(val)) {
+        return {
+          valid: false,
+          reason: 'invalid_header_value',
+          ruleId: 'egress_invalid_header_value',
+          headerName: name,
+        };
+      }
+    }
+  }
+
+  return { valid: true };
 }

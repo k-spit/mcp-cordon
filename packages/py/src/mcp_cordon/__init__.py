@@ -8,14 +8,20 @@ from .downloads import (
     DownloadInspectionResult,
     DownloadPolicyOptions,
     DownloadReason,
+    DownloadSizeLimiter,
+    DownloadSizeLimitError,
     DownloadVerdict,
     MagicFileType,
+    SanitizedDownloadTarget,
     detect_magic_file_type,
     inspect_download,
+    sanitize_download_target,
 )
 from .egress import (
     DEFAULT_ALLOWED_PROTOCOLS,
     DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_URL_LENGTH,
+    HttpHeaderValidationResult,
     IpBlockCategory,
     IpCheckOptions,
     IpCheckResult,
@@ -30,9 +36,19 @@ from .egress import (
     check_outbound_url,
     parse_cidr,
     parse_ip_address,
+    sanitize_redirect_headers,
+    validate_http_headers,
     validate_redirect_chain,
     validate_redirect_hop,
     validate_resolved_addresses,
+)
+from .egress_net import (
+    EgressBlockedError,
+    PinnedHTTPConnection,
+    PinnedHttpResponse,
+    PinnedHTTPSConnection,
+    resolve_and_validate_host,
+    safe_request_with_pinned_dns,
 )
 from .guard import (
     GuardToolOptions,
@@ -44,6 +60,7 @@ from .guard import (
 )
 from .paths import (
     DEFAULT_DENY_GLOBS,
+    DEFAULT_MAX_PATH_LENGTH,
     PathCheckResult,
     PathDenyReason,
     PathPolicyOptions,
@@ -152,6 +169,7 @@ __all__ = [
     "scan_value",
     # paths
     "DEFAULT_DENY_GLOBS",
+    "DEFAULT_MAX_PATH_LENGTH",
     "PathCheckResult",
     "PathDenyReason",
     "PathPolicyOptions",
@@ -186,6 +204,8 @@ __all__ = [
     # egress
     "DEFAULT_ALLOWED_PROTOCOLS",
     "DEFAULT_MAX_REDIRECTS",
+    "DEFAULT_MAX_URL_LENGTH",
+    "HttpHeaderValidationResult",
     "IpBlockCategory",
     "IpCheckOptions",
     "IpCheckResult",
@@ -200,19 +220,32 @@ __all__ = [
     "check_outbound_url",
     "parse_cidr",
     "parse_ip_address",
+    "sanitize_redirect_headers",
+    "validate_http_headers",
     "validate_redirect_chain",
     "validate_redirect_hop",
     "validate_resolved_addresses",
+    # egress_net
+    "EgressBlockedError",
+    "PinnedHTTPConnection",
+    "PinnedHTTPSConnection",
+    "PinnedHttpResponse",
+    "resolve_and_validate_host",
+    "safe_request_with_pinned_dns",
     # downloads
     "DEFAULT_MAX_DOWNLOAD_BYTES",
     "DownloadInspectionInput",
     "DownloadInspectionResult",
     "DownloadPolicyOptions",
     "DownloadReason",
+    "DownloadSizeLimitError",
+    "DownloadSizeLimiter",
     "DownloadVerdict",
     "MagicFileType",
+    "SanitizedDownloadTarget",
     "detect_magic_file_type",
     "inspect_download",
+    "sanitize_download_target",
     # untrusted
     "CompiledPromptInjectionRule",
     "InjectionRiskLevel",

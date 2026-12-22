@@ -312,6 +312,114 @@
       "expectedVerdict": "quarantine",
       "expectedDetectedType": "zstd",
       "expectedReasonsInclude": ["archive_content"]
+    },
+    {
+      "id": "dl_p1_block_posix_traversal_filename",
+      "filename": "../../etc/cron.d/pwn.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_p1_block_windows_backslash_traversal_filename",
+      "filename": "..\\..\\evil.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_p1_block_absolute_path_filename",
+      "filename": "/etc/passwd.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_p1_block_crlf_filename",
+      "filename": "evil\r\n.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_p1_block_fullwidth_dot_nfkc_exe",
+      "filename": "payload\uff0eexe",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename", "dangerous_extension"]
+    },
+    {
+      "id": "dl_p1_block_percent_dot_payload_exe",
+      "filename": "payload%2eexe",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename", "dangerous_extension"]
+    },
+    {
+      "id": "dl_p1_block_percent_dot_evil_exe",
+      "filename": "evil%2eexe",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename", "dangerous_extension"]
+    },
+    {
+      "id": "dl_p1_block_percent_encoded_ext_ex65",
+      "filename": "evil.ex%65",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename", "dangerous_extension"]
+    },
+    {
+      "id": "dl_p1_block_content_disposition_traversal",
+      "contentDisposition": "attachment; filename=\"../../etc/cron.d/pwn.txt\"",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_p1_block_content_disposition_rfc5987_encoded_exe",
+      "contentDisposition": "attachment; filename*=UTF-8''payload%2eexe",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename", "dangerous_extension"]
+    },
+    {
+      "id": "dl_p1_block_windows_reserved_device_name",
+      "filename": "CON.txt",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
+    },
+    {
+      "id": "dl_p1_block_windows_83_short_filename",
+      "filename": "EVIL~1.TXT",
+      "contentType": "text/plain",
+      "magicHex": "68656c6c6f",
+      "byteLength": 5,
+      "expectedVerdict": "block",
+      "expectedReasonsInclude": ["invalid_filename"]
     }
   ]
 }

@@ -469,4 +469,76 @@ describe('paths: confinement, symlinks, deny globs, and excludeProjects', () => 
     expect(encodedNoteFindings).toHaveLength(1);
     expect(encodedNoteFindings[0]?.fieldPath).toBe('note');
   });
+
+  it('P0-3 & P2-7: blocks file: double-encoding, 6x URI encoding, keyless query traversal, overlong UTF-8, %uXXXX, %%2727, POSIX backslash traversal, NFKC spoofs, and post-NFKC length bounds', () => {
+    const opts = {
+      allowRoots: [allowRoot],
+      excludeProjects: ['corp'],
+      baseDir: allowRoot,
+    };
+
+    // file: URI NEVER skips Step 3b encoded-traversal / stability checks
+    const fileDoubleEnc = checkPath(`file://${allowRoot}/%252e%252e%252f.env`, opts);
+    expect(fileDoubleEnc.allowed).toBe(false);
+
+    // 6x-encoded non-file URI fails closed via requireStable
+    const overNested = checkPath('notes://app/%25252525252563orp/a.md', opts);
+    expect(overNested.allowed).toBe(false);
+    expect(overNested.reason).toBe('invalid_uri');
+
+    // Keyless query traversal blocked
+    const keylessQuery = checkPath('notes://app/view?../../.env', opts);
+    expect(keylessQuery.allowed).toBe(false);
+    expect(keylessQuery.reason).toBe('denied_glob');
+
+    // Overlong UTF-8, 16-bit %uXXXX escapes, and malformed %%2727
+    for (const badEnc of [
+      `${allowRoot}/%c0%af.env`,
+      `${allowRoot}/%e0%80%af.env`,
+      `${allowRoot}/%u002e%u002e%u2215.env`,
+      `${allowRoot}/%u002e%u002e%u2216secret.txt`,
+      `${allowRoot}/%%2727`,
+    ]) {
+      const res = checkPath(badEnc, opts);
+      expect(res.allowed, `Expected ${badEnc} blocked`).toBe(false);
+      expect(res.reason).toBe('invalid_uri');
+    }
+
+    // Encoded traversal fails closed even when decoded target would remain inside allowRoot
+    const encInside = checkPath('src/%2e%2e%2fsrc/app.ts', opts);
+    expect(encInside.allowed).toBe(false);
+    expect(encInside.reason).toBe('invalid_uri');
+
+    // POSIX backslash traversal (raw and double-encoded)
+    const encBackslashEscape = checkPath('%252e%252e%255coutside%255csecret.txt', opts);
+    expect(encBackslashEscape.allowed).toBe(false);
+    const rawBackslashEscape = checkPath('..\\outside\\passwd.txt', opts);
+    expect(rawBackslashEscape.allowed).toBe(false);
+
+    // Unicode NFKC/NFKD compatibility equivalents blocked, benign Unicode allowed
+    for (const spoof of [
+      `${allowRoot}/\uff0e\uff0e\uff0foutside/passwd.txt`,
+      `${allowRoot}/\uff3c\uff3coutside\uff3cpasswd.txt`,
+      `${allowRoot}/\u2025/outside/passwd.txt`,
+      `${allowRoot}/file\uff1cscript\uff1e.txt`,
+      `${allowRoot}/\uff0eenv`,
+    ]) {
+      expect(checkPath(spoof, opts).allowed, `Expected ${spoof} blocked`).toBe(false);
+    }
+    expect(checkPath(`${allowRoot}/caf\u00e9.txt`, opts).allowed).toBe(true);
+
+    // P2-7: Path length bounds (raw and post-NFKC U+FDFA x18 expansion)
+    const nfkcExpand = `${allowRoot}/${'\ufdfa'.repeat(20)}`;
+    expect(nfkcExpand.length).toBeLessThan(256);
+    expect(
+      checkPath(nfkcExpand, { ...opts, maxPathLength: 256 })
+    ).toMatchObject({ allowed: false, reason: 'path_too_long' });
+
+    const defaultLimitExpand = `${allowRoot}/${'\ufdfa'.repeat(250)}`;
+    expect(defaultLimitExpand.length).toBeLessThan(4096);
+    expect(checkPath(defaultLimitExpand, opts)).toMatchObject({
+      allowed: false,
+      reason: 'path_too_long',
+    });
+  });
 });

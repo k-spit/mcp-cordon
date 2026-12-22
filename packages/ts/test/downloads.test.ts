@@ -1,10 +1,23 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  createDownloadSizeLimiter,
   detectMagicFileType,
+  DownloadSizeLimitError,
   inspectDownload,
+  sanitizeDownloadTarget,
   type DownloadPolicyOptions,
 } from '../src/index.js';
 
@@ -15,6 +28,7 @@ interface DownloadVector {
   id: string;
   url?: string;
   filename?: string;
+  contentDisposition?: string;
   contentType?: string;
   magicHex?: string;
   byteLength?: number;
@@ -47,6 +61,7 @@ describe('spec/corpus/download-vectors.json parity', () => {
         {
           url: tc.url,
           filename: tc.filename,
+          contentDisposition: tc.contentDisposition,
           contentType: tc.contentType,
           byteLength: tc.byteLength,
           bytes,
@@ -164,5 +179,101 @@ describe('adversarial download edge cases', () => {
     // N5: bzip2 and xz magic detection
     expect(detectMagicFileType(hexToBytes('425a6839'))).toBe('bzip2');
     expect(detectMagicFileType(hexToBytes('fd377a585a00'))).toBe('xz');
+  });
+
+  it('P1-4: sanitizes Content-Disposition, URLs, download targetRoot symlink escapes, and enforces streaming byte cap over spoofed Content-Length', async () => {
+    // Benign RFC 5987 Content-Disposition allowed
+    const benignCd = inspectDownload({
+      contentDisposition: "attachment; filename*=UTF-8''quarterly%20report.pdf",
+      contentType: 'application/pdf',
+      bytes: hexToBytes('255044462d312e370a'),
+      byteLength: 10,
+    });
+    expect(benignCd.verdict).toBe('allow');
+    expect(benignCd.extension).toBe('.pdf');
+
+    // Dual filename= + filename*= catches spoof in either parameter
+    const spoofedDual = inspectDownload({
+      contentDisposition:
+        'attachment; filename="safe.pdf"; filename*=UTF-8\'\'evil.ex%65',
+      contentType: 'application/pdf',
+    });
+    expect(spoofedDual.verdict).toBe('block');
+    expect(spoofedDual.reasons).toContain('invalid_filename');
+    expect(spoofedDual.reasons).toContain('dangerous_extension');
+
+    // URL percent-encoded extension
+    const urlEncodedExe = inspectDownload({
+      url: 'https://cdn.example.com/files/evil%2eexe',
+      contentType: 'text/plain',
+    });
+    expect(urlEncodedExe.verdict).toBe('block');
+    expect(urlEncodedExe.reasons).toContain('invalid_filename');
+    expect(urlEncodedExe.reasons).toContain('dangerous_extension');
+
+    // sanitizeDownloadTarget: targetRoot confinement & symlink escape inside targetRoot
+    const sandbox = mkdtempSync(join(tmpdir(), 'mcp-cordon-dl-'));
+    try {
+      const targetRoot = join(sandbox, 'downloads');
+      const outside = join(sandbox, 'outside');
+      mkdirSync(targetRoot, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, 'secret.txt'), 'secret\n');
+      symlinkSync(join(outside, 'secret.txt'), join(targetRoot, 'escape.txt'));
+      symlinkSync(join(targetRoot, 'other.txt'), join(targetRoot, 'internal-link.txt'));
+
+      const okTarget = sanitizeDownloadTarget('report.pdf', targetRoot);
+      expect(okTarget.allowed).toBe(true);
+      expect(okTarget.safeFilename).toBe('report.pdf');
+      expect(okTarget.resolvedPath).toBe(join(targetRoot, 'report.pdf'));
+
+      for (const badName of [
+        '../../etc/cron.d/pwn.txt',
+        '..\\..\\evil.txt',
+        '/etc/passwd.txt',
+        'evil\r\n.txt',
+        'payload\uff0eexe',
+        'payload%2eexe',
+        'evil.ex%65',
+        'CON.txt',
+        'EVIL~1.TXT',
+        '.env',
+        'escape.txt',
+        'internal-link.txt',
+      ]) {
+        const res = sanitizeDownloadTarget(badName, targetRoot);
+        expect(res.allowed, `Expected ${JSON.stringify(badName)} rejected`).toBe(false);
+      }
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+
+    // Streaming byte limiter: spoofed Content-Length: 100 vs 2 MiB chunked stream
+    const spoofedDeclaredLength = 100;
+    expect(
+      inspectDownload(
+        {
+          filename: 'report.txt',
+          contentType: 'text/plain',
+          byteLength: spoofedDeclaredLength,
+        },
+        { maxBytes: 256 * 1024 }
+      ).verdict
+    ).toBe('allow');
+
+    const maxBytes = 256 * 1024;
+    const limiter = createDownloadSizeLimiter(maxBytes);
+    const chunk64k = Buffer.alloc(64 * 1024, 0x41);
+    const chunksFor2MiB = Array.from({ length: 32 }, () => chunk64k);
+
+    await expect(
+      pipeline(Readable.from(chunksFor2MiB), limiter.asTransform(), async (src) => {
+        for await (const _chunk of src) {
+          // drain
+        }
+      })
+    ).rejects.toThrow(DownloadSizeLimitError);
+    expect(limiter.exceeded).toBe(true);
+    expect(limiter.bytesReceived).toBe(maxBytes + 64 * 1024);
   });
 });

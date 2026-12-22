@@ -9,7 +9,8 @@ export type PathDenyReason =
   | 'excluded_project'
   | 'symlink_loop'
   | 'invalid_uri'
-  | 'max_depth_exceeded';
+  | 'max_depth_exceeded'
+  | 'path_too_long';
 
 export interface PathPolicyOptions {
   /** Allowed root directories. When provided and non-empty, resolved paths must stay strictly inside at least one root. */
@@ -26,6 +27,8 @@ export interface PathPolicyOptions {
   baseDir?: string;
   /** Maximum recursion depth for inspectValuePaths. Defaults to 64 (fails closed if exceeded). */
   maxDepth?: number;
+  /** Maximum path length (checked both raw and post-NFKC). Defaults to 4096. */
+  maxPathLength?: number;
 }
 
 export interface PathCheckResult {
@@ -103,6 +106,86 @@ const PATH_KEY_SUFFIX_RE =
 const MAX_SYMLINK_DEPTH = 40;
 const DEFAULT_MAX_INSPECT_DEPTH = 64;
 const MAX_URI_DECODE_PASSES = 5;
+export const DEFAULT_MAX_PATH_LENGTH = 4096;
+
+const IIS_UNICODE_ESCAPE_RE = /%(?:25)*u[0-9a-fA-F]{4}/i;
+const DOUBLE_PERCENT_SMUGGLE_RE = /%%[0-9a-fA-F]{2}/;
+const PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2})+/g;
+const ENCODED_TRAVERSAL_OR_SEP_RE =
+  /%(?:25)*(?:2e%(?:25)*2e|2f|5c|00)|\.%(?:25)*2e|%(?:25)*2e\./i;
+const UNICODE_DANGEROUS_NORMALIZED_RE = /[\/\\.<>\x00-\x1f\x7f]/;
+const UNICODE_EXTRA_LOOKALIKE_RE = /[\u3002\uff61\u2215\u2216\u29f5]/;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function decodePercentRunsStrictUtf8(input: string): string | null {
+  let failed = false;
+  const decoded = input.replace(PERCENT_RUN_RE, (run) => {
+    if (failed) return run;
+    const byteLen = run.length / 3;
+    const bytes = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) {
+      bytes[i] = parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+    }
+    try {
+      return UTF8_FATAL_DECODER.decode(bytes);
+    } catch {
+      failed = true;
+      return run;
+    }
+  });
+  return failed ? null : decoded;
+}
+
+function hasInvalidPathPercentEncoding(input: string): boolean {
+  if (!input.includes('%')) {
+    return false;
+  }
+  if (IIS_UNICODE_ESCAPE_RE.test(input) || DOUBLE_PERCENT_SMUGGLE_RE.test(input)) {
+    return true;
+  }
+  let current = input;
+  for (let pass = 0; pass < MAX_URI_DECODE_PASSES; pass++) {
+    const decoded = decodePercentRunsStrictUtf8(current);
+    if (decoded === null) {
+      return true;
+    }
+    if (
+      decoded.includes('\0') ||
+      IIS_UNICODE_ESCAPE_RE.test(decoded) ||
+      DOUBLE_PERCENT_SMUGGLE_RE.test(decoded)
+    ) {
+      return true;
+    }
+    if (decoded === current) {
+      break;
+    }
+    current = decoded;
+  }
+  return false;
+}
+
+function hasUnicodeCompatibilitySpoof(input: string): boolean {
+  if (UNICODE_EXTRA_LOOKALIKE_RE.test(input)) {
+    return true;
+  }
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    i += ch.length;
+    if (cp < 0x80) continue;
+    const nfkc = ch.normalize('NFKC');
+    const nfkd = ch.normalize('NFKD');
+    if (nfkc !== ch || nfkd !== ch) {
+      if (
+        UNICODE_DANGEROUS_NORMALIZED_RE.test(nfkc) ||
+        UNICODE_DANGEROUS_NORMALIZED_RE.test(nfkd)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function isPathLikeKey(key: string): boolean {
   return PATH_LIKE_KEYS.has(key.toLowerCase()) || PATH_KEY_SUFFIX_RE.test(key);
@@ -227,8 +310,8 @@ function parseFileUri(input: string): FileUriParseResult {
     return { kind: 'error', reason: 'invalid_uri' };
   }
 
-  // Reject encoded path separators and malformed percent escapes explicitly.
-  if (/%2f|%5c/i.test(parsed.pathname)) {
+  // Reject encoded path separators, double-encoded traversals, and malformed percent escapes explicitly.
+  if (/%2f|%5c|%(?:25)+(?:2f|5c|2e|00)/i.test(parsed.pathname)) {
     return { kind: 'error', reason: 'invalid_uri' };
   }
 
@@ -236,6 +319,9 @@ function parseFileUri(input: string): FileUriParseResult {
     const decodedPathname = decodeURIComponent(parsed.pathname);
     if (decodedPathname.includes('\0')) {
       return { kind: 'error', reason: 'null_byte' };
+    }
+    if (sep !== '\\' && (parsed.pathname.includes('\\') || decodedPathname.includes('\\'))) {
+      return { kind: 'error', reason: 'invalid_uri' };
     }
   } catch {
     return { kind: 'error', reason: 'invalid_uri' };
@@ -253,7 +339,7 @@ function parseFileUri(input: string): FileUriParseResult {
 }
 
 /**
- * Detects non-file URI schemes like `https://`, `notes://`, or single-slash `notes:/...`.
+ * Detects non-file URI schemes like `https://`, `notes://`, `notes:/...`, or opaque `notes:...`.
  * Strips WHATWG-ignored ASCII tabs/newlines before scheme detection and excludes Windows drive letters.
  */
 function hasNonFileUriScheme(input: string): boolean {
@@ -262,17 +348,32 @@ function hasNonFileUriScheme(input: string): boolean {
   if (isWindowsDrivePath(normalized)) {
     return false;
   }
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\//.test(normalized) && !/^file:/i.test(normalized);
+  return /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(normalized) && !/^file:/i.test(normalized);
 }
 
-function decodeUriRepeatedly(input: string): string {
+function hasHierarchicalNonFileUriScheme(input: string): boolean {
+  const normalized = stripUrlTabAndNewlines(trimAsciiWhitespaceAndControls(input));
+  if (isWindowsDrivePath(normalized)) {
+    return false;
+  }
+  return /^[a-zA-Z][a-zA-Z0-9+.-]+:\/\//.test(normalized) && !/^file:/i.test(normalized);
+}
+
+function decodeUriRepeatedly(input: string, requireStable = false): string {
   let current = input;
+  let stabilized = false;
   for (let i = 0; i < MAX_URI_DECODE_PASSES; i++) {
     const decoded = decodeURIComponent(current);
     if (decoded === current) {
+      stabilized = true;
       break;
     }
     current = decoded;
+  }
+  if (!stabilized && requireStable) {
+    if (decodeURIComponent(current) !== current) {
+      throw new Error('URI percent-encoding depth exceeded');
+    }
   }
   return current;
 }
@@ -446,11 +547,27 @@ export function checkPath(
   options?: PathPolicyOptions
 ): PathCheckResult {
   // 1. Immediate null-byte rejection (raw and percent-encoded)
-  if (inputPath.includes('\0') || /%00/i.test(inputPath)) {
+  if (inputPath.includes('\0') || /%(?:25)*00/i.test(inputPath)) {
     return {
       allowed: false,
       reason: 'null_byte',
       ruleId: 'path_null_byte',
+    };
+  }
+
+  // 1b. Enforce path length bounds (raw and post-NFKC)
+  const maxPathLength = options?.maxPathLength ?? DEFAULT_MAX_PATH_LENGTH;
+  if (
+    typeof maxPathLength !== 'number' ||
+    !Number.isFinite(maxPathLength) ||
+    maxPathLength < 0 ||
+    inputPath.length > maxPathLength ||
+    inputPath.normalize('NFKC').length > maxPathLength
+  ) {
+    return {
+      allowed: false,
+      reason: 'path_too_long',
+      ruleId: 'path_too_long',
     };
   }
 
@@ -462,6 +579,48 @@ export function checkPath(
     ...(useDefaults ? DEFAULT_DENY_GLOBS : []),
     ...(options?.denyGlobs ?? []),
   ];
+
+  // 1c. Reject overlong UTF-8 percent escapes, 16-bit %uXXXX escapes, and malformed %%XX smuggling
+  if (hasInvalidPathPercentEncoding(inputPath)) {
+    return {
+      allowed: false,
+      reason: 'invalid_uri',
+      ruleId: 'path_invalid_encoding',
+    };
+  }
+
+  // 1d. Reject Unicode NFKC/NFKD compatibility spoofs (／, ＼, ．．, ‥, ＜/＞, \uff0eenv)
+  if (hasUnicodeCompatibilitySpoof(inputPath)) {
+    const nfkc = inputPath.normalize('NFKC');
+    if (nfkc.includes('\0')) {
+      return {
+        allowed: false,
+        reason: 'null_byte',
+        ruleId: 'path_null_byte',
+      };
+    }
+    const nfkcProj = matchesExcludedProject(nfkc, excludeProjects);
+    if (nfkcProj) {
+      return {
+        allowed: false,
+        reason: 'excluded_project',
+        ruleId: `excluded_project:${nfkcProj}`,
+      };
+    }
+    const nfkcGlob = matchesAnyGlob(nfkc, denyGlobs, caseSensitive);
+    if (nfkcGlob) {
+      return {
+        allowed: false,
+        reason: 'denied_glob',
+        ruleId: `denied_glob:${nfkcGlob}`,
+      };
+    }
+    return {
+      allowed: false,
+      reason: 'invalid_uri',
+      ruleId: 'path_unicode_compatibility',
+    };
+  }
 
   const trimmedInput = trimAsciiWhitespaceAndControls(inputPath);
 
@@ -490,13 +649,16 @@ export function checkPath(
     const candidateTargets: string[] = [rawUriPath];
 
     try {
-      decodedUriPath = decodeUriRepeatedly(rawUriPath);
+      decodedUriPath = decodeUriRepeatedly(rawUriPath, true);
       candidateTargets.push(decodedUriPath);
       candidateTargets.push(posixPath.normalize(toPosixPath(decodedUriPath)));
 
       if (parsedUrl.search) {
-        // Validate raw search string percent-encoding as well
-        const decodedSearch = decodeUriRepeatedly(parsedUrl.search);
+        // Validate raw search string percent-encoding (including keyless queries like `?../../.env`)
+        const rawQuery = parsedUrl.search.startsWith('?')
+          ? parsedUrl.search.slice(1)
+          : parsedUrl.search;
+        const decodedSearch = decodeUriRepeatedly(rawQuery, true);
         if (decodedSearch.includes('\0')) {
           return {
             allowed: false,
@@ -504,20 +666,25 @@ export function checkPath(
             ruleId: 'path_null_byte',
           };
         }
-        for (const val of parsedUrl.searchParams.values()) {
-          const decodedVal = decodeUriRepeatedly(val);
-          candidateTargets.push(decodedVal);
-          candidateTargets.push(posixPath.normalize(toPosixPath(decodedVal)));
+        candidateTargets.push(decodedSearch);
+        candidateTargets.push(posixPath.normalize(toPosixPath(decodedSearch)));
+        for (const [key, val] of parsedUrl.searchParams.entries()) {
+          for (const part of [key, val]) {
+            if (!part) continue;
+            const decodedPart = decodeUriRepeatedly(part, true);
+            candidateTargets.push(decodedPart);
+            candidateTargets.push(posixPath.normalize(toPosixPath(decodedPart)));
+          }
         }
       }
 
       if (parsedUrl.hash && parsedUrl.hash.length > 1) {
-        const decodedHash = decodeUriRepeatedly(parsedUrl.hash.slice(1));
+        const decodedHash = decodeUriRepeatedly(parsedUrl.hash.slice(1), true);
         candidateTargets.push(decodedHash);
         candidateTargets.push(posixPath.normalize(toPosixPath(decodedHash)));
       }
     } catch {
-      // Fail closed on malformed/un-decodable percent escapes (e.g. %ZZ).
+      // Fail closed on malformed/un-decodable or over-nested (>5x) percent escapes.
       return {
         allowed: false,
         reason: 'invalid_uri',
@@ -531,6 +698,30 @@ export function checkPath(
           allowed: false,
           reason: 'null_byte',
           ruleId: 'path_null_byte',
+        };
+      }
+      if (hasUnicodeCompatibilitySpoof(candidate)) {
+        const nfkcCand = candidate.normalize('NFKC');
+        const matchedProj = matchesExcludedProject(nfkcCand, excludeProjects);
+        if (matchedProj) {
+          return {
+            allowed: false,
+            reason: 'excluded_project',
+            ruleId: `excluded_project:${matchedProj}`,
+          };
+        }
+        const matchedGlob = matchesAnyGlob(nfkcCand, denyGlobs, caseSensitive);
+        if (matchedGlob) {
+          return {
+            allowed: false,
+            reason: 'denied_glob',
+            ruleId: `denied_glob:${matchedGlob}`,
+          };
+        }
+        return {
+          allowed: false,
+          reason: 'invalid_uri',
+          ruleId: 'path_unicode_compatibility',
         };
       }
       const matchedProject = matchesExcludedProject(candidate, excludeProjects);
@@ -551,7 +742,22 @@ export function checkPath(
       }
     }
 
-    return { allowed: true };
+    if (hasHierarchicalNonFileUriScheme(inputPath)) {
+      return { allowed: true };
+    }
+
+    // Opaque colon strings without `://` (e.g. `notes:../../etc/passwd`,
+    // `foo:bar/../../outside/secret.txt`) must not short-circuit allowRoots / symlink checks.
+    if (options?.allowRoots && options.allowRoots.length > 0) {
+      const normUriPath = posixPath.normalize(toPosixPath(decodedUriPath));
+      if (normUriPath === '..' || normUriPath.startsWith('../')) {
+        return {
+          allowed: false,
+          reason: 'outside_allow_roots',
+          ruleId: 'path_outside_allow_roots',
+        };
+      }
+    }
   }
 
   // 3. Strictly decode `file:` URI if present (fails closed on malformed/remote/query/control-char URIs)
@@ -573,14 +779,44 @@ export function checkPath(
       ruleId: 'path_null_byte',
     };
   }
+  if (hasInvalidPathPercentEncoding(rawFsPath)) {
+    return {
+      allowed: false,
+      reason: 'invalid_uri',
+      ruleId: 'path_invalid_encoding',
+    };
+  }
+  if (hasUnicodeCompatibilitySpoof(rawFsPath)) {
+    const nfkcFs = rawFsPath.normalize('NFKC');
+    const matchedProj = matchesExcludedProject(nfkcFs, excludeProjects);
+    if (matchedProj) {
+      return {
+        allowed: false,
+        reason: 'excluded_project',
+        ruleId: `excluded_project:${matchedProj}`,
+      };
+    }
+    const matchedGlob = matchesAnyGlob(nfkcFs, denyGlobs, caseSensitive);
+    if (matchedGlob) {
+      return {
+        allowed: false,
+        reason: 'denied_glob',
+        ruleId: `denied_glob:${matchedGlob}`,
+      };
+    }
+    return {
+      allowed: false,
+      reason: 'invalid_uri',
+      ruleId: 'path_unicode_compatibility',
+    };
+  }
 
-  // 3b. If a non-URI path contains single- or multi-encoded traversal/separators (%2e%2e / %252e%252e / %2f / %5c / %2500),
-  // also check the decoded form so URL-decoding downstream handlers cannot be bypassed.
-  const ENCODED_TRAVERSAL_RE = /%(?:25)*(?:2e%(?:25)*2e|2f|5c|00)/i;
-  if (fileUriRes.kind === 'not_file_uri' && ENCODED_TRAVERSAL_RE.test(rawFsPath)) {
+  // 3b. Single- or multi-encoded traversal/separators (%2e%2e / %252e%252e / %2f / %5c / %2500)
+  // NEVER skipped for `file:` URIs either — always decoded with stability check and failed closed.
+  if (ENCODED_TRAVERSAL_OR_SEP_RE.test(rawFsPath)) {
     let decodedRaw: string;
     try {
-      decodedRaw = decodeUriRepeatedly(rawFsPath);
+      decodedRaw = decodeUriRepeatedly(rawFsPath, true);
     } catch {
       return {
         allowed: false,
@@ -588,7 +824,7 @@ export function checkPath(
         ruleId: 'path_invalid_uri',
       };
     }
-    if (ENCODED_TRAVERSAL_RE.test(decodedRaw)) {
+    if (ENCODED_TRAVERSAL_OR_SEP_RE.test(decodedRaw)) {
       return {
         allowed: false,
         reason: 'invalid_uri',
@@ -599,6 +835,30 @@ export function checkPath(
       const decodedCheck = checkPath(decodedRaw, options);
       if (!decodedCheck.allowed) {
         return decodedCheck;
+      }
+      const posixDecoded = toPosixPath(decodedRaw);
+      if (posixDecoded !== decodedRaw) {
+        const posixCheck = checkPath(posixDecoded, options);
+        if (!posixCheck.allowed) {
+          return posixCheck;
+        }
+      }
+    }
+    // Fail closed on any encoded traversal or separator even if decoded path stays inside allowRoots.
+    return {
+      allowed: false,
+      reason: 'invalid_uri',
+      ruleId: 'path_encoded_traversal',
+    };
+  }
+
+  // 3c. On POSIX, also inspect backslash-normalized form to prevent `..\outside\secret.txt` traversal.
+  if (sep !== '\\' && rawFsPath.includes('\\')) {
+    const posixPathCandidate = toPosixPath(rawFsPath);
+    if (posixPathCandidate !== rawFsPath) {
+      const posixCheck = checkPath(posixPathCandidate, options);
+      if (!posixCheck.allowed) {
+        return posixCheck;
       }
     }
   }
@@ -693,16 +953,28 @@ export function checkPath(
 function hasPathTraversalPattern(value: string): boolean {
   const trimmed = trimAsciiWhitespaceAndControls(value);
   const stripped = stripUrlTabAndNewlines(trimmed);
-  return (
+  if (
     value === '..' ||
     /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value) ||
     /(?:^|[\\/]|%(?:25)*2f|%(?:25)*5c)%(?:25)*2e%(?:25)*2e(?:[\\/]|%(?:25)*2f|%(?:25)*5c|$)/i.test(
       value
     ) ||
+    IIS_UNICODE_ESCAPE_RE.test(value) ||
+    DOUBLE_PERCENT_SMUGGLE_RE.test(value) ||
+    /%(?:25)*(?:c0|c1|e0%(?:25)*80)/i.test(value) ||
     value.includes('\0') ||
     /%(?:25)*00/i.test(value) ||
     /^file:/i.test(stripped)
-  );
+  ) {
+    return true;
+  }
+  if (hasUnicodeCompatibilitySpoof(value)) {
+    const nfkc = value.normalize('NFKC');
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(nfkc) || /[\\/]/.test(nfkc)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

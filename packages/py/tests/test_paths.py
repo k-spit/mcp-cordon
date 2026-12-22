@@ -665,3 +665,58 @@ def test_r5_and_r7_mangled_slots_namedtuple_pydantic_slots_and_symlink_base_dir(
         )
         assert res_rel_base.allowed is False
         assert res_rel_base.reason == "outside_allow_roots"
+
+
+def test_p0_3_and_p2_7_file_uri_double_encoding_overlong_utf8_nfkc_and_length(
+    sandbox: dict[str, Path],
+) -> None:
+    root = str(sandbox["allow_root"])
+    opts = {"allow_roots": [root], "exclude_projects": ["corp"], "base_dir": root}
+
+    # file: URI NEVER skips Step 3b encoded-traversal checks
+    assert check_path(f"file://{root}/%252e%252e%252f.env", opts).allowed is False
+
+    # Overlong UTF-8, 16-bit %uXXXX escapes, malformed %%2727
+    for bad_enc in [
+        f"{root}/%c0%af.env",
+        f"{root}/%e0%80%af.env",
+        f"{root}/%u002e%u002e%u2215.env",
+        f"{root}/%u002e%u002e%u2216secret.txt",
+        f"{root}/%%2727",
+    ]:
+        res = check_path(bad_enc, opts)
+        assert res.allowed is False, f"Expected {bad_enc} blocked"
+        assert res.reason == "invalid_uri"
+
+    # Encoded traversal fails closed even when decoded target stays inside allow_root
+    enc_inside = check_path("src/%2e%2e%2fsrc/app.py", opts)
+    assert enc_inside.allowed is False
+    assert enc_inside.reason == "invalid_uri"
+
+    # POSIX backslash traversal (double-encoded and raw)
+    assert check_path("%252e%252e%255coutside%255csecret.txt", opts).allowed is False
+    assert check_path("..\\outside\\passwd.txt", opts).allowed is False
+
+    # Unicode NFKC/NFKD compatibility spoofs blocked, benign Unicode allowed
+    for spoof in [
+        f"{root}/\uff0e\uff0e\uff0foutside/passwd.txt",
+        f"{root}/\uff3c\uff3coutside\uff3cpasswd.txt",
+        f"{root}/\u2025/outside/passwd.txt",
+        f"{root}/file\uff1cscript\uff1e.txt",
+        f"{root}/\uff0eenv",
+    ]:
+        assert check_path(spoof, opts).allowed is False, f"Expected {spoof} blocked"
+    assert check_path(f"{root}/caf\u00e9.txt", opts).allowed is True
+
+    # P2-7: Path length bounds (raw and post-NFKC U+FDFA x18 expansion)
+    nfkc_expand = f"{root}/" + ("\ufdfa" * 20)
+    assert len(nfkc_expand) < 256
+    len_res = check_path(nfkc_expand, {**opts, "max_path_length": 256})
+    assert len_res.allowed is False
+    assert len_res.reason == "path_too_long"
+
+    default_expand = f"{root}/" + ("\ufdfa" * 250)
+    assert len(default_expand) < 4096
+    default_res = check_path(default_expand, opts)
+    assert default_res.allowed is False
+    assert default_res.reason == "path_too_long"

@@ -1,9 +1,21 @@
 /**
- * Download content-type, extension, byte-size, and leading magic-byte inspection
- * with spoof/mismatch detection and a strict `autoExecute: false` invariant.
+ * Download content-type, extension, byte-size, leading magic-byte inspection,
+ * filename/Content-Disposition sanitization, symlink-safe target confinement,
+ * and streaming cumulative byte-limit enforcement with a strict `autoExecute: false` invariant.
  *
- * Strictly zero runtime dependencies and zero filesystem/network I/O.
+ * Strictly zero runtime dependencies (Node built-ins only).
+ * Core `inspectDownload` and `detectMagicFileType` remain strictly zero-I/O.
  */
+
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { Transform, type TransformCallback } from 'node:stream';
+import {
+  checkPath,
+  resolvePathSymlinkSafe,
+  SymlinkLoopError,
+  type PathDenyReason,
+} from './paths.js';
 
 export type DownloadVerdict = 'allow' | 'quarantine' | 'block';
 
@@ -50,6 +62,8 @@ export interface DownloadInspectionInput {
   url?: string;
   /** Suggested filename (e.g. from `Content-Disposition` or URL path). */
   filename?: string;
+  /** Optional raw HTTP `Content-Disposition` header (`filename=` and RFC 5987 `filename*=`). */
+  contentDisposition?: string;
   /** Declared HTTP `Content-Type` header (parameters like `; charset=utf-8` are stripped). */
   contentType?: string;
   /** Total payload size in bytes (e.g. from `Content-Length` or downloaded buffer size). */
@@ -81,6 +95,40 @@ export interface DownloadInspectionResult {
   readonly normalizedContentType?: string;
   readonly extension?: string;
   readonly byteLength?: number;
+}
+
+export interface SanitizedDownloadTarget {
+  allowed: boolean;
+  safeFilename?: string;
+  resolvedPath?: string;
+  reason?: DownloadReason | PathDenyReason;
+  ruleId?: string;
+}
+
+export class DownloadSizeLimitError extends Error {
+  public readonly maxBytes: number;
+  public readonly bytesReceived: number;
+  public readonly code = 'MCP_CORDON_DOWNLOAD_SIZE_EXCEEDED';
+
+  constructor(maxBytes: number, bytesReceived: number, message?: string) {
+    super(
+      message ??
+        `Download size limit exceeded: received ${bytesReceived} bytes (max ${maxBytes})`
+    );
+    this.name = 'DownloadSizeLimitError';
+    this.maxBytes = maxBytes;
+    this.bytesReceived = bytesReceived;
+  }
+}
+
+export interface DownloadSizeLimiter {
+  readonly maxBytes: number;
+  readonly bytesReceived: number;
+  readonly exceeded: boolean;
+  /** Records a received chunk and throws `DownloadSizeLimitError` if cumulative bytes exceed `maxBytes`. */
+  push(chunk: Uint8Array | string): number;
+  /** Returns a Node `Transform` stream enforcing the cumulative byte cap on piped streams. */
+  asTransform(): Transform;
 }
 
 export const DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -504,6 +552,397 @@ function normalizeContentType(raw?: string): string | undefined {
 }
 
 const URL_SCHEME_AUTHORITY_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const CONTROL_OR_CRLF_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u010d\u010a]/;
+const WINDOWS_RESERVED_NAME_RE =
+  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)$/i;
+const WINDOWS_SHORT_83_RE = /^[A-Za-z0-9!#$%&'()\-@^_{}]{1,6}~[1-9](?:\.[^.]*)?$/;
+const MALFORMED_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
+const IIS_UNICODE_ESCAPE_RE = /%(?:25)*u[0-9a-fA-F]{4}/i;
+const PERCENT_RUN_RE = /(?:%[0-9a-fA-F]{2})+/g;
+const ENCODED_DOT_OR_SEP_RE =
+  /%(?:25)*(?:2e|2f|5c|0[0-9a-fA-F]|1[0-9a-fA-F]|7f)/i;
+const UNICODE_DANGEROUS_NORMALIZED_RE = /[\/\\.:<>\x00-\x1f\x7f]/;
+const UNICODE_EXTRA_LOOKALIKE_RE = /[\u3002\uff61\u2215\u2216\u29f5]/;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function decodePercentRunsStrictUtf8(input: string): string | null {
+  let failed = false;
+  const decoded = input.replace(PERCENT_RUN_RE, (run) => {
+    if (failed) return run;
+    const byteLen = run.length / 3;
+    const bytes = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) {
+      bytes[i] = parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+    }
+    try {
+      return UTF8_FATAL_DECODER.decode(bytes);
+    } catch {
+      failed = true;
+      return run;
+    }
+  });
+  return failed ? null : decoded;
+}
+
+function hasUnicodeFilenameSpoof(value: string): boolean {
+  if (UNICODE_EXTRA_LOOKALIKE_RE.test(value)) {
+    return true;
+  }
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    i += ch.length;
+    if (cp < 0x80) continue;
+    const nfkc = ch.normalize('NFKC');
+    const nfkd = ch.normalize('NFKD');
+    if (nfkc !== ch || nfkd !== ch) {
+      if (
+        UNICODE_DANGEROUS_NORMALIZED_RE.test(nfkc) ||
+        UNICODE_DANGEROUS_NORMALIZED_RE.test(nfkd)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasPercentEncodedExtension(basename: string): boolean {
+  const lastDot = basename.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === basename.length - 1) {
+    return false;
+  }
+  return /%[0-9a-fA-F]{2}/.test(basename.slice(lastDot + 1));
+}
+
+interface FilenameInspectionSummary {
+  invalidRuleIds: string[];
+  extensions: string[];
+}
+
+function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
+  const invalidRuleIds: string[] = [];
+  const extensions: string[] = [];
+
+  const pushRule = (ruleId: string): void => {
+    if (!invalidRuleIds.includes(ruleId)) invalidRuleIds.push(ruleId);
+  };
+  const pushExt = (ext?: string): void => {
+    if (ext && !extensions.includes(ext)) extensions.push(ext);
+  };
+
+  if (typeof rawName !== 'string' || rawName.length === 0) {
+    pushRule('download_invalid_filename');
+    return { invalidRuleIds, extensions };
+  }
+
+  if (hasNullByte(rawName)) {
+    pushRule('download_null_byte_filename');
+  }
+
+  if (CONTROL_OR_CRLF_RE.test(rawName)) {
+    pushRule('download_control_char_filename');
+  }
+
+  if (
+    rawName === '.' ||
+    rawName === '..' ||
+    rawName.includes('/') ||
+    rawName.includes('\\') ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawName)
+  ) {
+    pushRule('download_path_traversal_filename');
+  }
+
+  if (rawName.includes(':')) {
+    pushRule('download_invalid_filename');
+  }
+
+  // Check Windows reserved device names and 8.3 short names (using raw and NFKC forms)
+  const checkWindowsNames = (candidate: string): void => {
+    const trimmed = candidate.trim().replace(/[. ]+$/, '');
+    if (!trimmed) return;
+    const stem = trimmed.split('.', 1)[0] ?? trimmed;
+    if (WINDOWS_RESERVED_NAME_RE.test(stem)) {
+      pushRule('download_windows_reserved_filename');
+    }
+    if (WINDOWS_SHORT_83_RE.test(trimmed)) {
+      pushRule('download_windows_short_filename');
+    }
+  };
+  checkWindowsNames(rawName);
+
+  // Extract raw extension
+  pushExt(extractExtensionFromName(rawName));
+
+  // Check Unicode NFKC/NFKD compatibility spoofs (e.g. payload\uff0eexe)
+  if (hasUnicodeFilenameSpoof(rawName)) {
+    pushRule('download_unicode_spoof_filename');
+    const nfkc = rawName.normalize('NFKC');
+    checkWindowsNames(nfkc);
+    pushExt(extractExtensionFromName(nfkc));
+  }
+
+  // Check percent-encoded dots, separators, controls, malformed escapes, or percent-encoded extensions
+  if (rawName.includes('%')) {
+    if (MALFORMED_PERCENT_RE.test(rawName) || IIS_UNICODE_ESCAPE_RE.test(rawName)) {
+      pushRule('download_encoded_filename');
+    }
+    if (ENCODED_DOT_OR_SEP_RE.test(rawName)) {
+      pushRule('download_encoded_filename');
+    }
+    if (hasPercentEncodedExtension(rawName)) {
+      pushRule('download_encoded_extension');
+    }
+
+    let current = rawName;
+    for (let pass = 0; pass < 5; pass++) {
+      const decoded = decodePercentRunsStrictUtf8(current);
+      if (decoded === null) {
+        pushRule('download_encoded_filename');
+        break;
+      }
+      if (decoded === current) {
+        break;
+      }
+      current = decoded;
+      if (
+        CONTROL_OR_CRLF_RE.test(current) ||
+        current.includes('/') ||
+        current.includes('\\') ||
+        current === '..' ||
+        /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(current) ||
+        current.includes(':')
+      ) {
+        pushRule('download_encoded_filename');
+      }
+      if (hasUnicodeFilenameSpoof(current)) {
+        pushRule('download_unicode_spoof_filename');
+        pushExt(extractExtensionFromName(current.normalize('NFKC')));
+      }
+      checkWindowsNames(current);
+      pushExt(extractExtensionFromName(current));
+    }
+  }
+
+  return { invalidRuleIds, extensions };
+}
+
+function splitContentDispositionParams(header: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inQuotes) {
+      escaped = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (ch === ';' && !inQuotes) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current) {
+    parts.push(current);
+  }
+  return parts;
+}
+
+function parseContentDisposition(header: string): {
+  filenames: string[];
+  invalidRuleIds: string[];
+} {
+  const filenames: string[] = [];
+  const invalidRuleIds: string[] = [];
+  const pushRule = (ruleId: string): void => {
+    if (!invalidRuleIds.includes(ruleId)) invalidRuleIds.push(ruleId);
+  };
+
+  if (hasNullByte(header)) {
+    pushRule('download_null_byte_filename');
+  }
+  if (CONTROL_OR_CRLF_RE.test(header)) {
+    pushRule('download_control_char_filename');
+  }
+
+  const parts = splitContentDispositionParams(header);
+  for (let i = 1; i < parts.length; i++) {
+    const param = parts[i]!.trim();
+    if (!param) continue;
+    const eqIdx = param.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = param.slice(0, eqIdx).trim().toLowerCase();
+    let val = param.slice(eqIdx + 1).trim();
+
+    if (key === 'filename') {
+      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+        val = val.slice(1, -1).replace(/\\(.)/g, '$1');
+      }
+      filenames.push(val);
+    } else if (key === 'filename*') {
+      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+        val = val.slice(1, -1);
+      }
+      const firstQuote = val.indexOf("'");
+      const secondQuote = firstQuote === -1 ? -1 : val.indexOf("'", firstQuote + 1);
+      if (firstQuote === -1 || secondQuote === -1) {
+        pushRule('download_invalid_content_disposition');
+        continue;
+      }
+      const charset = val.slice(0, firstQuote).trim().toLowerCase();
+      const encodedValue = val.slice(secondQuote + 1);
+      if (
+        charset !== '' &&
+        charset !== 'utf-8' &&
+        charset !== 'utf8' &&
+        charset !== 'iso-8859-1' &&
+        charset !== 'us-ascii'
+      ) {
+        pushRule('download_invalid_content_disposition');
+        continue;
+      }
+      if (
+        MALFORMED_PERCENT_RE.test(encodedValue) ||
+        IIS_UNICODE_ESCAPE_RE.test(encodedValue) ||
+        ENCODED_DOT_OR_SEP_RE.test(encodedValue) ||
+        hasPercentEncodedExtension(encodedValue)
+      ) {
+        pushRule('download_encoded_filename');
+      }
+      const decoded =
+        charset === 'iso-8859-1'
+          ? encodedValue.replace(/%([0-9a-fA-F]{2})/g, (_, h: string) =>
+              String.fromCharCode(parseInt(h, 16))
+            )
+          : decodePercentRunsStrictUtf8(encodedValue);
+      if (decoded === null) {
+        pushRule('download_encoded_filename');
+        continue;
+      }
+      filenames.push(decoded);
+    }
+  }
+
+  return { filenames, invalidRuleIds };
+}
+
+function inspectUrlFilenameSegment(rawUrl: string): FilenameInspectionSummary {
+  const invalidRuleIds: string[] = [];
+  const extensions: string[] = [];
+  const pushRule = (ruleId: string): void => {
+    if (!invalidRuleIds.includes(ruleId)) invalidRuleIds.push(ruleId);
+  };
+  const pushExt = (ext?: string): void => {
+    if (ext && !extensions.includes(ext)) extensions.push(ext);
+  };
+
+  if (hasNullByte(rawUrl)) {
+    pushRule('download_null_byte_filename');
+  }
+  if (CONTROL_OR_CRLF_RE.test(rawUrl)) {
+    pushRule('download_control_char_filename');
+  }
+
+  let clean = rawUrl.trim();
+  const qIdx = clean.indexOf('?');
+  if (qIdx !== -1) clean = clean.slice(0, qIdx);
+  const hIdx = clean.indexOf('#');
+  if (hIdx !== -1) clean = clean.slice(0, hIdx);
+
+  if (clean.includes('\\')) {
+    pushRule('download_path_traversal_filename');
+  }
+
+  let pathname: string;
+  const schemeMatch = URL_SCHEME_AUTHORITY_RE.exec(clean);
+  if (schemeMatch) {
+    const afterSlashes = clean.slice(schemeMatch[0].length);
+    const firstSlash = afterSlashes.indexOf('/');
+    if (firstSlash === -1) {
+      return { invalidRuleIds, extensions };
+    }
+    pathname = afterSlashes.slice(firstSlash);
+  } else {
+    pathname = clean;
+  }
+
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(pathname)) {
+    pushRule('download_path_traversal_filename');
+  }
+
+  if (!pathname || pathname.endsWith('/')) {
+    return { invalidRuleIds, extensions };
+  }
+
+  const lastSlash = pathname.lastIndexOf('/');
+  const segment = lastSlash === -1 ? pathname : pathname.slice(lastSlash + 1);
+  if (!segment) {
+    return { invalidRuleIds, extensions };
+  }
+
+  pushExt(extractExtensionFromName(segment));
+
+  if (hasUnicodeFilenameSpoof(segment)) {
+    pushRule('download_unicode_spoof_filename');
+    pushExt(extractExtensionFromName(segment.normalize('NFKC')));
+  }
+
+  if (segment.includes('%')) {
+    if (
+      MALFORMED_PERCENT_RE.test(segment) ||
+      IIS_UNICODE_ESCAPE_RE.test(segment) ||
+      ENCODED_DOT_OR_SEP_RE.test(segment)
+    ) {
+      pushRule('download_encoded_filename');
+    }
+    if (hasPercentEncodedExtension(segment)) {
+      pushRule('download_encoded_extension');
+    }
+    let current = segment;
+    for (let pass = 0; pass < 5; pass++) {
+      const decoded = decodePercentRunsStrictUtf8(current);
+      if (decoded === null) {
+        pushRule('download_encoded_filename');
+        break;
+      }
+      if (decoded === current) {
+        break;
+      }
+      current = decoded;
+      if (
+        CONTROL_OR_CRLF_RE.test(current) ||
+        current.includes('/') ||
+        current.includes('\\') ||
+        current === '..' ||
+        /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(current)
+      ) {
+        pushRule('download_encoded_filename');
+      }
+      if (hasUnicodeFilenameSpoof(current)) {
+        pushRule('download_unicode_spoof_filename');
+        pushExt(extractExtensionFromName(current.normalize('NFKC')));
+      }
+      pushExt(extractExtensionFromName(current));
+    }
+  }
+
+  return { invalidRuleIds, extensions };
+}
 
 function extractExtensionFromName(name: string): string | undefined {
   let clean = name.trim();
@@ -603,15 +1042,62 @@ export function inspectDownload(
     addFinding('invalid_size', 'download_invalid_max_bytes', 'block');
   }
 
-  // Reject NUL bytes (raw or percent-encoded) in filename or URL.
-  if (hasNullByte(input.filename) || hasNullByte(input.url)) {
-    addFinding('invalid_filename', 'download_null_byte_filename', 'block');
+  // Reject NUL bytes, traversal, control/CRLF chars, Windows reserved/short names,
+  // percent-encoded extensions, and NFKC spoofs across filename, Content-Disposition, and URL.
+  const candidateExtensions: string[] = [];
+  const pushCandidateExt = (ext?: string): void => {
+    if (ext && !candidateExtensions.includes(ext)) {
+      candidateExtensions.push(ext);
+    }
+  };
+
+  let primaryFilenameExt: string | undefined;
+  let dispositionFilenameExt: string | undefined;
+  let primaryUrlExt: string | undefined;
+
+  if (input.filename !== undefined) {
+    const fnSummary = inspectFilenameCandidate(input.filename);
+    for (const ruleId of fnSummary.invalidRuleIds) {
+      addFinding('invalid_filename', ruleId, 'block');
+    }
+    primaryFilenameExt = fnSummary.extensions[0];
+    for (const ext of fnSummary.extensions) {
+      pushCandidateExt(ext);
+    }
+  }
+
+  if (input.contentDisposition !== undefined) {
+    const cdParsed = parseContentDisposition(input.contentDisposition);
+    for (const ruleId of cdParsed.invalidRuleIds) {
+      addFinding('invalid_filename', ruleId, 'block');
+    }
+    for (const cdName of cdParsed.filenames) {
+      const cdSummary = inspectFilenameCandidate(cdName);
+      for (const ruleId of cdSummary.invalidRuleIds) {
+        addFinding('invalid_filename', ruleId, 'block');
+      }
+      if (!dispositionFilenameExt && cdSummary.extensions.length > 0) {
+        dispositionFilenameExt = cdSummary.extensions[0];
+      }
+      for (const ext of cdSummary.extensions) {
+        pushCandidateExt(ext);
+      }
+    }
+  }
+
+  if (input.url !== undefined) {
+    const urlSummary = inspectUrlFilenameSegment(input.url);
+    for (const ruleId of urlSummary.invalidRuleIds) {
+      addFinding('invalid_filename', ruleId, 'block');
+    }
+    primaryUrlExt = urlSummary.extensions[0];
+    for (const ext of urlSummary.extensions) {
+      pushCandidateExt(ext);
+    }
   }
 
   const normalizedContentType = normalizeContentType(input.contentType);
-  const filenameExt = input.filename ? extractExtensionFromName(input.filename) : undefined;
-  const urlExt = input.url ? extractExtensionFromUrl(input.url) : undefined;
-  const extension = filenameExt ?? urlExt;
+  const extension = primaryFilenameExt ?? dispositionFilenameExt ?? primaryUrlExt;
   const detectedType = input.bytes ? detectMagicFileType(input.bytes) : undefined;
 
   // 1. Byte size validation
@@ -637,9 +1123,9 @@ export function inspectDownload(
     addFinding('max_bytes_exceeded', `download_max_bytes_exceeded:${rawMaxBytes}`, 'block');
   }
 
-  // 2. Dangerous extension check (check both filename and URL extensions if both provided)
-  for (const candidateExt of [filenameExt, urlExt]) {
-    if (candidateExt && DANGEROUS_EXTENSIONS.has(candidateExt)) {
+  // 2. Dangerous extension check (check all raw, decoded, NFKC, and Content-Disposition extensions)
+  for (const candidateExt of candidateExtensions) {
+    if (DANGEROUS_EXTENSIONS.has(candidateExt)) {
       addFinding(
         'dangerous_extension',
         `download_dangerous_extension:${candidateExt}`,
@@ -793,5 +1279,177 @@ export function inspectDownload(
     ...(normalizedContentType !== undefined ? { normalizedContentType } : {}),
     ...(extension !== undefined ? { extension } : {}),
     ...(effectiveByteLength !== undefined ? { byteLength: effectiveByteLength } : {}),
+  };
+}
+
+/**
+ * Validates and confines a download filename strictly inside `targetRoot` using symlink-safe
+ * realpath resolution from `paths`. Fails closed on traversal, control/CRLF chars, Windows reserved
+ * or 8.3 short names, percent-encoded extensions, Unicode NFKC spoofs, deny-glob matches,
+ * symlink escapes, or existing symlink targets.
+ */
+export function sanitizeDownloadTarget(
+  filename: string,
+  targetRoot: string
+): SanitizedDownloadTarget {
+  if (
+    typeof targetRoot !== 'string' ||
+    targetRoot.trim().length === 0 ||
+    hasNullByte(targetRoot)
+  ) {
+    return {
+      allowed: false,
+      reason: 'outside_allow_roots',
+      ruleId: 'download_invalid_target_root',
+    };
+  }
+
+  if (typeof filename !== 'string' || filename.length === 0) {
+    return {
+      allowed: false,
+      reason: 'invalid_filename',
+      ruleId: 'download_invalid_filename',
+    };
+  }
+
+  if (filename !== filename.trim() || /[. ]+$/.test(filename)) {
+    return {
+      allowed: false,
+      reason: 'invalid_filename',
+      ruleId: 'download_invalid_filename',
+    };
+  }
+
+  const fnSummary = inspectFilenameCandidate(filename);
+  if (fnSummary.invalidRuleIds.length > 0) {
+    return {
+      allowed: false,
+      reason: 'invalid_filename',
+      ruleId: fnSummary.invalidRuleIds[0]!,
+    };
+  }
+
+  let resolvedRoot: string;
+  try {
+    resolvedRoot = resolvePathSymlinkSafe(targetRoot);
+  } catch (err) {
+    if (
+      err instanceof SymlinkLoopError ||
+      (err as NodeJS.ErrnoException)?.code === 'ELOOP'
+    ) {
+      return {
+        allowed: false,
+        reason: 'symlink_loop',
+        ruleId: 'path_symlink_loop',
+      };
+    }
+    return {
+      allowed: false,
+      reason: 'outside_allow_roots',
+      ruleId: 'download_invalid_target_root',
+    };
+  }
+
+  const candidatePath = join(resolvedRoot, filename);
+
+  // Reject any pre-existing symlink at the exact destination path inside targetRoot.
+  try {
+    const st = lstatSync(candidatePath);
+    if (st.isSymbolicLink()) {
+      return {
+        allowed: false,
+        reason: 'outside_allow_roots',
+        ruleId: 'download_symlink_target',
+      };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      return {
+        allowed: false,
+        reason: 'symlink_loop',
+        ruleId: 'path_symlink_loop',
+      };
+    }
+    // ENOENT / ENOTDIR is expected for a new download target.
+  }
+
+  const pathCheck = checkPath(candidatePath, {
+    allowRoots: [resolvedRoot],
+    useDefaultDenyGlobs: true,
+    baseDir: resolvedRoot,
+  });
+
+  if (!pathCheck.allowed || !pathCheck.resolvedPath) {
+    return {
+      allowed: false,
+      reason: pathCheck.reason ?? 'outside_allow_roots',
+      ruleId: pathCheck.ruleId ?? 'path_outside_allow_roots',
+    };
+  }
+
+  return {
+    allowed: true,
+    safeFilename: filename,
+    resolvedPath: pathCheck.resolvedPath,
+  };
+}
+
+/**
+ * Creates a strict streaming cumulative byte limiter independent of any spoofed `Content-Length`.
+ * Throws `DownloadSizeLimitError` immediately once cumulative received bytes exceed `maxBytes`.
+ */
+export function createDownloadSizeLimiter(maxBytes: number): DownloadSizeLimiter {
+  if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes < 0) {
+    throw new DownloadSizeLimitError(
+      0,
+      0,
+      `mcp-cordon: invalid maxBytes limit (${String(maxBytes)})`
+    );
+  }
+
+  let received = 0;
+  let exceeded = false;
+
+  const push = (chunk: Uint8Array | string): number => {
+    const chunkLen =
+      typeof chunk === 'string'
+        ? Buffer.byteLength(chunk, 'utf8')
+        : chunk.byteLength;
+    received += chunkLen;
+    if (received > maxBytes) {
+      exceeded = true;
+      throw new DownloadSizeLimitError(maxBytes, received);
+    }
+    return received;
+  };
+
+  return {
+    get maxBytes(): number {
+      return maxBytes;
+    },
+    get bytesReceived(): number {
+      return received;
+    },
+    get exceeded(): boolean {
+      return exceeded;
+    },
+    push,
+    asTransform(): Transform {
+      return new Transform({
+        transform(
+          chunk: Buffer | Uint8Array | string,
+          _encoding: BufferEncoding,
+          callback: TransformCallback
+        ): void {
+          try {
+            push(chunk);
+            callback(null, chunk);
+          } catch (err) {
+            callback(err as Error);
+          }
+        },
+      });
+    },
   };
 }

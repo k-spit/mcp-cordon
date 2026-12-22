@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import ssl
+import threading
+from typing import Any, Mapping
 
 import pytest
 
 from mcp_cordon import (
+    EgressBlockedError,
     OutboundUrlPolicy,
+    PinnedHTTPConnection,
+    PinnedHTTPSConnection,
     check_ip_address,
     check_outbound_url,
     parse_cidr,
     parse_ip_address,
+    resolve_and_validate_host,
+    safe_request_with_pinned_dns,
+    sanitize_redirect_headers,
+    validate_http_headers,
     validate_redirect_chain,
     validate_redirect_hop,
     validate_resolved_addresses,
@@ -52,12 +63,21 @@ def test_shared_url_policy_and_ssrf_vectors() -> None:
         assert res.allowed is tc["expectedAllowed"], f"Case {tc['id']} ({target_url})"
         if "expectedReason" in tc:
             assert res.reason == tc["expectedReason"], f"Case {tc['id']} reason"
+        if "expectedNormalizedUrl" in tc:
+            assert res.normalized_url == tc["expectedNormalizedUrl"], (
+                f"Case {tc['id']} normalized_url"
+            )
 
 
 def test_shared_dns_resolution_vectors() -> None:
     vectors = _load_vectors()
     for tc in vectors["dnsCases"]:
-        res = validate_resolved_addresses(tc["url"], tc["resolvedIps"], tc["policy"])
+        res = validate_resolved_addresses(
+            tc["url"],
+            tc["resolvedIps"],
+            tc["policy"],
+            cname_chain=tc.get("cnameChain"),
+        )
         assert res.allowed is tc["expectedAllowed"], f"Case {tc['id']} allowed"
         if "expectedReason" in tc:
             assert res.reason == tc["expectedReason"], f"Case {tc['id']} reason"
@@ -66,7 +86,13 @@ def test_shared_dns_resolution_vectors() -> None:
 def test_shared_redirect_chain_vectors() -> None:
     vectors = _load_vectors()
     for tc in vectors["redirectCases"]:
-        res = validate_redirect_chain(tc["initialUrl"], tc["hops"], tc["policy"])
+        res = validate_redirect_chain(
+            tc["initialUrl"],
+            tc["hops"],
+            tc["policy"],
+            initial_resolved_ips=tc.get("initialResolvedIps"),
+            initial_cname_chain=tc.get("initialCnameChain"),
+        )
         assert res.allowed is tc["expectedAllowed"], f"Case {tc['id']} allowed"
         if "expectedFinalUrl" in tc:
             assert res.final_url == tc["expectedFinalUrl"], f"Case {tc['id']} final_url"
@@ -223,3 +249,368 @@ def test_b5_nb1_nb6_nb7_nb8_regressions() -> None:
     )
     assert bare_str.allowed is False
     assert bare_str.reason == "invalid_ip"
+
+
+def test_p0_2_and_p2_7_encoding_length_and_punycode() -> None:
+    policy = {"allowed_domains": ["*.example.com", "api.example.com"]}
+
+    for bad_url in [
+        "https://api.example.com/%00",
+        "https://api.example.com/%09",
+        "https://api.example.com/%0a",
+        "https://api.example.com/%0b",
+        "https://api.example.com/%0c",
+        "https://api.example.com/%0d",
+        "https://api.example.com/%c1%9c",
+        "https://api.example.com/%250a",
+        "https://api.example.com/%250d",
+        "https://api.example.com/%25c0%25af",
+    ]:
+        res = check_outbound_url(bad_url, policy)
+        assert res.allowed is False, f"Expected {bad_url} blocked"
+        assert res.reason == "encoding_smuggling"
+
+    assert (
+        check_outbound_url(
+            "https://api.example.com/search?discount=50%25&q=hello%20world", policy
+        ).allowed
+        is True
+    )
+
+    # URL length bounds: raw and post-NFKC (U+FDFA expands 18x)
+    expanded = "https://api.example.com/" + ("\ufdfa" * 20)
+    assert len(expanded) < 128
+    len_res = check_outbound_url(expanded, {**policy, "max_url_length": 256})
+    assert len_res.allowed is False
+    assert len_res.reason == "invalid_url"
+    assert len_res.rule_id == "egress_url_too_long"
+
+    huge_ascii = "https://api.example.com/" + ("a" * 8200)
+    assert check_outbound_url(huge_ascii, policy).rule_id == "egress_url_too_long"
+
+    huge_nfkc = "https://api.example.com/" + ("\ufdfa" * 500)
+    assert len(huge_nfkc) < 8192
+    assert check_outbound_url(huge_nfkc, policy).rule_id == "egress_url_too_long"
+
+    # Strict RFC 3492 punycode validation
+    assert (
+        check_outbound_url("https://xn--zzzzzzzzzzz.example.com/", policy).reason
+        == "invalid_host"
+    )
+    assert (
+        check_outbound_url("https://xn--9999999999.example.com/", policy).reason
+        == "invalid_host"
+    )
+    assert (
+        check_outbound_url("https://xn--abc-.example.com/", policy).reason
+        == "invalid_host"
+    )
+    assert (
+        check_outbound_url("https://xn---a.example.com/", policy).reason
+        == "invalid_host"
+    )
+    assert (
+        check_outbound_url("https://xn--bcher-kva.example.com/books", policy).allowed
+        is True
+    )
+    # 10 'z's (xn--zzzzzzzzzz) is mathematically valid RFC 3492 punycode for CJK "衞箥糪縖"
+    assert (
+        check_outbound_url("https://xn--zzzzzzzzzz.example.com/", policy).allowed
+        is True
+    )
+
+
+def test_p1_5_redirect_header_sanitization_and_http_header_validation() -> None:
+    headers = {
+        "Authorization": "Bearer secret-token",
+        "Proxy-Authorization": "Basic abc",
+        "Cookie": "session=xyz",
+        "X-Trace-Id": "req-123",
+    }
+
+    assert (
+        sanitize_redirect_headers(
+            "https://api.example.com/v1", "https://api.example.com:443/v2", headers
+        )
+        == headers
+    )
+
+    for target in [
+        "https://cdn.example.com/v2",
+        "http://api.example.com/v2",
+        "https://api.example.com:8443/v2",
+        "not-a-valid-url",
+    ]:
+        assert sanitize_redirect_headers(
+            "https://api.example.com/v1", target, headers
+        ) == {"X-Trace-Id": "req-123"}
+
+    assert validate_http_headers(headers).valid is True
+    assert validate_http_headers({"Bad Header": "val"}).reason == "invalid_header_name"
+
+    for bad_val in [
+        "ok\r\nX-Injected: 1",
+        "ok\nX-Injected: 1",
+        "ok\rX-Injected: 1",
+        "ok\x00null",
+        "ok\x07bell",
+        "ok\u0085nel",
+        "ok\u2028ls",
+        "ok\u2029ps",
+        "ok\u010d\u010acrlf",
+        "café",
+    ]:
+        res = validate_http_headers({"X-Custom": bad_val})
+        assert res.valid is False
+        assert res.reason == "invalid_header_value"
+
+
+def test_p0_1_and_p1_6_dns_rebinding_pinned_connections_and_cname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = OutboundUrlPolicy(allowed_domains=("rebind.example.com", "cdn.example.com"))
+
+    dns_ok = validate_resolved_addresses(
+        "https://rebind.example.com/data",
+        ["93.184.216.34", "2606:4700:4700::1111"],
+        policy,
+        cname_chain=["d1234.cloudfront.net."],
+    )
+    assert dns_ok.allowed is True
+    assert dns_ok.validated_ips == ("93.184.216.34", "2606:4700:4700::1111")
+
+    # Verify PinnedHTTPSConnection connects directly to pinned_ip while preserving TLS SNI & Host
+    dialed: list[tuple[str, int]] = []
+    wrapped_sni: list[str | None] = []
+
+    class FakeContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def wrap_socket(self, sock: Any, *, server_hostname: str | None = None) -> Any:
+            wrapped_sni.append(server_hostname)
+            return sock
+
+    conn = PinnedHTTPSConnection(
+        "rebind.example.com",
+        port=443,
+        pinned_ip="93.184.216.34",
+        context=FakeContext(),  # type: ignore[arg-type]
+    )
+
+    def fake_create_connection(
+        address: tuple[str, int], *_args: Any, **_kwargs: Any
+    ) -> object:
+        dialed.append(address)
+        return object()
+
+    monkeypatch.setattr(conn, "_create_connection", fake_create_connection)
+    conn.connect()
+    assert dialed == [("93.184.216.34", 443)]
+    assert wrapped_sni == ["rebind.example.com"]
+    assert conn.host == "rebind.example.com"
+
+    # TTL=0 DNS rebinding simulation against 127.0.0.1, 0.0.0.0, and 169.254.169.254
+    for rebound_ip in ("127.0.0.1", "0.0.0.0", "169.254.169.254"):
+        calls = {"n": 0}
+
+        def rebinding_resolver(_host: str, _port: int) -> list[str]:
+            calls["n"] += 1
+            return ["93.184.216.34"] if calls["n"] == 1 else [rebound_ip]
+
+        captured: dict[str, Any] = {}
+
+        class MockResponse:
+            status = 200
+
+            def getheaders(self) -> list[tuple[str, str]]:
+                return [("Content-Type", "text/plain")]
+
+            def read(self, _n: int = -1) -> bytes:
+                return b"ok"
+
+        class MockConn:
+            def __init__(self, **kwargs: Any) -> None:
+                captured.update(kwargs)
+
+            def request(
+                self,
+                method: str,
+                path: str,
+                body: Any = None,
+                headers: Mapping[str, str] | None = None,
+            ) -> None:
+                captured["method"] = method
+                captured["path"] = path
+                captured["headers"] = dict(headers or {})
+
+            def getresponse(self) -> MockResponse:
+                return MockResponse()
+
+            def close(self) -> None:
+                pass
+
+        resp = safe_request_with_pinned_dns(
+            "https://rebind.example.com/v1/resource",
+            policy,
+            resolver=rebinding_resolver,
+            connection_factory=lambda **kw: MockConn(**kw),
+        )
+        assert calls["n"] == 1
+        assert resp.status == 200
+        assert resp.validated_ips == ("93.184.216.34",)
+        assert captured["pinned_ip"] == "93.184.216.34"
+        assert captured["host"] == "rebind.example.com"
+        assert captured["headers"]["Host"] == "rebind.example.com"
+
+        # Call 2 hits rebound IP and fails closed BEFORE connecting
+        conn_invoked = {"called": False}
+
+        def fail_if_called(**_kw: Any) -> Any:
+            conn_invoked["called"] = True
+            return MockConn()
+
+        with pytest.raises(EgressBlockedError) as exc_info:
+            safe_request_with_pinned_dns(
+                "https://rebind.example.com/v1/resource",
+                policy,
+                resolver=rebinding_resolver,
+                connection_factory=fail_if_called,
+            )
+        assert exc_info.value.reason == "ssrf_blocked"
+        assert conn_invoked["called"] is False
+
+    # Mixed multi-record A/AAAA via resolve_and_validate_host
+    for mixed in (
+        ["93.184.216.34", "127.0.0.1"],
+        ["93.184.216.34", "0.0.0.0"],
+        ["93.184.216.34", "::1"],
+    ):
+        res = resolve_and_validate_host(
+            "https://rebind.example.com/v1",
+            policy,
+            resolver=lambda _h, _p, ips=mixed: ips,
+        )
+        assert res.allowed is False
+        assert res.reason == "ssrf_blocked"
+
+    # CNAME blocking via resolve_and_validate_host
+    cname_res = resolve_and_validate_host(
+        "https://rebind.example.com/v1",
+        policy,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        cname_resolver=lambda h: ["metadata.google.internal"]
+        if h == "rebind.example.com"
+        else [],
+    )
+    assert cname_res.allowed is False
+    assert cname_res.reason == "ssrf_blocked"
+
+    # CNAME loop fails closed with invalid_host
+    cname_loop = resolve_and_validate_host(
+        "https://rebind.example.com/v1",
+        policy,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        cname_resolver=lambda h: ["alias.example.net"]
+        if h == "rebind.example.com"
+        else ["rebind.example.com"],
+    )
+    assert cname_loop.allowed is False
+    assert cname_loop.reason == "invalid_host"
+
+    # Cross-origin redirect in safe_request_with_pinned_dns strips Authorization & Cookie
+    seen_headers_per_hop: list[dict[str, str]] = []
+
+    class RedirectMockResp:
+        def __init__(self, status: int, hdrs: list[tuple[str, str]], data: bytes) -> None:
+            self.status = status
+            self._hdrs = hdrs
+            self._data = data
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return self._hdrs
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._data
+
+    class RedirectMockConn:
+        def __init__(self, **kwargs: Any) -> None:
+            self._host = kwargs["host"]
+
+        def request(
+            self,
+            _method: str,
+            _path: str,
+            body: Any = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> None:
+            seen_headers_per_hop.append(dict(headers or {}))
+
+        def getresponse(self) -> RedirectMockResp:
+            if self._host == "rebind.example.com":
+                return RedirectMockResp(
+                    302, [("Location", "https://cdn.example.com/final")], b""
+                )
+            return RedirectMockResp(200, [], b"done")
+
+        def close(self) -> None:
+            pass
+
+    redir_resp = safe_request_with_pinned_dns(
+        "https://rebind.example.com/start",
+        policy,
+        headers={
+            "Authorization": "Bearer top-secret",
+            "Cookie": "sid=123",
+            "X-Keep": "yes",
+        },
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        connection_factory=lambda **kw: RedirectMockConn(**kw),
+    )
+    assert redir_resp.final_url == "https://cdn.example.com/final"
+    assert redir_resp.redirect_count == 1
+    assert seen_headers_per_hop[0].get("Authorization") == "Bearer top-secret"
+    assert seen_headers_per_hop[0].get("Cookie") == "sid=123"
+    assert "Authorization" not in seen_headers_per_hop[1]
+    assert "Cookie" not in seen_headers_per_hop[1]
+    assert seen_headers_per_hop[1].get("X-Keep") == "yes"
+
+    # Real local loopback HTTP server verifies PinnedHTTPConnection connects to pinned_ip + sends virtual Host header
+    observed_host: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            observed_host.append(self.headers.get("Host"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"pinned-py-ok")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        live = safe_request_with_pinned_dns(
+            f"http://virtual.example.test:{port}/ping",
+            OutboundUrlPolicy(
+                allowed_domains=("virtual.example.test",),
+                allowed_protocols=("http:",),
+                allowed_ports=(port,),
+                allow_private_networks=True,
+            ),
+            resolver=lambda _h, _p: ["127.0.0.1"],
+        )
+        assert live.status == 200
+        assert live.body == b"pinned-py-ok"
+        assert observed_host == [f"virtual.example.test:{port}"]
+        assert isinstance(
+            PinnedHTTPConnection("virtual.example.test", port=port, pinned_ip="127.0.0.1"),
+            PinnedHTTPConnection,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()

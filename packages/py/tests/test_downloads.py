@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from mcp_cordon import (
     DownloadInspectionInput,
     DownloadPolicyOptions,
+    DownloadSizeLimiter,
+    DownloadSizeLimitError,
     detect_magic_file_type,
     inspect_download,
+    sanitize_download_target,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -24,6 +31,7 @@ def test_shared_download_vectors_with_zero_auto_execute_invariant() -> None:
             DownloadInspectionInput(
                 url=tc.get("url"),
                 filename=tc.get("filename"),
+                content_disposition=tc.get("contentDisposition"),
                 content_type=tc.get("contentType"),
                 byte_length=tc.get("byteLength"),
                 data=data,
@@ -137,3 +145,86 @@ def test_tar_ustar_and_adversarial_download_edge_cases() -> None:
     # N5: bzip2 and xz magic sniffers
     assert detect_magic_file_type(bytes.fromhex("425a6839")) == "bzip2"
     assert detect_magic_file_type(bytes.fromhex("fd377a585a00")) == "xz"
+
+
+def test_p1_4_content_disposition_target_sanitization_and_stream_limiter(
+    tmp_path: Path,
+) -> None:
+    # Benign RFC 5987 Content-Disposition allowed
+    benign_cd = inspect_download(
+        {
+            "content_disposition": "attachment; filename*=UTF-8''quarterly%20report.pdf",
+            "content_type": "application/pdf",
+            "data": bytes.fromhex("255044462d312e370a"),
+            "byte_length": 10,
+        }
+    )
+    assert benign_cd.verdict == "allow"
+    assert benign_cd.extension == ".pdf"
+
+    # Dual filename= + filename*= catches spoof in either parameter
+    spoofed_dual = inspect_download(
+        {
+            "content_disposition": 'attachment; filename="safe.pdf"; filename*=UTF-8\'\'evil.ex%65',
+            "content_type": "application/pdf",
+        }
+    )
+    assert spoofed_dual.verdict == "block"
+    assert "invalid_filename" in spoofed_dual.reasons
+    assert "dangerous_extension" in spoofed_dual.reasons
+
+    # URL percent-encoded extension
+    url_enc = inspect_download(
+        {"url": "https://cdn.example.com/files/evil%2eexe", "content_type": "text/plain"}
+    )
+    assert url_enc.verdict == "block"
+    assert "invalid_filename" in url_enc.reasons
+    assert "dangerous_extension" in url_enc.reasons
+
+    # sanitize_download_target confinement & symlink escape inside target_root
+    target_root = tmp_path / "downloads"
+    outside = tmp_path / "outside"
+    target_root.mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+    os.symlink(outside / "secret.txt", target_root / "escape.txt")
+    os.symlink(target_root / "other.txt", target_root / "internal-link.txt")
+
+    ok = sanitize_download_target("report.pdf", target_root)
+    assert ok.allowed is True
+    assert ok.safe_filename == "report.pdf"
+    assert ok.resolved_path == str(target_root / "report.pdf")
+
+    for bad_name in [
+        "../../etc/cron.d/pwn.txt",
+        "..\\..\\evil.txt",
+        "/etc/passwd.txt",
+        "evil\r\n.txt",
+        "payload\uff0eexe",
+        "payload%2eexe",
+        "evil.ex%65",
+        "CON.txt",
+        "EVIL~1.TXT",
+        ".env",
+        "escape.txt",
+        "internal-link.txt",
+    ]:
+        res = sanitize_download_target(bad_name, target_root)
+        assert res.allowed is False, f"Expected {bad_name!r} rejected"
+
+    # Spoofed Content-Length: 100 vs 2 MiB chunked stream
+    max_bytes = 256 * 1024
+    assert (
+        inspect_download(
+            {"filename": "report.txt", "content_type": "text/plain", "byte_length": 100},
+            {"max_bytes": max_bytes},
+        ).verdict
+        == "allow"
+    )
+
+    stream_2mib = io.BytesIO(b"A" * (2 * 1024 * 1024))
+    limiter = DownloadSizeLimiter(max_bytes)
+    with pytest.raises(DownloadSizeLimitError):
+        limiter.read_stream(stream_2mib, chunk_size=64 * 1024)
+    assert limiter.exceeded is True
+    assert limiter.bytes_received == max_bytes + 64 * 1024

@@ -1,15 +1,24 @@
-"""Download content-type, extension, byte-size, and leading magic-byte inspection.
+"""Download content-type, extension, byte-size, leading magic-byte inspection,
+filename/Content-Disposition sanitization, symlink-safe target confinement,
+and streaming cumulative byte-limit enforcement.
 
 Provides spoof/mismatch detection and a strict `auto_execute: False` invariant.
-Strictly zero runtime dependencies and zero filesystem/network I/O.
+Strictly zero runtime dependencies (Python stdlib only).
+Core `inspect_download` and `detect_magic_file_type` remain strictly zero-I/O.
 """
 
 from __future__ import annotations
 
+import errno
 import math
+import os
 import re
+import stat
+import unicodedata
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping
+from typing import Any, Iterable, Iterator, Literal, Mapping
+
+from .paths import SymlinkLoopError, check_path, resolve_path_symlink_safe
 
 DownloadVerdict = Literal["allow", "quarantine", "block"]
 
@@ -261,16 +270,131 @@ _ARCHIVE_CONTENT_TYPES: frozenset[str] = frozenset(
 )
 
 _URL_SCHEME_AUTHORITY_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9+.-]*://")
-_ENCODED_NULL_RE = re.compile(r"%00", re.IGNORECASE)
+_ENCODED_NULL_RE = re.compile(r"%(?:25)*00", re.IGNORECASE)
+_CONTROL_OR_CRLF_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u010d\u010a]")
+_WINDOWS_RESERVED_NAME_RE = re.compile(
+    r"\A(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)\Z", re.IGNORECASE
+)
+_WINDOWS_SHORT_83_RE = re.compile(
+    r"\A[A-Za-z0-9!#$%&'()\-@^_{}]{1,6}~[1-9](?:\.[^.]*)?\Z"
+)
+_MALFORMED_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
+_IIS_UNICODE_ESCAPE_RE = re.compile(r"%(?:25)*u[0-9a-fA-F]{4}", re.IGNORECASE)
+_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+_ENCODED_DOT_OR_SEP_RE = re.compile(
+    r"%(?:25)*(?:2e|2f|5c|0[0-9a-fA-F]|1[0-9a-fA-F]|7f)", re.IGNORECASE
+)
+_PERCENT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
+_TRAVERSAL_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+_URL_TRAVERSAL_SEG_RE = re.compile(r"(?:^|/)\.\.(?:/|$)")
+_UNICODE_DANGEROUS_NORMALIZED_RE = re.compile(r"[/\\.:<>\x00-\x1f\x7f]")
+_UNICODE_EXTRA_LOOKALIKE_RE = re.compile(r"[\u3002\uff61\u2215\u2216\u29f5]")
 
 
 @dataclass(frozen=True)
 class DownloadInspectionInput:
     url: str | None = None
     filename: str | None = None
+    content_disposition: str | None = None
     content_type: str | None = None
     byte_length: int | None = None
     data: bytes | bytearray | memoryview | None = None
+
+
+@dataclass(frozen=True)
+class SanitizedDownloadTarget:
+    allowed: bool
+    safe_filename: str | None = None
+    resolved_path: str | None = None
+    reason: str | None = None
+    rule_id: str | None = None
+
+
+class DownloadSizeLimitError(ValueError):
+    """Raised when cumulative received download bytes exceed the configured max_bytes cap."""
+
+    def __init__(
+        self, max_bytes: int, bytes_received: int, message: str | None = None
+    ) -> None:
+        super().__init__(
+            message
+            or f"Download size limit exceeded: received {bytes_received} bytes (max {max_bytes})"
+        )
+        self.max_bytes = max_bytes
+        self.bytes_received = bytes_received
+        self.code = "MCP_CORDON_DOWNLOAD_SIZE_EXCEEDED"
+
+
+class DownloadSizeLimiter:
+    """Enforces a strict cumulative received-byte cap independent of spoofed Content-Length."""
+
+    def __init__(self, max_bytes: int) -> None:
+        if (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, (int, float))
+            or not math.isfinite(max_bytes)
+            or max_bytes < 0
+        ):
+            raise DownloadSizeLimitError(
+                0, 0, f"mcp-cordon: invalid max_bytes limit ({max_bytes!r})"
+            )
+        self._max_bytes: int = int(max_bytes)
+        self._bytes_received: int = 0
+        self._exceeded: bool = False
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def bytes_received(self) -> int:
+        return self._bytes_received
+
+    @property
+    def exceeded(self) -> bool:
+        return self._exceeded
+
+    def feed(self, chunk: bytes | bytearray | memoryview | str | int) -> int:
+        if isinstance(chunk, bool):
+            raise TypeError("mcp-cordon: chunk cannot be a bool.")
+        if isinstance(chunk, int):
+            if chunk < 0:
+                raise ValueError("mcp-cordon: chunk length must be non-negative.")
+            chunk_len = chunk
+        elif isinstance(chunk, str):
+            chunk_len = len(chunk.encode("utf-8"))
+        else:
+            chunk_len = len(chunk)
+
+        self._bytes_received += chunk_len
+        if self._bytes_received > self._max_bytes:
+            self._exceeded = True
+            raise DownloadSizeLimitError(self._max_bytes, self._bytes_received)
+        return self._bytes_received
+
+    def iter_chunks(
+        self, chunks: Iterable[bytes | bytearray | memoryview]
+    ) -> Iterator[bytes]:
+        for chunk in chunks:
+            raw = bytes(chunk)
+            self.feed(raw)
+            yield raw
+
+    def read_stream(self, stream: Any, chunk_size: int = 65536) -> bytes:
+        if chunk_size <= 0:
+            raise ValueError("mcp-cordon: chunk_size must be positive.")
+        buf = bytearray()
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                raw = chunk.encode("utf-8")
+            else:
+                raw = bytes(chunk)
+            self.feed(raw)
+            buf.extend(raw)
+        return bytes(buf)
 
 
 @dataclass(frozen=True)
@@ -306,6 +430,9 @@ def _coerce_download_input(
     return DownloadInspectionInput(
         url=item.get("url"),
         filename=item.get("filename"),
+        content_disposition=item.get(
+            "content_disposition", item.get("contentDisposition")
+        ),
         content_type=item.get("content_type", item.get("contentType")),
         byte_length=item.get("byte_length", item.get("byteLength")),
         data=item.get("data", item.get("bytes")),
@@ -459,7 +586,323 @@ def _extract_extension_from_url(url: str) -> str | None:
 
 
 def _has_null_byte(value: str | None) -> bool:
-    return isinstance(value, str) and ("\x00" in value or _ENCODED_NULL_RE.search(value) is not None)
+    return isinstance(value, str) and (
+        "\x00" in value or _ENCODED_NULL_RE.search(value) is not None
+    )
+
+
+def _decode_percent_runs_strict_utf8(text: str) -> str | None:
+    failed = False
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal failed
+        if failed:
+            return match.group(0)
+        run = match.group(0)
+        raw_bytes = bytes(int(run[j + 1 : j + 3], 16) for j in range(0, len(run), 3))
+        try:
+            return raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            failed = True
+            return run
+
+    decoded = _PERCENT_RUN_RE.sub(_repl, text)
+    return None if failed else decoded
+
+
+def _has_unicode_filename_spoof(value: str) -> bool:
+    if _UNICODE_EXTRA_LOOKALIKE_RE.search(value) is not None:
+        return True
+    for ch in value:
+        if ord(ch) < 0x80:
+            continue
+        nfkc = unicodedata.normalize("NFKC", ch)
+        nfkd = unicodedata.normalize("NFKD", ch)
+        if nfkc != ch or nfkd != ch:
+            if (
+                _UNICODE_DANGEROUS_NORMALIZED_RE.search(nfkc) is not None
+                or _UNICODE_DANGEROUS_NORMALIZED_RE.search(nfkd) is not None
+            ):
+                return True
+    return False
+
+
+def _has_percent_encoded_extension(basename: str) -> bool:
+    last_dot = basename.rfind(".")
+    if last_dot <= 0 or last_dot == len(basename) - 1:
+        return False
+    return _PERCENT_HEX_RE.search(basename[last_dot + 1 :]) is not None
+
+
+def _inspect_filename_candidate(raw_name: str) -> tuple[list[str], list[str]]:
+    invalid_rule_ids: list[str] = []
+    extensions: list[str] = []
+
+    def push_rule(rule_id: str) -> None:
+        if rule_id not in invalid_rule_ids:
+            invalid_rule_ids.append(rule_id)
+
+    def push_ext(ext: str | None) -> None:
+        if ext and ext not in extensions:
+            extensions.append(ext)
+
+    if not isinstance(raw_name, str) or len(raw_name) == 0:
+        push_rule("download_invalid_filename")
+        return invalid_rule_ids, extensions
+
+    if _has_null_byte(raw_name):
+        push_rule("download_null_byte_filename")
+
+    if _CONTROL_OR_CRLF_RE.search(raw_name) is not None:
+        push_rule("download_control_char_filename")
+
+    if (
+        raw_name in (".", "..")
+        or "/" in raw_name
+        or "\\" in raw_name
+        or _TRAVERSAL_SEG_RE.search(raw_name) is not None
+    ):
+        push_rule("download_path_traversal_filename")
+
+    if ":" in raw_name:
+        push_rule("download_invalid_filename")
+
+    def check_windows_names(candidate: str) -> None:
+        trimmed = candidate.strip().rstrip(". ")
+        if not trimmed:
+            return
+        stem = trimmed.split(".", 1)[0]
+        if _WINDOWS_RESERVED_NAME_RE.match(stem) is not None:
+            push_rule("download_windows_reserved_filename")
+        if _WINDOWS_SHORT_83_RE.match(trimmed) is not None:
+            push_rule("download_windows_short_filename")
+
+    check_windows_names(raw_name)
+    push_ext(_extract_extension_from_name(raw_name))
+
+    if _has_unicode_filename_spoof(raw_name):
+        push_rule("download_unicode_spoof_filename")
+        nfkc = unicodedata.normalize("NFKC", raw_name)
+        check_windows_names(nfkc)
+        push_ext(_extract_extension_from_name(nfkc))
+
+    if "%" in raw_name:
+        if (
+            _MALFORMED_PERCENT_RE.search(raw_name) is not None
+            or _IIS_UNICODE_ESCAPE_RE.search(raw_name) is not None
+            or _ENCODED_DOT_OR_SEP_RE.search(raw_name) is not None
+        ):
+            push_rule("download_encoded_filename")
+        if _has_percent_encoded_extension(raw_name):
+            push_rule("download_encoded_extension")
+
+        current = raw_name
+        for _ in range(5):
+            decoded = _decode_percent_runs_strict_utf8(current)
+            if decoded is None:
+                push_rule("download_encoded_filename")
+                break
+            if decoded == current:
+                break
+            current = decoded
+            if (
+                _CONTROL_OR_CRLF_RE.search(current) is not None
+                or "/" in current
+                or "\\" in current
+                or current == ".."
+                or _TRAVERSAL_SEG_RE.search(current) is not None
+                or ":" in current
+            ):
+                push_rule("download_encoded_filename")
+            if _has_unicode_filename_spoof(current):
+                push_rule("download_unicode_spoof_filename")
+                push_ext(
+                    _extract_extension_from_name(unicodedata.normalize("NFKC", current))
+                )
+            check_windows_names(current)
+            push_ext(_extract_extension_from_name(current))
+
+    return invalid_rule_ids, extensions
+
+
+def _split_content_disposition_params(header: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in header:
+        if escaped:
+            current.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quotes:
+            escaped = True
+            current.append(ch)
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            current.append(ch)
+            continue
+        if ch == ";" and not in_quotes:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
+def _parse_content_disposition(header: str) -> tuple[list[str], list[str]]:
+    filenames: list[str] = []
+    invalid_rule_ids: list[str] = []
+
+    def push_rule(rule_id: str) -> None:
+        if rule_id not in invalid_rule_ids:
+            invalid_rule_ids.append(rule_id)
+
+    if _has_null_byte(header):
+        push_rule("download_null_byte_filename")
+    if _CONTROL_OR_CRLF_RE.search(header) is not None:
+        push_rule("download_control_char_filename")
+
+    parts = _split_content_disposition_params(header)
+    for raw_param in parts[1:]:
+        param = raw_param.strip()
+        if not param or "=" not in param:
+            continue
+        key, val = param.split("=", 1)
+        key = key.strip().lower()
+        val = val.strip()
+
+        if key == "filename":
+            if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+                val = re.sub(r"\\(.)", r"\1", val[1:-1])
+            filenames.append(val)
+        elif key == "filename*":
+            if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+                val = val[1:-1]
+            first_q = val.find("'")
+            second_q = val.find("'", first_q + 1) if first_q != -1 else -1
+            if first_q == -1 or second_q == -1:
+                push_rule("download_invalid_content_disposition")
+                continue
+            charset = val[:first_q].strip().lower()
+            encoded_val = val[second_q + 1 :]
+            if charset not in ("", "utf-8", "utf8", "iso-8859-1", "us-ascii"):
+                push_rule("download_invalid_content_disposition")
+                continue
+            if (
+                _MALFORMED_PERCENT_RE.search(encoded_val) is not None
+                or _IIS_UNICODE_ESCAPE_RE.search(encoded_val) is not None
+                or _ENCODED_DOT_OR_SEP_RE.search(encoded_val) is not None
+                or _has_percent_encoded_extension(encoded_val)
+            ):
+                push_rule("download_encoded_filename")
+            if charset == "iso-8859-1":
+                decoded = re.sub(
+                    r"%([0-9a-fA-F]{2})",
+                    lambda m: chr(int(m.group(1), 16)),
+                    encoded_val,
+                )
+            else:
+                decoded_opt = _decode_percent_runs_strict_utf8(encoded_val)
+                if decoded_opt is None:
+                    push_rule("download_encoded_filename")
+                    continue
+                decoded = decoded_opt
+            filenames.append(decoded)
+
+    return filenames, invalid_rule_ids
+
+
+def _inspect_url_filename_segment(raw_url: str) -> tuple[list[str], list[str]]:
+    invalid_rule_ids: list[str] = []
+    extensions: list[str] = []
+
+    def push_rule(rule_id: str) -> None:
+        if rule_id not in invalid_rule_ids:
+            invalid_rule_ids.append(rule_id)
+
+    def push_ext(ext: str | None) -> None:
+        if ext and ext not in extensions:
+            extensions.append(ext)
+
+    if _has_null_byte(raw_url):
+        push_rule("download_null_byte_filename")
+    if _CONTROL_OR_CRLF_RE.search(raw_url) is not None:
+        push_rule("download_control_char_filename")
+
+    clean = raw_url.strip()
+    if "?" in clean:
+        clean = clean.split("?", 1)[0]
+    if "#" in clean:
+        clean = clean.split("#", 1)[0]
+
+    if "\\" in clean:
+        push_rule("download_path_traversal_filename")
+
+    scheme_match = _URL_SCHEME_AUTHORITY_RE.match(clean)
+    if scheme_match:
+        after_slashes = clean[scheme_match.end() :]
+        first_slash = after_slashes.find("/")
+        if first_slash == -1:
+            return invalid_rule_ids, extensions
+        pathname = after_slashes[first_slash:]
+    else:
+        pathname = clean
+
+    if _URL_TRAVERSAL_SEG_RE.search(pathname) is not None:
+        push_rule("download_path_traversal_filename")
+
+    if not pathname or pathname.endswith("/"):
+        return invalid_rule_ids, extensions
+
+    segment = pathname.rsplit("/", 1)[-1]
+    if not segment:
+        return invalid_rule_ids, extensions
+
+    push_ext(_extract_extension_from_name(segment))
+
+    if _has_unicode_filename_spoof(segment):
+        push_rule("download_unicode_spoof_filename")
+        push_ext(_extract_extension_from_name(unicodedata.normalize("NFKC", segment)))
+
+    if "%" in segment:
+        if (
+            _MALFORMED_PERCENT_RE.search(segment) is not None
+            or _IIS_UNICODE_ESCAPE_RE.search(segment) is not None
+            or _ENCODED_DOT_OR_SEP_RE.search(segment) is not None
+        ):
+            push_rule("download_encoded_filename")
+        if _has_percent_encoded_extension(segment):
+            push_rule("download_encoded_extension")
+
+        current = segment
+        for _ in range(5):
+            decoded = _decode_percent_runs_strict_utf8(current)
+            if decoded is None:
+                push_rule("download_encoded_filename")
+                break
+            if decoded == current:
+                break
+            current = decoded
+            if (
+                _CONTROL_OR_CRLF_RE.search(current) is not None
+                or "/" in current
+                or "\\" in current
+                or current == ".."
+                or _TRAVERSAL_SEG_RE.search(current) is not None
+            ):
+                push_rule("download_encoded_filename")
+            if _has_unicode_filename_spoof(current):
+                push_rule("download_unicode_spoof_filename")
+                push_ext(
+                    _extract_extension_from_name(unicodedata.normalize("NFKC", current))
+                )
+            push_ext(_extract_extension_from_name(current))
+
+    return invalid_rule_ids, extensions
 
 
 def _escalate_verdict(
@@ -506,13 +949,49 @@ def inspect_download(
     if not max_bytes_valid:
         add_finding("invalid_size", "download_invalid_max_bytes", "block")
 
-    if _has_null_byte(inp.filename) or _has_null_byte(inp.url):
-        add_finding("invalid_filename", "download_null_byte_filename", "block")
+    candidate_extensions: list[str] = []
+
+    def push_candidate_ext(ext: str | None) -> None:
+        if ext and ext not in candidate_extensions:
+            candidate_extensions.append(ext)
+
+    primary_filename_ext: str | None = None
+    disposition_filename_ext: str | None = None
+    primary_url_ext: str | None = None
+
+    if inp.filename is not None:
+        fn_rules, fn_exts = _inspect_filename_candidate(inp.filename)
+        for rule_id in fn_rules:
+            add_finding("invalid_filename", rule_id, "block")
+        if fn_exts:
+            primary_filename_ext = fn_exts[0]
+        for ext in fn_exts:
+            push_candidate_ext(ext)
+
+    if inp.content_disposition is not None:
+        cd_names, cd_rules = _parse_content_disposition(inp.content_disposition)
+        for rule_id in cd_rules:
+            add_finding("invalid_filename", rule_id, "block")
+        for cd_name in cd_names:
+            name_rules, name_exts = _inspect_filename_candidate(cd_name)
+            for rule_id in name_rules:
+                add_finding("invalid_filename", rule_id, "block")
+            if disposition_filename_ext is None and name_exts:
+                disposition_filename_ext = name_exts[0]
+            for ext in name_exts:
+                push_candidate_ext(ext)
+
+    if inp.url is not None:
+        url_rules, url_exts = _inspect_url_filename_segment(inp.url)
+        for rule_id in url_rules:
+            add_finding("invalid_filename", rule_id, "block")
+        if url_exts:
+            primary_url_ext = url_exts[0]
+        for ext in url_exts:
+            push_candidate_ext(ext)
 
     norm_ct = _normalize_content_type(inp.content_type)
-    filename_ext = _extract_extension_from_name(inp.filename) if inp.filename else None
-    url_ext = _extract_extension_from_url(inp.url) if inp.url else None
-    extension = filename_ext or url_ext
+    extension = primary_filename_ext or disposition_filename_ext or primary_url_ext
     detected = detect_magic_file_type(inp.data) if inp.data is not None else None
 
     effective_size: int | None = (
@@ -541,8 +1020,8 @@ def inspect_download(
             "block",
         )
 
-    for candidate_ext in (filename_ext, url_ext):
-        if candidate_ext and candidate_ext in _DANGEROUS_EXTENSIONS:
+    for candidate_ext in candidate_extensions:
+        if candidate_ext in _DANGEROUS_EXTENSIONS:
             add_finding(
                 "dangerous_extension",
                 f"download_dangerous_extension:{candidate_ext}",
@@ -675,4 +1154,111 @@ def inspect_download(
             if isinstance(effective_size, int) and not isinstance(effective_size, bool)
             else None
         ),
+    )
+
+
+def sanitize_download_target(
+    filename: str,
+    target_root: str | os.PathLike[str],
+) -> SanitizedDownloadTarget:
+    """Validate and confine a download filename strictly inside `target_root`.
+
+    Uses symlink-safe realpath confinement from `paths`, failing closed on traversal,
+    control/CRLF chars, Windows reserved/short names, percent-encoded extensions,
+    Unicode NFKC spoofs, deny globs, symlink escapes, and pre-existing symlink targets.
+    """
+    try:
+        root_str = os.fspath(target_root)
+    except TypeError:
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="outside_allow_roots",
+            rule_id="download_invalid_target_root",
+        )
+
+    if not isinstance(root_str, str) or not root_str.strip() or _has_null_byte(root_str):
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="outside_allow_roots",
+            rule_id="download_invalid_target_root",
+        )
+
+    if not isinstance(filename, str) or len(filename) == 0:
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="invalid_filename",
+            rule_id="download_invalid_filename",
+        )
+
+    if filename != filename.strip() or filename != filename.rstrip(". "):
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="invalid_filename",
+            rule_id="download_invalid_filename",
+        )
+
+    fn_rules, _ = _inspect_filename_candidate(filename)
+    if fn_rules:
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="invalid_filename",
+            rule_id=fn_rules[0],
+        )
+
+    try:
+        resolved_root = resolve_path_symlink_safe(root_str)
+    except SymlinkLoopError:
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="symlink_loop",
+            rule_id="path_symlink_loop",
+        )
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            return SanitizedDownloadTarget(
+                allowed=False,
+                reason="symlink_loop",
+                rule_id="path_symlink_loop",
+            )
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason="outside_allow_roots",
+            rule_id="download_invalid_target_root",
+        )
+
+    candidate_path = os.path.join(resolved_root, filename)
+
+    try:
+        st = os.lstat(candidate_path)
+        if stat.S_ISLNK(st.st_mode):
+            return SanitizedDownloadTarget(
+                allowed=False,
+                reason="outside_allow_roots",
+                rule_id="download_symlink_target",
+            )
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            return SanitizedDownloadTarget(
+                allowed=False,
+                reason="symlink_loop",
+                rule_id="path_symlink_loop",
+            )
+
+    path_check = check_path(
+        candidate_path,
+        allow_roots=[resolved_root],
+        use_default_deny_globs=True,
+        base_dir=resolved_root,
+    )
+    if not path_check.allowed or path_check.resolved_path is None:
+        return SanitizedDownloadTarget(
+            allowed=False,
+            reason=path_check.reason or "outside_allow_roots",
+            rule_id=path_check.rule_id or "path_outside_allow_roots",
+        )
+
+    return SanitizedDownloadTarget(
+        allowed=True,
+        safe_filename=filename,
+        resolved_path=path_check.resolved_path,
     )

@@ -1,15 +1,25 @@
 import { readFileSync } from 'node:fs';
+import * as http from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   checkIpAddress,
   checkOutboundUrl,
+  createPinnedHttpAgent,
+  createPinnedHttpsAgent,
+  createPinnedLookup,
+  EgressBlockedError,
   parseCidr,
   parseIpAddress,
+  resolveAndValidateHost,
+  safeFetchWithPinnedDns,
+  sanitizeRedirectHeaders,
+  validateHttpHeaders,
   validateRedirectChain,
   validateRedirectHop,
   validateResolvedAddresses,
+  type DnsResolverLike,
   type OutboundUrlPolicy,
   type RedirectHopInput,
 } from '../src/index.js';
@@ -34,12 +44,14 @@ interface UrlVector {
   policy: OutboundUrlPolicy;
   expectedAllowed: boolean;
   expectedReason?: string;
+  expectedNormalizedUrl?: string;
 }
 
 interface DnsVector {
   id: string;
   url: string;
   resolvedIps: string[];
+  cnameChain?: string[];
   policy: OutboundUrlPolicy;
   expectedAllowed: boolean;
   expectedReason?: string;
@@ -48,6 +60,8 @@ interface DnsVector {
 interface RedirectVector {
   id: string;
   initialUrl: string;
+  initialResolvedIps?: string[];
+  initialCnameChain?: string[];
   hops: RedirectHopInput[];
   policy: OutboundUrlPolicy;
   expectedAllowed: boolean;
@@ -97,12 +111,22 @@ describe('spec/corpus/egress-vectors.json parity', () => {
       if (tc.expectedReason) {
         expect(res.reason, `Case ${tc.id} reason`).toBe(tc.expectedReason);
       }
+      if (tc.expectedNormalizedUrl) {
+        expect(res.normalizedUrl, `Case ${tc.id} normalizedUrl`).toBe(
+          tc.expectedNormalizedUrl
+        );
+      }
     }
   });
 
   it('passes all injectable DNS-resolution vectors', () => {
     for (const tc of vectors.dnsCases) {
-      const res = validateResolvedAddresses(tc.url, tc.resolvedIps, tc.policy);
+      const res = validateResolvedAddresses(
+        tc.url,
+        tc.resolvedIps,
+        tc.policy,
+        tc.cnameChain !== undefined ? { cnameChain: tc.cnameChain } : undefined
+      );
       expect(res.allowed, `Case ${tc.id} allowed`).toBe(tc.expectedAllowed);
       if (tc.expectedReason) {
         expect(res.reason, `Case ${tc.id} reason`).toBe(tc.expectedReason);
@@ -112,7 +136,17 @@ describe('spec/corpus/egress-vectors.json parity', () => {
 
   it('passes all redirect-chain vectors', () => {
     for (const tc of vectors.redirectCases) {
-      const res = validateRedirectChain(tc.initialUrl, tc.hops, tc.policy);
+      const res = validateRedirectChain(
+        tc.initialUrl,
+        tc.hops,
+        tc.policy,
+        tc.initialResolvedIps !== undefined || tc.initialCnameChain !== undefined
+          ? {
+              initialResolvedIps: tc.initialResolvedIps,
+              initialCnameChain: tc.initialCnameChain,
+            }
+          : undefined
+      );
       expect(res.allowed, `Case ${tc.id} allowed`).toBe(tc.expectedAllowed);
       if (tc.expectedFinalUrl) {
         expect(res.finalUrl, `Case ${tc.id} finalUrl`).toBe(tc.expectedFinalUrl);
@@ -244,5 +278,391 @@ describe('adversarial egress & SSRF edge cases', () => {
     );
     expect(selfRedirect.allowed).toBe(false);
     expect(selfRedirect.reason).toBe('redirect_loop');
+  });
+
+  it('P0-2 & P2-7: enforces percent-encoded controls, overlong UTF-8, URL length bounds (post-NFKC), and RFC 3492 punycode', () => {
+    const policy: OutboundUrlPolicy = { allowedDomains: ['*.example.com', 'api.example.com'] };
+
+    // Percent-encoded control chars & double-encoded CRLF
+    for (const badUrl of [
+      'https://api.example.com/%00',
+      'https://api.example.com/%09',
+      'https://api.example.com/%0a',
+      'https://api.example.com/%0b',
+      'https://api.example.com/%0c',
+      'https://api.example.com/%0d',
+      'https://api.example.com/%c1%9c',
+      'https://api.example.com/%250a',
+      'https://api.example.com/%250d',
+      'https://api.example.com/%25c0%25af',
+    ]) {
+      const res = checkOutboundUrl(badUrl, policy);
+      expect(res.allowed, `Expected ${badUrl} blocked`).toBe(false);
+      expect(res.reason).toBe('encoding_smuggling');
+    }
+
+    // Benign percent-encoded query with literal %25 stays allowed
+    expect(
+      checkOutboundUrl('https://api.example.com/search?discount=50%25&q=hello%20world', policy)
+        .allowed
+    ).toBe(true);
+
+    // URL length bounds: raw and post-NFKC (ﷺ U+FDFA expands 18x under NFKC)
+    const expanded = `https://api.example.com/${'\ufdfa'.repeat(20)}`;
+    expect(expanded.length).toBeLessThan(128);
+    expect(expanded.normalize('NFKC').length).toBeGreaterThan(256);
+    const lenRes = checkOutboundUrl(expanded, {
+      ...policy,
+      maxUrlLength: 256,
+    });
+    expect(lenRes.allowed).toBe(false);
+    expect(lenRes.reason).toBe('invalid_url');
+    expect(lenRes.ruleId).toBe('egress_url_too_long');
+
+    // Default 8192 length bound blocks >8192 ASCII URL and >8192 post-NFKC URL
+    const hugeAscii = `https://api.example.com/${'a'.repeat(8200)}`;
+    expect(checkOutboundUrl(hugeAscii, policy)).toMatchObject({
+      allowed: false,
+      reason: 'invalid_url',
+      ruleId: 'egress_url_too_long',
+    });
+
+    const hugeNfkc = `https://api.example.com/${'\ufdfa'.repeat(500)}`;
+    expect(hugeNfkc.length).toBeLessThan(8192);
+    expect(checkOutboundUrl(hugeNfkc, policy)).toMatchObject({
+      allowed: false,
+      reason: 'invalid_url',
+      ruleId: 'egress_url_too_long',
+    });
+
+    // Strict RFC 3492 punycode validation
+    expect(
+      checkOutboundUrl('https://xn--zzzzzzzzzzz.example.com/', policy)
+    ).toMatchObject({ allowed: false, reason: 'invalid_host' });
+    expect(
+      checkOutboundUrl('https://xn--9999999999.example.com/', policy)
+    ).toMatchObject({ allowed: false, reason: 'invalid_host' });
+    expect(
+      checkOutboundUrl('https://xn--abc-.example.com/', policy)
+    ).toMatchObject({ allowed: false, reason: 'invalid_host' });
+    expect(
+      checkOutboundUrl('https://xn---a.example.com/', policy)
+    ).toMatchObject({ allowed: false, reason: 'invalid_host' });
+    // Valid IDNA punycode (bücher.example.com -> xn--bcher-kva.example.com) passes
+    expect(
+      checkOutboundUrl('https://xn--bcher-kva.example.com/books', policy).allowed
+    ).toBe(true);
+    // Note: 10 'z's (xn--zzzzzzzzzz) is mathematically valid RFC 3492 punycode for CJK "衞箥糪縖"
+    expect(
+      checkOutboundUrl('https://xn--zzzzzzzzzz.example.com/', policy).allowed
+    ).toBe(true);
+  });
+
+  it('P1-5: strips sensitive headers on cross-origin redirects and validates HTTP headers against CRLF/Unicode', () => {
+    const headers = {
+      Authorization: 'Bearer secret-token',
+      'Proxy-Authorization': 'Basic abc',
+      Cookie: 'session=xyz',
+      'X-Trace-Id': 'req-123',
+    };
+
+    // Same-origin (including explicit default port :443) preserves credentials
+    const sameOrigin = sanitizeRedirectHeaders(
+      'https://api.example.com/v1',
+      'https://api.example.com:443/v2',
+      headers
+    );
+    expect(sameOrigin).toEqual(headers);
+
+    // Cross-host, cross-scheme, cross-port, and invalid URL all strip credentials
+    for (const target of [
+      'https://cdn.example.com/v2',
+      'http://api.example.com/v2',
+      'https://api.example.com:8443/v2',
+      'not-a-valid-url',
+    ]) {
+      const stripped = sanitizeRedirectHeaders(
+        'https://api.example.com/v1',
+        target,
+        headers
+      );
+      expect(stripped).toEqual({ 'X-Trace-Id': 'req-123' });
+    }
+
+    // validateHttpHeaders accepts valid ASCII headers and rejects CRLF/NUL/control/Unicode line breaks
+    expect(validateHttpHeaders(headers)).toEqual({ valid: true });
+    expect(validateHttpHeaders({ 'Bad Header': 'val' })).toMatchObject({
+      valid: false,
+      reason: 'invalid_header_name',
+    });
+    for (const badVal of [
+      'ok\r\nX-Injected: 1',
+      'ok\nX-Injected: 1',
+      'ok\rX-Injected: 1',
+      'ok\x00null',
+      'ok\x07bell',
+      'ok\u0085nel',
+      'ok\u2028ls',
+      'ok\u2029ps',
+      'ok\u010d\u010acrlf',
+      'café',
+    ]) {
+      expect(
+        validateHttpHeaders({ 'X-Custom': badVal }),
+        `Expected header value ${JSON.stringify(badVal)} rejected`
+      ).toMatchObject({
+        valid: false,
+        reason: 'invalid_header_value',
+      });
+    }
+  });
+
+  it('P0-1 & P1-6: validates DNS rebinding (TTL=0), mixed A/AAAA records, CNAME chains, and pinned IP agents', async () => {
+    const policy: OutboundUrlPolicy = { allowedDomains: ['rebind.example.com', 'cdn.example.com'] };
+
+    // validatedIps returned from validateResolvedAddresses
+    const dnsOk = validateResolvedAddresses(
+      'https://rebind.example.com/data',
+      ['93.184.216.34', '2606:4700:4700::1111'],
+      policy,
+      { cnameChain: ['d1234.cloudfront.net.'] }
+    );
+    expect(dnsOk.allowed).toBe(true);
+    expect(dnsOk.validatedIps).toEqual(['93.184.216.34', '2606:4700:4700::1111']);
+
+    // TTL=0 rebinding simulation against 127.0.0.1, 0.0.0.0, and 169.254.169.254
+    for (const reboundIp of ['127.0.0.1', '0.0.0.0', '169.254.169.254']) {
+      let lookupCalls = 0;
+      const rebindingResolver: DnsResolverLike = {
+        async lookup() {
+          lookupCalls++;
+          return lookupCalls === 1
+            ? [{ address: '93.184.216.34', family: 4 }]
+            : [{ address: reboundIp, family: 4 }];
+        },
+      };
+
+      const seen: {
+        pinnedIp?: string;
+        sni?: string;
+        hostHeader?: string | readonly string[];
+      } = {};
+
+      // Request 1 resolves once (call 1 -> 93.184.216.34) and pins the HTTPS agent to that IP
+      const resp = await safeFetchWithPinnedDns(
+        'https://rebind.example.com/v1/resource',
+        policy,
+        {
+          resolver: rebindingResolver,
+          requestFn: async (ctx) => {
+            seen.hostHeader = ctx.headers['Host'];
+            seen.sni = (ctx.agent as unknown as { options?: { servername?: string } })
+              .options?.servername;
+            const lookupCb = (
+              ctx.agent as unknown as {
+                options?: {
+                  lookup?: (
+                    h: string,
+                    o: { family?: number },
+                    cb: (err: Error | null, addr: string, fam: number) => void
+                  ) => void;
+                };
+              }
+            ).options?.lookup;
+            await new Promise<void>((resPromise, rejPromise) => {
+              lookupCb?.('rebind.example.com', {}, (err, addr) => {
+                if (err) rejPromise(err);
+                else {
+                  seen.pinnedIp = addr;
+                  resPromise();
+                }
+              });
+            });
+            return {
+              statusCode: 200,
+              headers: { 'content-type': 'text/plain' },
+              body: Buffer.from('ok'),
+            };
+          },
+        }
+      );
+
+      expect(lookupCalls).toBe(1);
+      expect(resp.statusCode).toBe(200);
+      expect(resp.validatedIps).toEqual(['93.184.216.34']);
+      expect(seen.pinnedIp).toBe('93.184.216.34');
+      expect(seen.sni).toBe('rebind.example.com');
+      expect(seen.hostHeader).toBe('rebind.example.com');
+
+      // Request 2 hits call 2 (rebound private/metadata IP) and fails closed BEFORE any socket connect
+      let requestCalled = false;
+      await expect(
+        safeFetchWithPinnedDns('https://rebind.example.com/v1/resource', policy, {
+          resolver: rebindingResolver,
+          requestFn: async () => {
+            requestCalled = true;
+            return { statusCode: 200, headers: {}, body: Buffer.alloc(0) };
+          },
+        })
+      ).rejects.toThrow(EgressBlockedError);
+      expect(requestCalled).toBe(false);
+    }
+
+    // Mixed multi-record A/AAAA via resolveAndValidateHost
+    for (const mixed of [
+      [
+        { address: '93.184.216.34', family: 4 as const },
+        { address: '127.0.0.1', family: 4 as const },
+      ],
+      [
+        { address: '93.184.216.34', family: 4 as const },
+        { address: '0.0.0.0', family: 4 as const },
+      ],
+      [
+        { address: '93.184.216.34', family: 4 as const },
+        { address: '::1', family: 6 as const },
+      ],
+    ]) {
+      const res = await resolveAndValidateHost(
+        'https://rebind.example.com/v1',
+        policy,
+        {
+          resolver: {
+            async lookup() {
+              return mixed;
+            },
+          },
+        }
+      );
+      expect(res.allowed).toBe(false);
+      expect(res.reason).toBe('ssrf_blocked');
+    }
+
+    // CNAME validation via resolveAndValidateHost
+    const cnameBlocked = await resolveAndValidateHost(
+      'https://rebind.example.com/v1',
+      policy,
+      {
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          async resolveCname(host) {
+            return host === 'rebind.example.com' ? ['metadata.google.internal'] : [];
+          },
+        },
+      }
+    );
+    expect(cnameBlocked.allowed).toBe(false);
+    expect(cnameBlocked.reason).toBe('ssrf_blocked');
+
+    // CNAME loop fails closed with invalid_host
+    const cnameLoop = await resolveAndValidateHost(
+      'https://rebind.example.com/v1',
+      policy,
+      {
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          async resolveCname(host) {
+            return host === 'rebind.example.com'
+              ? ['alias.example.net']
+              : ['rebind.example.com'];
+          },
+        },
+      }
+    );
+    expect(cnameLoop.allowed).toBe(false);
+    expect(cnameLoop.reason).toBe('invalid_host');
+
+    // Cross-origin redirect in safeFetchWithPinnedDns strips Authorization & Cookie
+    const seenAuthHeaders: Array<string | readonly string[] | undefined> = [];
+    const redirectResp = await safeFetchWithPinnedDns(
+      'https://rebind.example.com/start',
+      policy,
+      {
+        headers: {
+          Authorization: 'Bearer top-secret',
+          Cookie: 'sid=123',
+          'X-Keep': 'yes',
+        },
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+        },
+        requestFn: async (ctx) => {
+          seenAuthHeaders.push(ctx.headers['Authorization']);
+          if (ctx.hostname === 'rebind.example.com') {
+            return {
+              statusCode: 302,
+              headers: { location: 'https://cdn.example.com/final' },
+              body: Buffer.alloc(0),
+            };
+          }
+          expect(ctx.headers['Cookie']).toBeUndefined();
+          expect(ctx.headers['X-Keep']).toBe('yes');
+          return {
+            statusCode: 200,
+            headers: {},
+            body: Buffer.from('done'),
+          };
+        },
+      }
+    );
+    expect(redirectResp.finalUrl).toBe('https://cdn.example.com/final');
+    expect(redirectResp.redirectCount).toBe(1);
+    expect(seenAuthHeaders).toEqual(['Bearer top-secret', undefined]);
+
+    // Pinned lookup & agents directly preserve SNI and pinned IP
+    const lookup = createPinnedLookup(['93.184.216.34']);
+    const allAddrs = await new Promise<unknown>((resP, rejP) => {
+      lookup('ignored.invalid', { all: true }, (err, addrs) =>
+        err ? rejP(err) : resP(addrs)
+      );
+    });
+    expect(allAddrs).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    const httpAgent = createPinnedHttpAgent(['93.184.216.34']);
+    const httpsAgent = createPinnedHttpsAgent(['93.184.216.34'], 'api.example.com');
+    expect(
+      (httpsAgent as unknown as { options: { servername: string } }).options.servername
+    ).toBe('api.example.com');
+    httpAgent.destroy();
+    httpsAgent.destroy();
+
+    // Real local loopback HTTP server verifies actual socket connect via pinned IP + preserved Host header
+    let observedHostHeader: string | undefined;
+    const server = http.createServer((req, res) => {
+      observedHostHeader = req.headers.host;
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('pinned-ok');
+    });
+    await new Promise<void>((resP) => server.listen(0, '127.0.0.1', () => resP()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const liveResp = await safeFetchWithPinnedDns(
+        `http://virtual.example.test:${port}/ping`,
+        {
+          allowedDomains: ['virtual.example.test'],
+          allowedProtocols: ['http:'],
+          allowedPorts: [port],
+          allowPrivateNetworks: true,
+        },
+        {
+          resolver: {
+            async lookup() {
+              return [{ address: '127.0.0.1', family: 4 }];
+            },
+          },
+        }
+      );
+      expect(liveResp.statusCode).toBe(200);
+      expect(liveResp.body.toString('utf8')).toBe('pinned-ok');
+      expect(observedHostHeader).toBe(`virtual.example.test:${port}`);
+    } finally {
+      await new Promise<void>((resP) => server.close(() => resP()));
+    }
   });
 });
