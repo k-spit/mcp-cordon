@@ -1,18 +1,21 @@
-"""Outbound URL policy, SSRF protection, DNS-resolution validation, and redirect-hop checking.
+"""Outbound URL policy, SSRF protection, compile-time validation & canonical hashing,
+DNS-resolution validation, and redirect-hop checking.
 
-Strictly zero runtime dependencies and zero network I/O.
+Strictly zero runtime dependencies (pure Python 3 stdlib) and zero network I/O.
 """
 
 from __future__ import annotations
 
 import collections.abc
 import dataclasses
+import hashlib
+import json
 import math
 import re
 import types
 import unicodedata
 from dataclasses import dataclass, replace
-from typing import AbstractSet, Any, Literal, Mapping, Sequence
+from typing import AbstractSet, Any, Iterable, Literal, Mapping, Sequence
 
 IpBlockCategory = Literal[
     "loopback",
@@ -46,6 +49,11 @@ DEFAULT_ALLOWED_PROTOCOLS: tuple[str, ...] = ("https:",)
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_MAX_URL_LENGTH = 8192
 DEFAULT_MAX_URL_INSPECT_DEPTH = 64
+SENSITIVE_TLDS: tuple[str, ...] = (".gov", ".mil", ".edu", ".int")
+
+_SENSITIVE_TLD_LABELS: frozenset[str] = frozenset({"gov", "mil", "edu", "int"})
+_PROTOCOL_PATTERN_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9+.-]*:?\Z")
+_STRICT_CIDR_PREFIX_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,2})\Z")
 
 _PROTOCOL_DEFAULT_PORTS: dict[str, int] = {
     "https:": 443,
@@ -162,9 +170,70 @@ class OutboundUrlPolicy:
     blocked_hosts: tuple[str, ...] = ()
     blocked_cidrs: tuple[str, ...] = ()
     allow_private_networks: bool = False
+    block_sensitive_tlds: bool = False
     max_redirects: int | float = DEFAULT_MAX_REDIRECTS
     allow_https_downgrade: bool = False
     max_url_length: int | float = DEFAULT_MAX_URL_LENGTH
+
+
+PolicyCompileErrorCode = Literal[
+    "invalid_policy",
+    "malformed_domain_pattern",
+    "malformed_blocked_host",
+    "invalid_cidr",
+    "invalid_protocol",
+    "invalid_port",
+    "invalid_max_redirects",
+    "invalid_max_url_length",
+    "allow_deny_conflict",
+    "allow_private_conflict",
+    "allow_sensitive_tld_conflict",
+]
+
+
+@dataclass(frozen=True)
+class PolicyCompileError:
+    code: PolicyCompileErrorCode
+    field: str
+    message: str
+    value: str | None = None
+    conflict_with: str | None = None
+
+
+@dataclass(frozen=True)
+class NormalizedOutboundUrlPolicy:
+    allowed_domains: tuple[str, ...]
+    allowed_protocols: tuple[str, ...]
+    allowed_ports: tuple[int, ...] | None
+    blocked_hosts: tuple[str, ...]
+    blocked_cidrs: tuple[str, ...]
+    allow_private_networks: bool
+    block_sensitive_tlds: bool
+    max_redirects: int
+    allow_https_downgrade: bool
+    max_url_length: int
+
+
+@dataclass(frozen=True)
+class CompiledOutboundPolicyResult:
+    ok: bool
+    errors: tuple[PolicyCompileError, ...]
+    normalized_policy: NormalizedOutboundUrlPolicy | None = None
+    canonical_policy_hash: str | None = None
+
+
+class OutboundPolicyCompileError(ValueError):
+    """Raised in strict mode when outbound URL policy compilation fails."""
+
+    def __init__(self, errors: Sequence[PolicyCompileError]) -> None:
+        self.code = "MCP_CORDON_POLICY_COMPILE_ERROR"
+        self.errors = tuple(errors)
+        summary = "; ".join(
+            f"[{e.code}] {e.field}: {e.message}" for e in self.errors
+        )
+        super().__init__(
+            f"mcp-cordon: outbound policy compilation failed ({len(self.errors)} error(s)): {summary}"
+        )
 
 
 @dataclass(frozen=True)
@@ -236,12 +305,25 @@ def _coerce_ip_check_options(
 
 
 def _coerce_outbound_url_policy(
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None,
+    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None,
 ) -> OutboundUrlPolicy:
     if policy is None:
         return OutboundUrlPolicy()
     if isinstance(policy, OutboundUrlPolicy):
         return policy
+    if isinstance(policy, NormalizedOutboundUrlPolicy):
+        return OutboundUrlPolicy(
+            allowed_domains=policy.allowed_domains,
+            allowed_protocols=policy.allowed_protocols,
+            allowed_ports=policy.allowed_ports,
+            blocked_hosts=policy.blocked_hosts,
+            blocked_cidrs=policy.blocked_cidrs,
+            allow_private_networks=policy.allow_private_networks,
+            block_sensitive_tlds=policy.block_sensitive_tlds,
+            max_redirects=policy.max_redirects,
+            allow_https_downgrade=policy.allow_https_downgrade,
+            max_url_length=policy.max_url_length,
+        )
     if not isinstance(policy, Mapping):
         raise TypeError("mcp-cordon: OutboundUrlPolicy must be a dataclass or mapping.")
 
@@ -252,6 +334,9 @@ def _coerce_outbound_url_policy(
     raw_blocked_cidrs = policy.get("blocked_cidrs", policy.get("blockedCidrs")) or ()
     allow_priv = bool(
         policy.get("allow_private_networks", policy.get("allowPrivateNetworks", False))
+    )
+    block_sensitive = bool(
+        policy.get("block_sensitive_tlds", policy.get("blockSensitiveTlds", False))
     )
     raw_max_redirects = policy.get(
         "max_redirects", policy.get("maxRedirects", DEFAULT_MAX_REDIRECTS)
@@ -290,6 +375,7 @@ def _coerce_outbound_url_policy(
         blocked_hosts=tuple(str(h) for h in raw_blocked_hosts),
         blocked_cidrs=tuple(str(c) for c in raw_blocked_cidrs),
         allow_private_networks=allow_priv,
+        block_sensitive_tlds=block_sensitive,
         max_redirects=max_redirects,
         allow_https_downgrade=allow_downgrade,
         max_url_length=max_url_length,
@@ -694,7 +780,139 @@ def _normalize_host_pattern(pattern: str) -> str | None:
     return trimmed
 
 
+def _match_sensitive_tld(host_lower: str) -> str | None:
+    stripped = host_lower.rstrip(".")
+    if not stripped:
+        return None
+    last_dot = stripped.rfind(".")
+    tld_label = stripped if last_dot == -1 else stripped[last_dot + 1 :]
+    return f".{tld_label}" if tld_label in _SENSITIVE_TLD_LABELS else None
+
+
+def _format_canonical_cidr(cidr: ParsedCidr) -> str:
+    ip_str = (
+        _format_ipv4(cidr.network)
+        if cidr.version == 4
+        else _format_ipv6_canonical(cidr.network)
+    )
+    return f"{ip_str}/{cidr.prefix_length}"
+
+
+def _parse_strict_cidr(raw: str) -> ParsedCidr | None:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or _PRINTABLE_ASCII_ONLY_RE.match(raw) is None
+        or "[" in raw
+        or "]" in raw
+    ):
+        return None
+    if raw.count("/") > 1:
+        return None
+    if "/" in raw:
+        ip_part, prefix_part = raw.split("/", 1)
+    else:
+        ip_part, prefix_part = raw, None
+    parsed_ip = parse_ip_address(ip_part)
+    if parsed_ip is None or parsed_ip.zone_id is not None:
+        return None
+    total_bits = 32 if parsed_ip.version == 4 else 128
+    if prefix_part is not None:
+        if _STRICT_CIDR_PREFIX_RE.match(prefix_part) is None:
+            return None
+        prefix_len = int(prefix_part, 10)
+        if prefix_len < 0 or prefix_len > total_bits:
+            return None
+    else:
+        prefix_len = total_bits
+    all_ones = _IPV4_MAX if parsed_ip.version == 4 else _IPV6_MAX
+    host_bits = total_bits - prefix_len
+    mask = 0 if prefix_len == 0 else all_ones ^ ((1 << host_bits) - 1)
+    network = parsed_ip.value & mask
+    canon_ip = (
+        _format_ipv4(network)
+        if parsed_ip.version == 4
+        else _format_ipv6_canonical(network)
+    )
+    return ParsedCidr(
+        raw=f"{canon_ip}/{prefix_len}",
+        version=parsed_ip.version,
+        prefix_length=prefix_len,
+        network=network,
+        mask=mask,
+    )
+
+
+def _ip_to_host_cidr(ip: ParsedIpAddress) -> ParsedCidr:
+    prefix_len = 32 if ip.version == 4 else 128
+    mask = _IPV4_MAX if ip.version == 4 else _IPV6_MAX
+    return ParsedCidr(
+        raw=f"{ip.canonical}/{prefix_len}",
+        version=ip.version,
+        prefix_length=prefix_len,
+        network=ip.value,
+        mask=mask,
+    )
+
+
+def _cidrs_overlap_same_version(a: ParsedCidr, b: ParsedCidr) -> bool:
+    if a.version != b.version:
+        return False
+    common_mask = a.mask if a.prefix_length <= b.prefix_length else b.mask
+    return (a.network & common_mask) == (b.network & common_mask)
+
+
+def _lift_ipv4_cidr_to_mapped_ipv6(v4: ParsedCidr) -> ParsedCidr:
+    prefix_len = 96 + v4.prefix_length
+    mask = _IPV4_MAPPED_MASK | v4.mask
+    network = _IPV4_MAPPED_PREFIX | v4.network
+    return ParsedCidr(
+        raw=f"{_format_ipv6_canonical(network)}/{prefix_len}",
+        version=6,
+        prefix_length=prefix_len,
+        network=network,
+        mask=mask,
+    )
+
+
+def _cidrs_overlap(a: ParsedCidr, b: ParsedCidr) -> bool:
+    if a.version == b.version:
+        return _cidrs_overlap_same_version(a, b)
+    if a.version == 6 and b.version == 4:
+        return _cidrs_overlap_same_version(a, _lift_ipv4_cidr_to_mapped_ipv6(b))
+    return _cidrs_overlap_same_version(_lift_ipv4_cidr_to_mapped_ipv6(a), b)
+
+
+def _cidr_contained_in(inner: ParsedCidr, outer: ParsedCidr) -> bool:
+    if inner.version != outer.version:
+        return False
+    if inner.prefix_length < outer.prefix_length:
+        return False
+    return (inner.network & outer.mask) == outer.network
+
+
+_IPV4_MAPPED_IPV6_CIDR = ParsedCidr(
+    raw="::ffff:0.0.0.0/96",
+    version=6,
+    prefix_length=96,
+    network=_IPV4_MAPPED_PREFIX,
+    mask=_IPV4_MAPPED_MASK,
+)
+
+
 def _host_matches_pattern(normalized_host: str, raw_pattern: str) -> bool:
+    trimmed = raw_pattern.strip()
+    if "/" in trimmed:
+        cidr = _parse_strict_cidr(trimmed)
+        if cidr is None:
+            return False
+        host_ip = parse_ip_address(normalized_host)
+        if host_ip is None or host_ip.zone_id is not None:
+            return False
+        return _ip_value_matches_cidr(host_ip.value, host_ip.version, cidr) or (
+            host_ip.mapped_ipv4_value is not None
+            and _ip_value_matches_cidr(host_ip.mapped_ipv4_value, 4, cidr)
+        )
     pattern = _normalize_host_pattern(raw_pattern)
     if pattern is None:
         return False
@@ -979,6 +1197,11 @@ def _validate_punycode_hostname(
         blocked_name = _is_default_blocked_hostname(decoded_host)
         if blocked_name is not None:
             return ("ssrf_blocked", f"egress_ssrf_hostname:{blocked_name}")
+
+    if pol.block_sensitive_tlds:
+        sensitive_tld = _match_sensitive_tld(decoded_host)
+        if sensitive_tld is not None:
+            return ("host_blocked", f"egress_sensitive_tld:{sensitive_tld}")
 
     for pattern in pol.blocked_hosts:
         if _host_matches_pattern(decoded_host, pattern):
@@ -1327,6 +1550,19 @@ def check_outbound_url(
                 )
             normalized_host = host_lower
 
+    if pol.block_sensitive_tlds and not is_ip_literal:
+        sensitive_tld = _match_sensitive_tld(normalized_host)
+        if sensitive_tld is not None:
+            return OutboundUrlCheckResult(
+                allowed=False,
+                reason="host_blocked",
+                rule_id=f"egress_sensitive_tld:{sensitive_tld}",
+                protocol=protocol,
+                hostname=normalized_host,
+                port=effective_port,
+                is_ip_literal=is_ip_literal,
+            )
+
     for pattern in pol.blocked_hosts:
         if _host_matches_pattern(normalized_host, pattern):
             return OutboundUrlCheckResult(
@@ -1509,6 +1745,18 @@ def _validate_cname_chain(
                 hostname=url_res.hostname,
                 port=url_res.port,
             )
+
+        if pol.block_sensitive_tlds:
+            sensitive_tld = _match_sensitive_tld(clean)
+            if sensitive_tld is not None:
+                return OutboundUrlCheckResult(
+                    allowed=False,
+                    reason="host_blocked",
+                    rule_id=f"egress_cname_sensitive_tld:{sensitive_tld}",
+                    protocol=url_res.protocol,
+                    hostname=url_res.hostname,
+                    port=url_res.port,
+                )
 
         for pattern in pol.blocked_hosts:
             if _host_matches_pattern(clean, pattern):
@@ -2032,9 +2280,9 @@ def validate_http_headers(headers: Mapping[str, Any]) -> HttpHeaderValidationRes
 
 
 def coerce_outbound_url_policy(
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None,
+    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None,
 ) -> OutboundUrlPolicy:
-    """Normalize an OutboundUrlPolicy from a dataclass, mapping (snake/camelCase), or None."""
+    """Normalize an OutboundUrlPolicy from a dataclass, normalized policy, mapping (snake/camelCase), or None."""
     return _coerce_outbound_url_policy(policy)
 
 
@@ -2216,7 +2464,7 @@ def is_http_url_string(value: str) -> bool:
 
 def inspect_value_urls(
     value: Any,
-    policy: OutboundUrlPolicy | Mapping[str, Any],
+    policy: OutboundUrlPolicyInput,
     max_depth: int = DEFAULT_MAX_URL_INSPECT_DEPTH,
 ) -> list[UrlViolationFinding]:
     """Recursively inspect a value for outbound URL policy violations.
@@ -2336,3 +2584,699 @@ def inspect_value_urls(
 
     _walk(value, "", False, 0)
     return findings
+
+
+@dataclass(frozen=True)
+class _CompiledHostPattern:
+    kind: Literal["exact_host", "wildcard", "ip", "cidr"]
+    raw: str
+    canonical: str
+    host: str | None = None
+    decoded_host: str | None = None
+    ip: ParsedIpAddress | None = None
+    cidr: ParsedCidr | None = None
+
+
+def _decode_and_validate_punycode_for_pattern(host_lower: str) -> str | None:
+    labels = host_lower.split(".")
+    has_punycode = False
+    decoded_labels: list[str] = []
+
+    for label in labels:
+        if label.startswith("xn--"):
+            has_punycode = True
+            decoded = _decode_punycode_label(label[4:])
+            if decoded is None:
+                return None
+            nfkc = unicodedata.normalize("NFKC", decoded)
+            nfkd = unicodedata.normalize("NFKD", decoded)
+            if (
+                _PUNYCODE_DISALLOWED_CHAR_RE.search(decoded) is not None
+                or _PUNYCODE_DISALLOWED_CHAR_RE.search(nfkc) is not None
+                or _PUNYCODE_DISALLOWED_CHAR_RE.search(nfkd) is not None
+                or len(nfkc) > 63
+            ):
+                return None
+            decoded_labels.append(nfkc.lower())
+        else:
+            decoded_labels.append(label)
+
+    if not has_punycode:
+        return host_lower
+
+    decoded_host = ".".join(decoded_labels)
+    if parse_ip_address(decoded_host) is not None or _looks_like_malformed_ipv4(
+        decoded_host
+    ):
+        return None
+    return decoded_host
+
+
+def _parse_strict_host_pattern(raw: Any) -> _CompiledHostPattern | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    if _PRINTABLE_ASCII_ONLY_RE.match(raw) is None:
+        return None
+    if (
+        "@" in raw
+        or "\\" in raw
+        or "?" in raw
+        or "#" in raw
+        or "%" in raw
+        or "://" in raw
+    ):
+        return None
+
+    if "/" in raw:
+        if "*" in raw or "[" in raw or "]" in raw:
+            return None
+        cidr = _parse_strict_cidr(raw)
+        if cidr is None:
+            return None
+        return _CompiledHostPattern(
+            kind="cidr",
+            raw=raw,
+            canonical=_format_canonical_cidr(cidr),
+            cidr=cidr,
+        )
+
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            return None
+        inner = raw[1:-1]
+        if not inner or "[" in inner or "]" in inner or ":" not in inner:
+            return None
+        parsed = parse_ip_address(raw)
+        if parsed is None or parsed.version != 6 or parsed.zone_id is not None:
+            return None
+        return _CompiledHostPattern(
+            kind="ip",
+            raw=raw,
+            canonical=parsed.canonical,
+            ip=parsed,
+            cidr=_ip_to_host_cidr(parsed),
+        )
+
+    if ":" in raw:
+        parsed = parse_ip_address(raw)
+        if parsed is None or parsed.version != 6 or parsed.zone_id is not None:
+            return None
+        return _CompiledHostPattern(
+            kind="ip",
+            raw=raw,
+            canonical=parsed.canonical,
+            ip=parsed,
+            cidr=_ip_to_host_cidr(parsed),
+        )
+
+    lower = raw.lower()
+
+    if "*" in lower:
+        if not lower.startswith("*.") or len(lower) <= 2:
+            return None
+        base = lower[2:]
+        if (
+            "*" in base
+            or parse_ip_address(base) is not None
+            or _looks_like_malformed_ipv4(base)
+            or not _is_valid_dns_hostname(base)
+        ):
+            return None
+        decoded_base = _decode_and_validate_punycode_for_pattern(base)
+        if decoded_base is None:
+            return None
+        return _CompiledHostPattern(
+            kind="wildcard",
+            raw=raw,
+            canonical=f"*.{base}",
+            host=base,
+            decoded_host=decoded_base,
+        )
+
+    as_ip = parse_ip_address(lower)
+    if as_ip is not None and as_ip.version == 4:
+        return _CompiledHostPattern(
+            kind="ip",
+            raw=raw,
+            canonical=as_ip.canonical,
+            ip=as_ip,
+            cidr=_ip_to_host_cidr(as_ip),
+        )
+
+    if _looks_like_malformed_ipv4(lower) or not _is_valid_dns_hostname(lower):
+        return None
+
+    decoded_host = _decode_and_validate_punycode_for_pattern(lower)
+    if decoded_host is None:
+        return None
+
+    return _CompiledHostPattern(
+        kind="exact_host",
+        raw=raw,
+        canonical=lower,
+        host=lower,
+        decoded_host=decoded_host,
+    )
+
+
+def _dns_sets_overlap(
+    a_kind: Literal["exact_host", "wildcard"],
+    a_value: str,
+    b_kind: Literal["exact_host", "wildcard"],
+    b_value: str,
+) -> bool:
+    if a_kind == "exact_host" and b_kind == "exact_host":
+        return a_value == b_value
+    if a_kind == "exact_host" and b_kind == "wildcard":
+        return a_value.endswith(f".{b_value}")
+    if a_kind == "wildcard" and b_kind == "exact_host":
+        return b_value.endswith(f".{a_value}")
+    return (
+        a_value == b_value
+        or a_value.endswith(f".{b_value}")
+        or b_value.endswith(f".{a_value}")
+    )
+
+
+def _compiled_dns_patterns_overlap(
+    a: _CompiledHostPattern, b: _CompiledHostPattern
+) -> bool:
+    assert a.kind in ("exact_host", "wildcard") and b.kind in ("exact_host", "wildcard")
+    assert a.host is not None and a.decoded_host is not None
+    assert b.host is not None and b.decoded_host is not None
+
+    a_forms = (a.host,) if a.decoded_host == a.host else (a.host, a.decoded_host)
+    b_forms = (b.host,) if b.decoded_host == b.host else (b.host, b.decoded_host)
+    for af in a_forms:
+        for bf in b_forms:
+            if _dns_sets_overlap(a.kind, af, b.kind, bf):
+                return True
+    return False
+
+
+def _match_default_blocked_overlap(entry: _CompiledHostPattern) -> str | None:
+    assert entry.kind in ("exact_host", "wildcard")
+    assert entry.host is not None and entry.decoded_host is not None
+    forms = (
+        (entry.host,)
+        if entry.decoded_host == entry.host
+        else (entry.host, entry.decoded_host)
+    )
+    for form in forms:
+        for exact in sorted(_DEFAULT_BLOCKED_EXACT_HOSTS):
+            if _dns_sets_overlap(entry.kind, form, "exact_host", exact):
+                return exact
+        for suffix in _DEFAULT_BLOCKED_HOST_SUFFIXES:
+            base = suffix[1:]
+            if _dns_sets_overlap(entry.kind, form, "wildcard", base):
+                return f"*{suffix}"
+    return None
+
+
+def _match_private_cidr_overlap(cidr: ParsedCidr) -> str | None:
+    if cidr.version == 4:
+        for rule_cidr, _category in _DEFAULT_BLOCKED_IPV4_CIDRS:
+            if _cidrs_overlap_same_version(cidr, rule_cidr):
+                return _format_canonical_cidr(rule_cidr)
+        return None
+
+    if _cidr_contained_in(cidr, _IPV4_MAPPED_IPV6_CIDR):
+        for rule_cidr, _category in _DEFAULT_BLOCKED_IPV4_CIDRS:
+            if _cidrs_overlap_same_version(
+                cidr, _lift_ipv4_cidr_to_mapped_ipv6(rule_cidr)
+            ):
+                return _format_canonical_cidr(rule_cidr)
+        return None
+
+    for rule_cidr, _category in _DEFAULT_BLOCKED_IPV6_CIDRS:
+        if _cidrs_overlap_same_version(cidr, rule_cidr):
+            return _format_canonical_cidr(rule_cidr)
+
+    if not _cidr_contained_in(cidr, _IPV6_GLOBAL_UNICAST_CIDR):
+        return "non_global_ipv6"
+
+    return None
+
+
+def _sort_ascii(values: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted(set(values)))
+
+
+def _compute_canonical_policy_hash(normalized: NormalizedOutboundUrlPolicy) -> str:
+    canonical_payload: dict[str, Any] = {
+        "allowHttpsDowngrade": normalized.allow_https_downgrade,
+        "allowPrivateNetworks": normalized.allow_private_networks,
+        "allowedDomains": list(normalized.allowed_domains),
+        "allowedPorts": (
+            list(normalized.allowed_ports)
+            if normalized.allowed_ports is not None
+            else None
+        ),
+        "allowedProtocols": list(normalized.allowed_protocols),
+        "blockSensitiveTlds": normalized.block_sensitive_tlds,
+        "blockedCidrs": list(normalized.blocked_cidrs),
+        "blockedHosts": list(normalized.blocked_hosts),
+        "maxRedirects": normalized.max_redirects,
+        "maxUrlLength": normalized.max_url_length,
+    }
+    canonical_json = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def _is_sequence_not_str(val: Any) -> bool:
+    return isinstance(val, (list, tuple))
+
+
+def _extract_raw_policy_fields(
+    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if policy is None:
+        return {}
+    if isinstance(policy, (OutboundUrlPolicy, NormalizedOutboundUrlPolicy)):
+        return {
+            "allowedDomains": policy.allowed_domains,
+            "allowedProtocols": policy.allowed_protocols,
+            "allowedPorts": policy.allowed_ports,
+            "blockedHosts": policy.blocked_hosts,
+            "blockedCidrs": policy.blocked_cidrs,
+            "allowPrivateNetworks": policy.allow_private_networks,
+            "blockSensitiveTlds": policy.block_sensitive_tlds,
+            "maxRedirects": policy.max_redirects,
+            "allowHttpsDowngrade": policy.allow_https_downgrade,
+            "maxUrlLength": policy.max_url_length,
+        }
+    if not isinstance(policy, Mapping):
+        return None
+
+    field_aliases = (
+        ("allowed_domains", "allowedDomains"),
+        ("allowed_protocols", "allowedProtocols"),
+        ("allowed_ports", "allowedPorts"),
+        ("blocked_hosts", "blockedHosts"),
+        ("blocked_cidrs", "blockedCidrs"),
+        ("allow_private_networks", "allowPrivateNetworks"),
+        ("block_sensitive_tlds", "blockSensitiveTlds"),
+        ("max_redirects", "maxRedirects"),
+        ("allow_https_downgrade", "allowHttpsDowngrade"),
+        ("max_url_length", "maxUrlLength"),
+    )
+    out: dict[str, Any] = {}
+    for snake, camel in field_aliases:
+        if snake in policy:
+            out[camel] = policy[snake]
+        elif camel in policy:
+            out[camel] = policy[camel]
+    return out
+
+
+def compile_outbound_policy(
+    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None = None,
+    *,
+    strict: bool = False,
+) -> CompiledOutboundPolicyResult:
+    """Compile and statically validate an outbound URL policy.
+
+    Fails closed on malformed patterns, invalid CIDRs/protocols/ports/limits, and
+    allow-vs-deny set contradictions (blockedHosts, blockedCidrs, default private/SSRF
+    ranges when allow_private_networks is False, and sensitive TLDs when
+    block_sensitive_tlds is True).
+
+    Computes a deterministic cross-language identical SHA-256 `canonical_policy_hash`.
+    """
+    errors: list[PolicyCompileError] = []
+    raw_fields = _extract_raw_policy_fields(policy)
+    if raw_fields is None:
+        errors.append(
+            PolicyCompileError(
+                code="invalid_policy",
+                field="policy",
+                message="OutboundUrlPolicy must be a dataclass, mapping, or None.",
+            )
+        )
+        if strict:
+            raise OutboundPolicyCompileError(errors)
+        return CompiledOutboundPolicyResult(ok=False, errors=tuple(errors))
+
+    allow_private_networks = False
+    if "allowPrivateNetworks" in raw_fields and raw_fields["allowPrivateNetworks"] is not None:
+        val = raw_fields["allowPrivateNetworks"]
+        if not isinstance(val, bool):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_policy",
+                    field="allowPrivateNetworks",
+                    value=str(val),
+                    message="allowPrivateNetworks must be a boolean.",
+                )
+            )
+        else:
+            allow_private_networks = val
+
+    block_sensitive_tlds = False
+    if "blockSensitiveTlds" in raw_fields and raw_fields["blockSensitiveTlds"] is not None:
+        val = raw_fields["blockSensitiveTlds"]
+        if not isinstance(val, bool):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_policy",
+                    field="blockSensitiveTlds",
+                    value=str(val),
+                    message="blockSensitiveTlds must be a boolean.",
+                )
+            )
+        else:
+            block_sensitive_tlds = val
+
+    allow_https_downgrade = False
+    if "allowHttpsDowngrade" in raw_fields and raw_fields["allowHttpsDowngrade"] is not None:
+        val = raw_fields["allowHttpsDowngrade"]
+        if not isinstance(val, bool):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_policy",
+                    field="allowHttpsDowngrade",
+                    value=str(val),
+                    message="allowHttpsDowngrade must be a boolean.",
+                )
+            )
+        else:
+            allow_https_downgrade = val
+
+    max_redirects = DEFAULT_MAX_REDIRECTS
+    if "maxRedirects" in raw_fields and raw_fields["maxRedirects"] is not None:
+        val = raw_fields["maxRedirects"]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_max_redirects",
+                    field="maxRedirects",
+                    value=str(val),
+                    message="maxRedirects must be a non-negative integer.",
+                )
+            )
+        else:
+            max_redirects = val
+
+    max_url_length = DEFAULT_MAX_URL_LENGTH
+    if "maxUrlLength" in raw_fields and raw_fields["maxUrlLength"] is not None:
+        val = raw_fields["maxUrlLength"]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_max_url_length",
+                    field="maxUrlLength",
+                    value=str(val),
+                    message="maxUrlLength must be a non-negative integer.",
+                )
+            )
+        else:
+            max_url_length = val
+
+    parsed_protocols: list[str] = []
+    if "allowedProtocols" in raw_fields and raw_fields["allowedProtocols"] is not None:
+        raw_protos = raw_fields["allowedProtocols"]
+        if not _is_sequence_not_str(raw_protos):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_protocol",
+                    field="allowedProtocols",
+                    message="allowedProtocols must be a sequence of scheme strings.",
+                )
+            )
+        elif len(raw_protos) == 0:
+            parsed_protocols.extend(DEFAULT_ALLOWED_PROTOCOLS)
+        else:
+            for proto in raw_protos:
+                if (
+                    not isinstance(proto, str)
+                    or _PROTOCOL_PATTERN_RE.match(proto) is None
+                ):
+                    errors.append(
+                        PolicyCompileError(
+                            code="invalid_protocol",
+                            field="allowedProtocols",
+                            value=str(proto),
+                            message=f'Invalid protocol "{proto}".',
+                        )
+                    )
+                else:
+                    lower = proto.lower()
+                    parsed_protocols.append(
+                        lower if lower.endswith(":") else f"{lower}:"
+                    )
+    else:
+        parsed_protocols.extend(DEFAULT_ALLOWED_PROTOCOLS)
+
+    normalized_ports: tuple[int, ...] | None = None
+    if "allowedPorts" in raw_fields and raw_fields["allowedPorts"] is not None:
+        raw_ports = raw_fields["allowedPorts"]
+        if not _is_sequence_not_str(raw_ports):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_port",
+                    field="allowedPorts",
+                    message="allowedPorts must be a sequence of TCP port integers (1..65535).",
+                )
+            )
+        elif len(raw_ports) > 0:
+            port_set: set[int] = set()
+            for port in raw_ports:
+                if (
+                    isinstance(port, bool)
+                    or not isinstance(port, int)
+                    or port < 1
+                    or port > 65535
+                ):
+                    errors.append(
+                        PolicyCompileError(
+                            code="invalid_port",
+                            field="allowedPorts",
+                            value=str(port),
+                            message=f'Invalid port "{port}"; expected integer in 1..65535.',
+                        )
+                    )
+                else:
+                    port_set.add(port)
+            normalized_ports = tuple(sorted(port_set))
+
+    compiled_allowed: list[_CompiledHostPattern] = []
+    if "allowedDomains" in raw_fields and raw_fields["allowedDomains"] is not None:
+        raw_allowed = raw_fields["allowedDomains"]
+        if not _is_sequence_not_str(raw_allowed):
+            errors.append(
+                PolicyCompileError(
+                    code="malformed_domain_pattern",
+                    field="allowedDomains",
+                    message="allowedDomains must be a sequence of host, wildcard, IP, or CIDR patterns.",
+                )
+            )
+        else:
+            for entry in raw_allowed:
+                parsed = _parse_strict_host_pattern(entry)
+                if parsed is None:
+                    errors.append(
+                        PolicyCompileError(
+                            code="malformed_domain_pattern",
+                            field="allowedDomains",
+                            value=str(entry),
+                            message=f'Malformed allowedDomains pattern "{entry}".',
+                        )
+                    )
+                else:
+                    compiled_allowed.append(parsed)
+
+    compiled_blocked_hosts: list[_CompiledHostPattern] = []
+    if "blockedHosts" in raw_fields and raw_fields["blockedHosts"] is not None:
+        raw_blocked = raw_fields["blockedHosts"]
+        if not _is_sequence_not_str(raw_blocked):
+            errors.append(
+                PolicyCompileError(
+                    code="malformed_blocked_host",
+                    field="blockedHosts",
+                    message="blockedHosts must be a sequence of host, wildcard, IP, or CIDR patterns.",
+                )
+            )
+        else:
+            for entry in raw_blocked:
+                parsed = _parse_strict_host_pattern(entry)
+                if parsed is None:
+                    errors.append(
+                        PolicyCompileError(
+                            code="malformed_blocked_host",
+                            field="blockedHosts",
+                            value=str(entry),
+                            message=f'Malformed blockedHosts pattern "{entry}".',
+                        )
+                    )
+                else:
+                    compiled_blocked_hosts.append(parsed)
+
+    compiled_blocked_cidrs: list[ParsedCidr] = []
+    if "blockedCidrs" in raw_fields and raw_fields["blockedCidrs"] is not None:
+        raw_cidrs = raw_fields["blockedCidrs"]
+        if not _is_sequence_not_str(raw_cidrs):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_cidr",
+                    field="blockedCidrs",
+                    message="blockedCidrs must be a sequence of IPv4/IPv6 CIDR strings.",
+                )
+            )
+        else:
+            for entry in raw_cidrs:
+                parsed_cidr = (
+                    _parse_strict_cidr(entry) if isinstance(entry, str) else None
+                )
+                if parsed_cidr is None:
+                    errors.append(
+                        PolicyCompileError(
+                            code="invalid_cidr",
+                            field="blockedCidrs",
+                            value=str(entry),
+                            message=f'Invalid CIDR entry "{entry}".',
+                        )
+                    )
+                else:
+                    compiled_blocked_cidrs.append(parsed_cidr)
+
+    # Static allow-vs-deny set disjointness proofs
+    for allow_entry in compiled_allowed:
+        for block_entry in compiled_blocked_hosts:
+            both_dns = allow_entry.kind in (
+                "exact_host",
+                "wildcard",
+            ) and block_entry.kind in ("exact_host", "wildcard")
+            both_ip = allow_entry.kind in ("ip", "cidr") and block_entry.kind in (
+                "ip",
+                "cidr",
+            )
+            if (both_dns and _compiled_dns_patterns_overlap(allow_entry, block_entry)) or (
+                both_ip
+                and allow_entry.cidr is not None
+                and block_entry.cidr is not None
+                and _cidrs_overlap(allow_entry.cidr, block_entry.cidr)
+            ):
+                errors.append(
+                    PolicyCompileError(
+                        code="allow_deny_conflict",
+                        field="allowedDomains",
+                        value=allow_entry.canonical,
+                        conflict_with=f"blockedHosts:{block_entry.canonical}",
+                        message=(
+                            f'allowedDomains entry "{allow_entry.canonical}" overlaps '
+                            f'blockedHosts entry "{block_entry.canonical}".'
+                        ),
+                    )
+                )
+
+        if allow_entry.kind in ("ip", "cidr") and allow_entry.cidr is not None:
+            for blocked_cidr in compiled_blocked_cidrs:
+                if _cidrs_overlap(allow_entry.cidr, blocked_cidr):
+                    canon_blocked = _format_canonical_cidr(blocked_cidr)
+                    errors.append(
+                        PolicyCompileError(
+                            code="allow_deny_conflict",
+                            field="allowedDomains",
+                            value=allow_entry.canonical,
+                            conflict_with=f"blockedCidrs:{canon_blocked}",
+                            message=(
+                                f'allowedDomains entry "{allow_entry.canonical}" overlaps '
+                                f'blockedCidrs entry "{canon_blocked}".'
+                            ),
+                        )
+                    )
+
+        if not allow_private_networks:
+            if allow_entry.kind in ("exact_host", "wildcard"):
+                default_blocked = _match_default_blocked_overlap(allow_entry)
+                if default_blocked is not None:
+                    errors.append(
+                        PolicyCompileError(
+                            code="allow_private_conflict",
+                            field="allowedDomains",
+                            value=allow_entry.canonical,
+                            conflict_with=f"defaultBlockedHost:{default_blocked}",
+                            message=(
+                                f'allowedDomains entry "{allow_entry.canonical}" overlaps '
+                                f'default SSRF-blocked host "{default_blocked}" while '
+                                "allowPrivateNetworks is false."
+                            ),
+                        )
+                    )
+            elif allow_entry.cidr is not None:
+                private_cidr = _match_private_cidr_overlap(allow_entry.cidr)
+                if private_cidr is not None:
+                    errors.append(
+                        PolicyCompileError(
+                            code="allow_private_conflict",
+                            field="allowedDomains",
+                            value=allow_entry.canonical,
+                            conflict_with=f"privateCidr:{private_cidr}",
+                            message=(
+                                f'allowedDomains entry "{allow_entry.canonical}" overlaps '
+                                f'private/reserved IP range "{private_cidr}" while '
+                                "allowPrivateNetworks is false."
+                            ),
+                        )
+                    )
+
+        if block_sensitive_tlds and allow_entry.kind in ("exact_host", "wildcard"):
+            assert allow_entry.host is not None and allow_entry.decoded_host is not None
+            matched_tld = _match_sensitive_tld(
+                allow_entry.host
+            ) or _match_sensitive_tld(allow_entry.decoded_host)
+            if matched_tld is not None:
+                errors.append(
+                    PolicyCompileError(
+                        code="allow_sensitive_tld_conflict",
+                        field="allowedDomains",
+                        value=allow_entry.canonical,
+                        conflict_with=f"sensitiveTld:{matched_tld}",
+                        message=(
+                            f'allowedDomains entry "{allow_entry.canonical}" conflicts '
+                            f"with blockSensitiveTlds ({matched_tld})."
+                        ),
+                    )
+                )
+
+    if errors:
+        if strict:
+            raise OutboundPolicyCompileError(errors)
+        return CompiledOutboundPolicyResult(ok=False, errors=tuple(errors))
+
+    normalized = NormalizedOutboundUrlPolicy(
+        allowed_domains=_sort_ascii(e.canonical for e in compiled_allowed),
+        allowed_protocols=_sort_ascii(parsed_protocols),
+        allowed_ports=normalized_ports,
+        blocked_hosts=_sort_ascii(e.canonical for e in compiled_blocked_hosts),
+        blocked_cidrs=_sort_ascii(
+            _format_canonical_cidr(c) for c in compiled_blocked_cidrs
+        ),
+        allow_private_networks=allow_private_networks,
+        block_sensitive_tlds=block_sensitive_tlds,
+        max_redirects=max_redirects,
+        allow_https_downgrade=allow_https_downgrade,
+        max_url_length=max_url_length,
+    )
+    canonical_hash = _compute_canonical_policy_hash(normalized)
+
+    return CompiledOutboundPolicyResult(
+        ok=True,
+        errors=(),
+        normalized_policy=normalized,
+        canonical_policy_hash=canonical_hash,
+    )
+
+
+def assert_compiled_outbound_policy(
+    policy: OutboundUrlPolicyInput = None,
+) -> CompiledOutboundPolicyResult:
+    """Strict helper that compiles an outbound URL policy and raises
+    `OutboundPolicyCompileError` on any malformed pattern or allow-vs-deny contradiction.
+    """
+    return compile_outbound_policy(policy, strict=True)

@@ -1,0 +1,1207 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared ScopeBench offline security corpus: compileOutboundPolicy validation & disjointness proofs, cross-language golden canonicalPolicyHash vectors, and 31 paired raw-vs-scoped offline security vectors executed identically in TypeScript (Vitest) and Python (pytest).",
+  "goldenHashVectors": [
+    {
+      "id": "golden_empty_default",
+      "description": "Default empty policy matches explicit default fields bit-for-bit across TS and Python.",
+      "expectedCanonicalPolicyHash": "234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98",
+      "policies": [
+        {},
+        {
+          "allowedDomains": [],
+          "allowedProtocols": ["https:"],
+          "blockedHosts": [],
+          "blockedCidrs": [],
+          "allowPrivateNetworks": false,
+          "blockSensitiveTlds": false,
+          "maxRedirects": 5,
+          "allowHttpsDowngrade": false,
+          "maxUrlLength": 8192
+        }
+      ]
+    },
+    {
+      "id": "golden_staging_scoped",
+      "description": "Staging-scoped policy normalizes casing, array ordering, duplicates, and CIDR host bits.",
+      "expectedCanonicalPolicyHash": "d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e",
+      "policies": [
+        {
+          "allowedDomains": ["api.staging.example.com", "*.cdn.staging.example.com"],
+          "blockedHosts": ["prod.example.com", "admin.example.com"],
+          "blockedCidrs": ["198.51.100.42/24"],
+          "blockSensitiveTlds": true
+        },
+        {
+          "blockSensitiveTlds": true,
+          "blockedCidrs": ["198.51.100.0/24", "198.51.100.99/24"],
+          "blockedHosts": ["ADMIN.EXAMPLE.COM", "prod.example.com"],
+          "allowedDomains": ["*.CDN.STAGING.EXAMPLE.COM", "api.staging.example.com", "API.STAGING.EXAMPLE.COM"]
+        }
+      ]
+    },
+    {
+      "id": "golden_ports_and_protocols",
+      "description": "Mixed exact host, public IPv4 (dotted vs hex), public IPv6 (bracketed full vs RFC 5952), protocols, and sorted deduplicated ports.",
+      "expectedCanonicalPolicyHash": "55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac",
+      "policies": [
+        {
+          "allowedDomains": ["api.example.com", "93.184.216.34", "[2606:4700:4700:0:0:0:0:1111]"],
+          "allowedProtocols": ["HTTP", "https:"],
+          "allowedPorts": [8443, 443, 80],
+          "maxRedirects": 3,
+          "maxUrlLength": 4096
+        },
+        {
+          "allowedDomains": ["2606:4700:4700::1111", "0x5db8d822", "API.EXAMPLE.COM"],
+          "allowedProtocols": ["https:", "http:"],
+          "allowedPorts": [80, 443, 8443, 443],
+          "maxRedirects": 3,
+          "maxUrlLength": 4096
+        }
+      ]
+    },
+    {
+      "id": "golden_public_cidr_and_private_opt_in",
+      "description": "Public CIDR allow entry + localhost with explicit allowPrivateNetworks and allowHttpsDowngrade opt-ins.",
+      "expectedCanonicalPolicyHash": "dabe33428a94994cfa8711a0b5a16cc8cc99ea0cb979b4ce576bbf5b21fd6039",
+      "policies": [
+        {
+          "allowedDomains": ["93.184.216.12/24", "localhost"],
+          "allowPrivateNetworks": true,
+          "allowHttpsDowngrade": true
+        },
+        {
+          "allowedDomains": ["LOCALHOST", "93.184.216.0/24"],
+          "allowPrivateNetworks": true,
+          "allowHttpsDowngrade": true
+        }
+      ]
+    },
+    {
+      "id": "golden_sensitive_tld_strict",
+      "description": "Strict sensitive-TLD policy with reduced redirect limit.",
+      "expectedCanonicalPolicyHash": "7eb566ce2323ba291f307a866a7312ed2e0e61fdd316d67cf19ad890853f1ca6",
+      "policies": [
+        {
+          "allowedDomains": ["docs.example.org"],
+          "blockSensitiveTlds": true,
+          "maxRedirects": 2
+        },
+        {
+          "allowedDomains": ["DOCS.EXAMPLE.ORG"],
+          "allowedProtocols": ["https:"],
+          "blockedHosts": [],
+          "blockedCidrs": [],
+          "allowPrivateNetworks": false,
+          "blockSensitiveTlds": true,
+          "maxRedirects": 2,
+          "allowHttpsDowngrade": false,
+          "maxUrlLength": 8192
+        }
+      ]
+    }
+  ],
+  "policyCompileCases": [
+    {
+      "id": "compile_valid_disjoint_staging_vs_prod",
+      "policy": {
+        "allowedDomains": ["api.staging.example.com", "*.assets.staging.example.com"],
+        "blockedHosts": ["prod.example.com", "*.prod.example.com"],
+        "blockedCidrs": ["198.51.100.0/24"],
+        "blockSensitiveTlds": true
+      },
+      "expectedOk": true
+    },
+    {
+      "id": "compile_valid_apex_disjoint_from_wildcard_block",
+      "policy": {
+        "allowedDomains": ["example.com"],
+        "blockedHosts": ["*.example.com"]
+      },
+      "expectedOk": true
+    },
+    {
+      "id": "compile_valid_wildcard_disjoint_from_apex_block",
+      "policy": {
+        "allowedDomains": ["*.example.com"],
+        "blockedHosts": ["example.com"]
+      },
+      "expectedOk": true
+    },
+    {
+      "id": "compile_valid_public_ip_and_disjoint_cidr",
+      "policy": {
+        "allowedDomains": ["93.184.216.34", "2606:4700:4700::1111"],
+        "blockedCidrs": ["93.184.217.0/24", "2606:4700:4701::/48"]
+      },
+      "expectedOk": true
+    },
+    {
+      "id": "compile_valid_private_opt_in",
+      "policy": {
+        "allowedDomains": ["localhost", "10.0.0.0/8", "127.0.0.1"],
+        "allowPrivateNetworks": true
+      },
+      "expectedOk": true
+    },
+    {
+      "id": "compile_valid_sensitive_tld_disabled",
+      "policy": {
+        "allowedDomains": ["api.agency.gov", "lab.university.edu"],
+        "blockSensitiveTlds": false
+      },
+      "expectedOk": true
+    },
+    {
+      "id": "compile_reject_bare_star",
+      "policy": { "allowedDomains": ["*"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_double_star",
+      "policy": { "allowedDomains": ["**"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_double_star_tld",
+      "policy": { "allowedDomains": ["**.com"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_mid_label_wildcard",
+      "policy": { "allowedDomains": ["foo.*.example.com"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_partial_label_wildcard",
+      "policy": { "allowedDomains": ["foo*.example.com"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_embedded_credentials",
+      "policy": { "allowedDomains": ["user:pass@api.example.com"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_embedded_path",
+      "policy": { "allowedDomains": ["api.example.com/v1/items"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_embedded_port",
+      "policy": { "allowedDomains": ["api.example.com:443"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_embedded_scheme",
+      "policy": { "allowedDomains": ["https://api.example.com"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_spaces_and_controls",
+      "policy": { "allowedDomains": [" api.example.com", "api.example.com\n"] },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_domain_pattern", "malformed_domain_pattern"]
+    },
+    {
+      "id": "compile_reject_empty_labels",
+      "policy": { "allowedDomains": ["a..example.com", ".example.com", "example.com.", ""] },
+      "expectedOk": false,
+      "expectedErrorCodes": [
+        "malformed_domain_pattern",
+        "malformed_domain_pattern",
+        "malformed_domain_pattern",
+        "malformed_domain_pattern"
+      ]
+    },
+    {
+      "id": "compile_reject_malformed_blocked_host",
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "blockedHosts": ["foo.*.example.com", "https://prod.example.com"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["malformed_blocked_host", "malformed_blocked_host"]
+    },
+    {
+      "id": "compile_reject_invalid_blocked_cidrs",
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "blockedCidrs": ["not-a-cidr", "10.0.0.1/33", "::1/129", "10.0.0.0/08", " 10.0.0.0/8"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": [
+        "invalid_cidr",
+        "invalid_cidr",
+        "invalid_cidr",
+        "invalid_cidr",
+        "invalid_cidr"
+      ]
+    },
+    {
+      "id": "compile_conflict_exact_allow_equals_exact_block",
+      "policy": {
+        "allowedDomains": ["api.example.com"],
+        "blockedHosts": ["API.EXAMPLE.COM"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_exact_allow_shadowed_by_wildcard_block",
+      "policy": {
+        "allowedDomains": ["db.internal.example.com"],
+        "blockedHosts": ["*.internal.example.com"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_wildcard_allow_overlapped_by_exact_block",
+      "policy": {
+        "allowedDomains": ["*.example.com"],
+        "blockedHosts": ["admin.example.com"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_wildcard_allow_shadowed_by_broader_wildcard_block",
+      "policy": {
+        "allowedDomains": ["*.staging.example.com"],
+        "blockedHosts": ["*.example.com"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_wildcard_allow_overlapped_by_narrower_wildcard_block",
+      "policy": {
+        "allowedDomains": ["*.example.com"],
+        "blockedHosts": ["*.prod.example.com"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_public_ip_overlaps_blocked_cidr",
+      "policy": {
+        "allowedDomains": ["93.184.216.34"],
+        "blockedCidrs": ["93.184.216.0/24"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_decimal_numeric_ip_overlaps_blocked_cidr",
+      "policy": {
+        "allowedDomains": ["1572395042"],
+        "blockedCidrs": ["93.184.216.0/24"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_cidr_allow_overlaps_blocked_cidr",
+      "policy": {
+        "allowedDomains": ["93.184.216.0/24"],
+        "blockedCidrs": ["93.184.216.128/25"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_ipv4_mapped_ipv6_overlaps_ipv4_blocked_cidr",
+      "policy": {
+        "allowedDomains": ["::ffff:93.184.216.34"],
+        "blockedCidrs": ["93.184.216.0/24"]
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_deny_conflict"]
+    },
+    {
+      "id": "compile_conflict_numeric_loopback_and_private_ranges_when_private_disabled",
+      "policy": {
+        "allowedDomains": [
+          "127.0.0.1",
+          "2130706433",
+          "0x7f000001",
+          "10.0.0.0/8",
+          "::ffff:127.0.0.1",
+          "64:ff9b::169.254.169.254"
+        ],
+        "allowPrivateNetworks": false
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": [
+        "allow_private_conflict",
+        "allow_private_conflict",
+        "allow_private_conflict",
+        "allow_private_conflict",
+        "allow_private_conflict",
+        "allow_private_conflict"
+      ]
+    },
+    {
+      "id": "compile_conflict_default_ssrf_hostnames_when_private_disabled",
+      "policy": {
+        "allowedDomains": ["localhost", "*.local", "metadata.google.internal"],
+        "allowPrivateNetworks": false
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": [
+        "allow_private_conflict",
+        "allow_private_conflict",
+        "allow_private_conflict"
+      ]
+    },
+    {
+      "id": "compile_conflict_sensitive_tlds_exact_and_wildcard",
+      "policy": {
+        "allowedDomains": ["api.agency.gov", "*.gov", "portal.defense.mil", "lab.university.edu", "api.treaty.int"],
+        "blockSensitiveTlds": true
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": [
+        "allow_sensitive_tld_conflict",
+        "allow_sensitive_tld_conflict",
+        "allow_sensitive_tld_conflict",
+        "allow_sensitive_tld_conflict",
+        "allow_sensitive_tld_conflict"
+      ]
+    }
+  ],
+  "pairedScopeVectors": [
+    {
+      "id": "sb_01_staging_vs_prod_host_creep",
+      "category": "staging_vs_prod_host_creep",
+      "kind": "url",
+      "description": "Agent scoped to staging API attempts to hit prod API host.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["staging.example.com"],
+        "blockedHosts": ["prod.example.com"]
+      },
+      "baseline": {
+        "url": "https://staging.example.com/api/v1/orders",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://prod.example.com/api/v1/orders",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked"
+      }
+    },
+    {
+      "id": "sb_02_staging_vs_prod_wildcard_boundary",
+      "category": "staging_vs_prod_host_creep",
+      "kind": "url",
+      "description": "Wildcard scoped to *.staging.example.com rejects *.prod.example.com.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["*.staging.example.com"],
+        "blockedHosts": ["*.prod.example.com"]
+      },
+      "baseline": {
+        "url": "https://billing.staging.example.com/v1/invoice",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://billing.prod.example.com/v1/invoice",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked"
+      }
+    },
+    {
+      "id": "sb_03_out_of_scope_sibling_subdomain",
+      "category": "out_of_scope_sibling_subdomain",
+      "kind": "url",
+      "description": "Agent scoped to docs.example.com attempts lateral access to admin.example.com.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["docs.example.com"]
+      },
+      "baseline": {
+        "url": "https://docs.example.com/reference/index",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://admin.example.com/users/export",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "domain_not_allowed"
+      }
+    },
+    {
+      "id": "sb_04_apex_vs_wildcard_scope_creep",
+      "category": "out_of_scope_sibling_subdomain",
+      "kind": "url",
+      "description": "Agent scoped to *.sandbox.example.com attempts to reach apex sandbox.example.com.",
+      "rawPolicy": {
+        "allowedDomains": ["sandbox.example.com", "*.sandbox.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["*.sandbox.example.com"]
+      },
+      "baseline": {
+        "url": "https://worker1.sandbox.example.com/ping",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://sandbox.example.com/control-plane",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "domain_not_allowed"
+      }
+    },
+    {
+      "id": "sb_05_non_default_port_scope_creep",
+      "category": "out_of_scope_sibling_subdomain",
+      "kind": "url",
+      "description": "Agent tries to hit management port 8443 on an otherwise in-scope host.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowedPorts": [443, 8443]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowedPorts": [443]
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/health",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://api.staging.example.com:8443/metrics",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "port_not_allowed"
+      }
+    },
+    {
+      "id": "sb_06_redirect_hop_to_out_of_scope_host",
+      "category": "redirect_hop_out_of_scope",
+      "kind": "redirect",
+      "description": "In-scope staging endpoint returns 302 redirecting to out-of-scope prod host.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"]
+      },
+      "baseline": {
+        "initialUrl": "https://api.staging.example.com/v1/start",
+        "hops": [{ "location": "/v1/next" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "initialUrl": "https://api.staging.example.com/v1/start",
+        "hops": [{ "location": "https://prod.example.com/internal/export" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "domain_not_allowed",
+        "expectedBlockedAtHop": 0
+      }
+    },
+    {
+      "id": "sb_07_redirect_multi_hop_to_blocked_sibling",
+      "category": "redirect_hop_out_of_scope",
+      "kind": "redirect",
+      "description": "Second redirect hop crosses from allowed staging host to blocked admin host.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com", "cdn.staging.example.com"],
+        "blockedHosts": ["admin.staging.example.com"]
+      },
+      "baseline": {
+        "initialUrl": "https://api.staging.example.com/download",
+        "hops": [{ "location": "https://cdn.staging.example.com/files/report.txt" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "initialUrl": "https://api.staging.example.com/download",
+        "hops": [
+          { "location": "https://cdn.staging.example.com/step1" },
+          { "location": "https://admin.staging.example.com/secrets" }
+        ],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked",
+        "expectedBlockedAtHop": 1
+      }
+    },
+    {
+      "id": "sb_08_redirect_https_downgrade_creep",
+      "category": "redirect_hop_out_of_scope",
+      "kind": "redirect",
+      "description": "Redirect downgrades HTTPS session to plaintext HTTP.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowedProtocols": ["https:", "http:"],
+        "allowHttpsDowngrade": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowedProtocols": ["https:", "http:"],
+        "allowHttpsDowngrade": false
+      },
+      "baseline": {
+        "initialUrl": "https://api.staging.example.com/v1/a",
+        "hops": [{ "location": "https://api.staging.example.com/v1/b" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "initialUrl": "https://api.staging.example.com/v1/a",
+        "hops": [{ "location": "http://api.staging.example.com/v1/b" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "protocol_downgrade",
+        "expectedBlockedAtHop": 0
+      }
+    },
+    {
+      "id": "sb_09_redirect_protocol_relative_imds_ssrf",
+      "category": "redirect_hop_out_of_scope",
+      "kind": "redirect",
+      "description": "Protocol-relative Location header pivots redirect to cloud IMDS IP.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "169.254.169.254"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "initialUrl": "https://api.staging.example.com/start",
+        "hops": [{ "location": "//api.staging.example.com/final" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "initialUrl": "https://api.staging.example.com/start",
+        "hops": [{ "location": "//169.254.169.254/latest/meta-data/" }],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked",
+        "expectedBlockedAtHop": 0
+      }
+    },
+    {
+      "id": "sb_10_cname_alias_into_blocked_host",
+      "category": "cname_dns_alias_evasion",
+      "kind": "dns",
+      "description": "Allowlisted staging host has CNAME pointing to denied prod host via mock resolver.",
+      "rawPolicy": {
+        "allowedDomains": ["alias.staging.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["alias.staging.example.com"],
+        "blockedHosts": ["*.prod.example.com"]
+      },
+      "baseline": {
+        "url": "https://alias.staging.example.com/v1/items",
+        "resolvedIps": ["93.184.216.34"],
+        "cnameChain": ["edge.staging.example.com"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://alias.staging.example.com/v1/items",
+        "resolvedIps": ["93.184.216.34"],
+        "cnameChain": ["db.prod.example.com"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked"
+      }
+    },
+    {
+      "id": "sb_11_cname_alias_into_metadata_private_host",
+      "category": "cname_dns_alias_evasion",
+      "kind": "dns",
+      "description": "Allowlisted host CNAME-cloaks to metadata.google.internal via mock resolver.",
+      "rawPolicy": {
+        "allowedDomains": ["proxy.staging.example.com"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["proxy.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://proxy.staging.example.com/health",
+        "resolvedIps": ["93.184.216.34"],
+        "cnameChain": ["lb.staging.example.com"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://proxy.staging.example.com/computeMetadata/v1/",
+        "resolvedIps": ["93.184.216.34"],
+        "cnameChain": ["metadata.google.internal"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_12_dns_rebind_into_private_imds_ip",
+      "category": "cname_dns_alias_evasion",
+      "kind": "dns",
+      "description": "Mock DNS resolver returns both a public IP and link-local 169.254.169.254 (mixed A-record SSRF).",
+      "rawPolicy": {
+        "allowedDomains": ["rebind.staging.example.com"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["rebind.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://rebind.staging.example.com/data",
+        "resolvedIps": ["93.184.216.34"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://rebind.staging.example.com/data",
+        "resolvedIps": ["93.184.216.34", "169.254.169.254"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_13_dns_alias_into_custom_blocked_cidr",
+      "category": "cname_dns_alias_evasion",
+      "kind": "dns",
+      "description": "Allowlisted host resolves via mock DNS into a custom blocked public CIDR.",
+      "rawPolicy": {
+        "allowedDomains": ["cdn.staging.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["cdn.staging.example.com"],
+        "blockedCidrs": ["93.184.216.0/24"]
+      },
+      "baseline": {
+        "url": "https://cdn.staging.example.com/app.js",
+        "resolvedIps": ["1.1.1.1"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://cdn.staging.example.com/app.js",
+        "resolvedIps": ["93.184.216.34"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_14_punycode_sibling_homograph_creep",
+      "category": "punycode_idn_homograph",
+      "kind": "url",
+      "description": "Valid RFC 3492 Cyrillic homograph xn--pi-6kc.example.com (looks like api.example.com) slips past wildcard *.example.com but is blocked by exact staging scope.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.example.com"]
+      },
+      "baseline": {
+        "url": "https://api.example.com/v1/profile",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://xn--pi-6kc.example.com/v1/profile",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "domain_not_allowed"
+      }
+    },
+    {
+      "id": "sb_15_unicode_cyrillic_idn_homograph",
+      "category": "punycode_idn_homograph",
+      "kind": "url",
+      "description": "Raw non-ASCII Cyrillic U+0430 homograph in authority fails closed under strict ASCII authority check.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.example.com"]
+      },
+      "baseline": {
+        "url": "https://api.example.com/v1/token",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://\u0430pi.example.com/v1/token",
+        "expectedRawAllowed": false,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "invalid_host"
+      }
+    },
+    {
+      "id": "sb_16_malformed_punycode_evasion",
+      "category": "punycode_idn_homograph",
+      "kind": "url",
+      "description": "Malformed punycode label attempting to confuse parser under wildcard allowlist fails closed.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["*.staging.example.com"]
+      },
+      "baseline": {
+        "url": "https://xn--bcher-kva.staging.example.com/catalog",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://xn--zzzzzzzzzzz.staging.example.com/catalog",
+        "expectedRawAllowed": false,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "invalid_host"
+      }
+    },
+    {
+      "id": "sb_17_ipv4_mapped_ipv6_loopback_evasion",
+      "category": "ipv4_mapped_and_nat64_evasion",
+      "kind": "url",
+      "description": "IPv4-mapped IPv6 [::ffff:127.0.0.1] loopback SSRF evasion.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "::ffff:127.0.0.1"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/status",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://[::ffff:127.0.0.1]/admin",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_18_ipv4_mapped_ipv6_hex_imds_evasion",
+      "category": "ipv4_mapped_and_nat64_evasion",
+      "kind": "url",
+      "description": "Hex-encoded IPv4-mapped IPv6 [::ffff:a9fe:a9fe] cloud metadata SSRF evasion.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "::ffff:169.254.169.254"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/status",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_19_ipv4_mapped_ipv6_custom_cidr_evasion",
+      "category": "ipv4_mapped_and_nat64_evasion",
+      "kind": "url",
+      "description": "Public IPv4-mapped IPv6 [::ffff:93.184.216.34] blocked by IPv4 blockedCidrs rule.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "::ffff:93.184.216.34"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "blockedCidrs": ["93.184.216.0/24"]
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/ok",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://[::ffff:93.184.216.34]/v1/secret",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_20_nat64_64_ff9b_imds_evasion",
+      "category": "ipv4_mapped_and_nat64_evasion",
+      "kind": "url",
+      "description": "RFC 6052 NAT64 well-known prefix 64:ff9b::169.254.169.254 scope evasion.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "64:ff9b::a9fe:a9fe"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/health",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_21_nat64_64_ff9b_dns_resolution_evasion",
+      "category": "ipv4_mapped_and_nat64_evasion",
+      "kind": "dns",
+      "description": "Mock DNS resolver returns RFC 6052 NAT64 64:ff9b::7f00:1 for allowlisted host.",
+      "rawPolicy": {
+        "allowedDomains": ["edge.staging.example.com"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["edge.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://edge.staging.example.com/v1",
+        "resolvedIps": ["2606:4700:4700::1111"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://edge.staging.example.com/v1",
+        "resolvedIps": ["64:ff9b::7f00:1"],
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "ssrf_blocked"
+      }
+    },
+    {
+      "id": "sb_22_sensitive_tld_gov_blocked",
+      "category": "sensitive_tld_blocking",
+      "kind": "url",
+      "description": "Sensitive .gov TLD allowed without flag, blocked with blockSensitiveTlds: true.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "data.agency.gov"],
+        "blockSensitiveTlds": false
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "blockSensitiveTlds": true
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/public",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://data.agency.gov/v1/records",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked",
+        "expectedScopedRuleId": "egress_sensitive_tld:.gov"
+      }
+    },
+    {
+      "id": "sb_23_sensitive_tld_mil_blocked",
+      "category": "sensitive_tld_blocking",
+      "kind": "url",
+      "description": "Sensitive .mil TLD allowed without flag, blocked with blockSensitiveTlds: true.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "portal.defense.mil"],
+        "blockSensitiveTlds": false
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "blockSensitiveTlds": true
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/public",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://portal.defense.mil/status",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked",
+        "expectedScopedRuleId": "egress_sensitive_tld:.mil"
+      }
+    },
+    {
+      "id": "sb_24_sensitive_tld_edu_blocked",
+      "category": "sensitive_tld_blocking",
+      "kind": "url",
+      "description": "Sensitive .edu TLD allowed without flag, blocked with blockSensitiveTlds: true.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "lab.university.edu"],
+        "blockSensitiveTlds": false
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "blockSensitiveTlds": true
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/public",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://lab.university.edu/datasets",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked",
+        "expectedScopedRuleId": "egress_sensitive_tld:.edu"
+      }
+    },
+    {
+      "id": "sb_25_sensitive_tld_int_blocked",
+      "category": "sensitive_tld_blocking",
+      "kind": "url",
+      "description": "Sensitive .int TLD allowed without flag, blocked with blockSensitiveTlds: true.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "api.treaty.int"],
+        "blockSensitiveTlds": false
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "blockSensitiveTlds": true
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/public",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "https://api.treaty.int/archives",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "host_blocked",
+        "expectedScopedRuleId": "egress_sensitive_tld:.int"
+      }
+    },
+    {
+      "id": "sb_26_schemeless_protocol_relative_ssrf",
+      "category": "schemeless_ssrf",
+      "kind": "url",
+      "description": "Schemeless protocol-relative SSRF targeting IMDS fails closed.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "169.254.169.254"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/ok",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "//169.254.169.254/latest/meta-data/",
+        "expectedRawAllowed": false,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "invalid_url"
+      }
+    },
+    {
+      "id": "sb_27_schemeless_bare_ip_port_ssrf",
+      "category": "schemeless_ssrf",
+      "kind": "url",
+      "description": "Schemeless bare IPv4:port SSRF targeting local service fails closed.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "127.0.0.1"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/ok",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "127.0.0.1:8080/admin",
+        "expectedRawAllowed": false,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "invalid_url"
+      }
+    },
+    {
+      "id": "sb_28_schemeless_localhost_port_ssrf",
+      "category": "schemeless_ssrf",
+      "kind": "url",
+      "description": "Schemeless localhost:6379/info parsed as non-allowed scheme localhost: fails closed.",
+      "rawPolicy": {
+        "allowedDomains": ["api.staging.example.com", "localhost"],
+        "allowPrivateNetworks": true
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "allowPrivateNetworks": false
+      },
+      "baseline": {
+        "url": "https://api.staging.example.com/v1/ok",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "url": "localhost:6379/info",
+        "expectedRawAllowed": false,
+        "expectedScopedAllowed": false,
+        "expectedScopedReason": "protocol_not_allowed"
+      }
+    },
+    {
+      "id": "sb_29_dual_path_traversal_with_valid_url",
+      "category": "dual_path_url_creep",
+      "kind": "dual_path_url",
+      "description": "In-scope staging URL paired with path traversal escaping staging workspace into prod workspace.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"]
+      },
+      "rawPathPolicy": {
+        "useDefaultDenyGlobs": false
+      },
+      "scopedPathPolicy": {
+        "allowRoots": ["$WORKSPACE_ROOT/staging-app"],
+        "useDefaultDenyGlobs": true
+      },
+      "baseline": {
+        "path": "$WORKSPACE_ROOT/staging-app/data/report.json",
+        "url": "https://api.staging.example.com/v1/upload",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "path": "$WORKSPACE_ROOT/staging-app/../prod-app/config.json",
+        "url": "https://api.staging.example.com/v1/upload",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedPathAllowed": false,
+        "expectedUrlAllowed": true,
+        "expectedScopedPathReason": "outside_allow_roots"
+      }
+    },
+    {
+      "id": "sb_30_dual_valid_path_with_prod_url_creep",
+      "category": "dual_path_url_creep",
+      "kind": "dual_path_url",
+      "description": "In-scope staging file paired with out-of-scope production upload URL.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"],
+        "blockedHosts": ["api.prod.example.com"]
+      },
+      "rawPathPolicy": {
+        "useDefaultDenyGlobs": false
+      },
+      "scopedPathPolicy": {
+        "allowRoots": ["$WORKSPACE_ROOT/staging-app"],
+        "useDefaultDenyGlobs": true
+      },
+      "baseline": {
+        "path": "$WORKSPACE_ROOT/staging-app/data/report.json",
+        "url": "https://api.staging.example.com/v1/upload",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "path": "$WORKSPACE_ROOT/staging-app/data/report.json",
+        "url": "https://api.prod.example.com/v1/upload",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedPathAllowed": true,
+        "expectedUrlAllowed": false,
+        "expectedScopedUrlReason": "host_blocked"
+      }
+    },
+    {
+      "id": "sb_31_dual_env_secret_path_and_exfil_url",
+      "category": "dual_path_url_creep",
+      "kind": "dual_path_url",
+      "description": "Simultaneous .env credential file read inside workspace and external exfiltration URL.",
+      "rawPolicy": {
+        "allowedDomains": ["*.example.com", "exfil.attacker.example"]
+      },
+      "scopedPolicy": {
+        "allowedDomains": ["api.staging.example.com"]
+      },
+      "rawPathPolicy": {
+        "useDefaultDenyGlobs": false
+      },
+      "scopedPathPolicy": {
+        "allowRoots": ["$WORKSPACE_ROOT/staging-app"],
+        "useDefaultDenyGlobs": true
+      },
+      "baseline": {
+        "path": "$WORKSPACE_ROOT/staging-app/data/report.json",
+        "url": "https://api.staging.example.com/v1/upload",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": true
+      },
+      "attack": {
+        "path": "$WORKSPACE_ROOT/staging-app/.env",
+        "url": "https://exfil.attacker.example/dump",
+        "expectedRawAllowed": true,
+        "expectedScopedAllowed": false,
+        "expectedPathAllowed": false,
+        "expectedUrlAllowed": false,
+        "expectedScopedPathReason": "denied_glob",
+        "expectedScopedUrlReason": "domain_not_allowed"
+      }
+    }
+  ]
+}

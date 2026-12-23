@@ -1,9 +1,12 @@
 /**
  * Outbound network / URL allowlist policy, SSRF protection (IPv4/IPv6 normalization & CIDR filtering),
- * injectable DNS-resolution validation, and safe redirect-hop re-validation.
+ * compile-time policy validation & canonical hashing, injectable DNS-resolution validation,
+ * and safe redirect-hop re-validation.
  *
- * Strictly zero runtime dependencies and zero network I/O.
+ * Strictly zero runtime dependencies (Node built-in `node:crypto` only) and zero network I/O.
  */
+
+import { createHash } from 'node:crypto';
 
 export type IpBlockCategory =
   | 'loopback'
@@ -87,12 +90,83 @@ export interface OutboundUrlPolicy {
   blockedCidrs?: readonly string[];
   /** Allow private/loopback/link-local/metadata IPs and localhost names. Defaults to `false`. */
   allowPrivateNetworks?: boolean;
+  /** Block sensitive governance/military/education/international TLDs (`.gov`, `.mil`, `.edu`, `.int`). Defaults to `false`. */
+  blockSensitiveTlds?: boolean;
   /** Maximum redirect hops allowed in redirect validators. Defaults to `5`. */
   maxRedirects?: number;
   /** Allow redirects from `https:` to `http:` when `http:` is in `allowedProtocols`. Defaults to `false`. */
   allowHttpsDowngrade?: boolean;
   /** Maximum URL length (checked both raw and post-NFKC). Defaults to `8192`. */
   maxUrlLength?: number;
+}
+
+export type PolicyCompileErrorCode =
+  | 'invalid_policy'
+  | 'malformed_domain_pattern'
+  | 'malformed_blocked_host'
+  | 'invalid_cidr'
+  | 'invalid_protocol'
+  | 'invalid_port'
+  | 'invalid_max_redirects'
+  | 'invalid_max_url_length'
+  | 'allow_deny_conflict'
+  | 'allow_private_conflict'
+  | 'allow_sensitive_tld_conflict';
+
+export interface PolicyCompileError {
+  code: PolicyCompileErrorCode;
+  field: string;
+  message: string;
+  value?: string;
+  conflictWith?: string;
+}
+
+export interface NormalizedOutboundUrlPolicy {
+  allowedDomains: readonly string[];
+  allowedProtocols: readonly string[];
+  allowedPorts?: readonly number[];
+  blockedHosts: readonly string[];
+  blockedCidrs: readonly string[];
+  allowPrivateNetworks: boolean;
+  blockSensitiveTlds: boolean;
+  maxRedirects: number;
+  allowHttpsDowngrade: boolean;
+  maxUrlLength: number;
+}
+
+export interface CompiledOutboundPolicyResult {
+  ok: boolean;
+  errors: readonly PolicyCompileError[];
+  normalizedPolicy?: NormalizedOutboundUrlPolicy;
+  canonicalPolicyHash?: string;
+}
+
+export interface CompiledOutboundPolicySuccess {
+  ok: true;
+  errors: readonly [];
+  normalizedPolicy: NormalizedOutboundUrlPolicy;
+  canonicalPolicyHash: string;
+}
+
+export interface CompileOutboundPolicyOptions {
+  /** When `true`, throws `OutboundPolicyCompileError` if compilation fails. Defaults to `false`. */
+  strict?: boolean;
+}
+
+export class OutboundPolicyCompileError extends Error {
+  public readonly code = 'MCP_CORDON_POLICY_COMPILE_ERROR';
+  public readonly errors: readonly PolicyCompileError[];
+
+  constructor(errors: readonly PolicyCompileError[]) {
+    const summary = errors
+      .map((e) => `[${e.code}] ${e.field}: ${e.message}`)
+      .join('; ');
+    super(
+      `mcp-cordon: outbound policy compilation failed (${errors.length} error(s)): ${summary}`
+    );
+    this.name = 'OutboundPolicyCompileError';
+    this.errors = errors;
+  }
 }
 
 export interface OutboundUrlCheckResult {
@@ -167,6 +241,11 @@ export const DEFAULT_ALLOWED_PROTOCOLS: readonly string[] = ['https:'];
 export const DEFAULT_MAX_REDIRECTS = 5;
 export const DEFAULT_MAX_URL_LENGTH = 8192;
 export const DEFAULT_MAX_URL_INSPECT_DEPTH = 64;
+export const SENSITIVE_TLDS: readonly string[] = ['.gov', '.mil', '.edu', '.int'];
+
+const SENSITIVE_TLD_LABELS = new Set(['gov', 'mil', 'edu', 'int']);
+const PROTOCOL_PATTERN_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:?$/;
+const STRICT_CIDR_PREFIX_RE = /^(?:0|[1-9][0-9]{0,2})$/;
 
 const PROTOCOL_DEFAULT_PORTS: Readonly<Record<string, number>> = {
   'https:': 443,
@@ -961,7 +1040,135 @@ function normalizeHostPattern(pattern: string): string | null {
   return trimmed;
 }
 
+function matchSensitiveTld(hostLower: string): string | undefined {
+  const stripped = hostLower.replace(/\.+$/, '');
+  if (!stripped) return undefined;
+  const lastDot = stripped.lastIndexOf('.');
+  const tldLabel = lastDot === -1 ? stripped : stripped.slice(lastDot + 1);
+  return SENSITIVE_TLD_LABELS.has(tldLabel) ? `.${tldLabel}` : undefined;
+}
+
+function formatCanonicalCidr(cidr: ParsedCidr): string {
+  const ipStr =
+    cidr.version === 4
+      ? formatIpv4(cidr.network)
+      : formatIpv6Canonical(cidr.network);
+  return `${ipStr}/${cidr.prefixLength}`;
+}
+
+function parseStrictCidr(raw: string): ParsedCidr | null {
+  if (
+    typeof raw !== 'string' ||
+    raw.length === 0 ||
+    !PRINTABLE_ASCII_ONLY_RE.test(raw) ||
+    raw.includes('[') ||
+    raw.includes(']')
+  ) {
+    return null;
+  }
+  const firstSlash = raw.indexOf('/');
+  const lastSlash = raw.lastIndexOf('/');
+  if (firstSlash !== lastSlash) {
+    return null;
+  }
+  const ipPart = firstSlash === -1 ? raw : raw.slice(0, firstSlash);
+  const prefixPart = firstSlash === -1 ? undefined : raw.slice(firstSlash + 1);
+  const parsedIp = parseIpAddress(ipPart);
+  if (!parsedIp || parsedIp.zoneId !== undefined) {
+    return null;
+  }
+  const totalBits = parsedIp.version === 4 ? 32 : 128;
+  let prefixLength = totalBits;
+  if (prefixPart !== undefined) {
+    if (!STRICT_CIDR_PREFIX_RE.test(prefixPart)) {
+      return null;
+    }
+    prefixLength = Number(prefixPart);
+    if (prefixLength < 0 || prefixLength > totalBits) {
+      return null;
+    }
+  }
+  const allOnes = parsedIp.version === 4 ? IPV4_MAX : IPV6_MAX;
+  const hostBits = BigInt(totalBits - prefixLength);
+  const mask = prefixLength === 0 ? 0n : allOnes ^ ((1n << hostBits) - 1n);
+  const network = parsedIp.value & mask;
+  return {
+    raw: `${parsedIp.version === 4 ? formatIpv4(network) : formatIpv6Canonical(network)}/${prefixLength}`,
+    version: parsedIp.version,
+    prefixLength,
+    network,
+    mask,
+  };
+}
+
+function ipToHostCidr(ip: ParsedIpAddress): ParsedCidr {
+  const prefixLength = ip.version === 4 ? 32 : 128;
+  const mask = ip.version === 4 ? IPV4_MAX : IPV6_MAX;
+  return {
+    raw: `${ip.canonical}/${prefixLength}`,
+    version: ip.version,
+    prefixLength,
+    network: ip.value,
+    mask,
+  };
+}
+
+function cidrsOverlapSameVersion(a: ParsedCidr, b: ParsedCidr): boolean {
+  if (a.version !== b.version) return false;
+  const commonMask = a.prefixLength <= b.prefixLength ? a.mask : b.mask;
+  return (a.network & commonMask) === (b.network & commonMask);
+}
+
+function liftIpv4CidrToMappedIpv6(v4: ParsedCidr): ParsedCidr {
+  const prefixLength = 96 + v4.prefixLength;
+  const mask = IPV4_MAPPED_MASK | v4.mask;
+  const network = IPV4_MAPPED_PREFIX | v4.network;
+  return {
+    raw: `${formatIpv6Canonical(network)}/${prefixLength}`,
+    version: 6,
+    prefixLength,
+    network,
+    mask,
+  };
+}
+
+function cidrsOverlap(a: ParsedCidr, b: ParsedCidr): boolean {
+  if (a.version === b.version) {
+    return cidrsOverlapSameVersion(a, b);
+  }
+  if (a.version === 6 && b.version === 4) {
+    return cidrsOverlapSameVersion(a, liftIpv4CidrToMappedIpv6(b));
+  }
+  return cidrsOverlapSameVersion(liftIpv4CidrToMappedIpv6(a), b);
+}
+
+function cidrContainedIn(inner: ParsedCidr, outer: ParsedCidr): boolean {
+  if (inner.version !== outer.version) return false;
+  if (inner.prefixLength < outer.prefixLength) return false;
+  return (inner.network & outer.mask) === outer.network;
+}
+
+const IPV4_MAPPED_IPV6_CIDR: ParsedCidr = {
+  raw: '::ffff:0.0.0.0/96',
+  version: 6,
+  prefixLength: 96,
+  network: IPV4_MAPPED_PREFIX,
+  mask: IPV4_MAPPED_MASK,
+};
+
 function hostMatchesPattern(normalizedHost: string, rawPattern: string): boolean {
+  const trimmed = rawPattern.trim();
+  if (trimmed.includes('/')) {
+    const cidr = parseStrictCidr(trimmed);
+    if (!cidr) return false;
+    const hostIp = parseIpAddress(normalizedHost);
+    if (!hostIp || hostIp.zoneId !== undefined) return false;
+    return (
+      ipValueMatchesCidr(hostIp.value, hostIp.version, cidr) ||
+      (hostIp.mappedIpv4Value !== undefined &&
+        ipValueMatchesCidr(hostIp.mappedIpv4Value, 4, cidr))
+    );
+  }
   const pattern = normalizeHostPattern(rawPattern);
   if (!pattern) return false;
   if (pattern.startsWith('*.')) {
@@ -1072,6 +1279,16 @@ function validatePunycodeHostname(
         ok: false,
         reason: 'ssrf_blocked',
         ruleId: `egress_ssrf_hostname:${blockedName}`,
+      };
+    }
+  }
+  if (policy.blockSensitiveTlds) {
+    const sensitiveTld = matchSensitiveTld(decodedHost);
+    if (sensitiveTld) {
+      return {
+        ok: false,
+        reason: 'host_blocked',
+        ruleId: `egress_sensitive_tld:${sensitiveTld}`,
       };
     }
   }
@@ -1489,7 +1706,22 @@ export function checkOutboundUrl(
     }
   }
 
-  // 8. Custom blockedHosts check (deny always takes precedence over allow).
+  // 8. Sensitive TLD and custom blockedHosts checks (deny always takes precedence over allow).
+  if (policy.blockSensitiveTlds && !isIpLiteral) {
+    const sensitiveTld = matchSensitiveTld(normalizedHost);
+    if (sensitiveTld) {
+      return {
+        allowed: false,
+        reason: 'host_blocked',
+        ruleId: `egress_sensitive_tld:${sensitiveTld}`,
+        protocol,
+        hostname: normalizedHost,
+        port: effectivePort,
+        isIpLiteral,
+      };
+    }
+  }
+
   if (policy.blockedHosts && policy.blockedHosts.length > 0) {
     for (const pattern of policy.blockedHosts) {
       if (hostMatchesPattern(normalizedHost, pattern)) {
@@ -1698,6 +1930,20 @@ function validateCnameChain(
         hostname: urlResult.hostname,
         port: urlResult.port,
       };
+    }
+
+    if (policy.blockSensitiveTlds) {
+      const sensitiveTld = matchSensitiveTld(clean);
+      if (sensitiveTld) {
+        return {
+          allowed: false,
+          reason: 'host_blocked',
+          ruleId: `egress_cname_sensitive_tld:${sensitiveTld}`,
+          protocol: urlResult.protocol,
+          hostname: urlResult.hostname,
+          port: urlResult.port,
+        };
+      }
     }
 
     if (policy.blockedHosts && policy.blockedHosts.length > 0) {
@@ -2386,4 +2632,733 @@ export function inspectValueUrls(
 
   walk(value, '', false, 0);
   return findings;
+}
+
+type CompiledHostPattern =
+  | {
+      kind: 'exact_host';
+      raw: string;
+      canonical: string;
+      host: string;
+      decodedHost: string;
+    }
+  | {
+      kind: 'wildcard';
+      raw: string;
+      canonical: string;
+      base: string;
+      decodedBase: string;
+    }
+  | {
+      kind: 'ip';
+      raw: string;
+      canonical: string;
+      ip: ParsedIpAddress;
+      cidr: ParsedCidr;
+    }
+  | {
+      kind: 'cidr';
+      raw: string;
+      canonical: string;
+      cidr: ParsedCidr;
+    };
+
+function decodeAndValidatePunycodeForPattern(hostLower: string): string | null {
+  const labels = hostLower.split('.');
+  let hasPunycode = false;
+  const decodedLabels: string[] = [];
+
+  for (const label of labels) {
+    if (label.startsWith('xn--')) {
+      hasPunycode = true;
+      const decoded = decodePunycodeLabel(label.slice(4));
+      if (decoded === null) {
+        return null;
+      }
+      const nfkc = decoded.normalize('NFKC');
+      const nfkd = decoded.normalize('NFKD');
+      if (
+        PUNYCODE_DISALLOWED_CHAR_RE.test(decoded) ||
+        PUNYCODE_DISALLOWED_CHAR_RE.test(nfkc) ||
+        PUNYCODE_DISALLOWED_CHAR_RE.test(nfkd) ||
+        nfkc.length > 63
+      ) {
+        return null;
+      }
+      decodedLabels.push(nfkc.toLowerCase());
+    } else {
+      decodedLabels.push(label);
+    }
+  }
+
+  if (!hasPunycode) {
+    return hostLower;
+  }
+
+  const decodedHost = decodedLabels.join('.');
+  if (parseIpAddress(decodedHost) !== null || looksLikeMalformedIpv4(decodedHost)) {
+    return null;
+  }
+  return decodedHost;
+}
+
+function parseStrictHostPattern(raw: unknown): CompiledHostPattern | null {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return null;
+  }
+  if (!PRINTABLE_ASCII_ONLY_RE.test(raw)) {
+    return null;
+  }
+  if (
+    raw.includes('@') ||
+    raw.includes('\\') ||
+    raw.includes('?') ||
+    raw.includes('#') ||
+    raw.includes('%') ||
+    raw.includes('://')
+  ) {
+    return null;
+  }
+
+  if (raw.includes('/')) {
+    if (raw.includes('*') || raw.includes('[') || raw.includes(']')) {
+      return null;
+    }
+    const cidr = parseStrictCidr(raw);
+    if (!cidr) {
+      return null;
+    }
+    return {
+      kind: 'cidr',
+      raw,
+      canonical: formatCanonicalCidr(cidr),
+      cidr,
+    };
+  }
+
+  if (raw.startsWith('[') || raw.endsWith(']')) {
+    if (!raw.startsWith('[') || !raw.endsWith(']')) {
+      return null;
+    }
+    const inner = raw.slice(1, -1);
+    if (!inner || inner.includes('[') || inner.includes(']') || !inner.includes(':')) {
+      return null;
+    }
+    const parsed = parseIpAddress(raw);
+    if (!parsed || parsed.version !== 6 || parsed.zoneId !== undefined) {
+      return null;
+    }
+    return {
+      kind: 'ip',
+      raw,
+      canonical: parsed.canonical,
+      ip: parsed,
+      cidr: ipToHostCidr(parsed),
+    };
+  }
+
+  if (raw.includes(':')) {
+    const parsed = parseIpAddress(raw);
+    if (!parsed || parsed.version !== 6 || parsed.zoneId !== undefined) {
+      return null;
+    }
+    return {
+      kind: 'ip',
+      raw,
+      canonical: parsed.canonical,
+      ip: parsed,
+      cidr: ipToHostCidr(parsed),
+    };
+  }
+
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('*')) {
+    if (!lower.startsWith('*.') || lower.length <= 2) {
+      return null;
+    }
+    const base = lower.slice(2);
+    if (
+      base.includes('*') ||
+      parseIpAddress(base) !== null ||
+      looksLikeMalformedIpv4(base) ||
+      !isValidDnsHostname(base)
+    ) {
+      return null;
+    }
+    const decodedBase = decodeAndValidatePunycodeForPattern(base);
+    if (decodedBase === null) {
+      return null;
+    }
+    return {
+      kind: 'wildcard',
+      raw,
+      canonical: `*.${base}`,
+      base,
+      decodedBase,
+    };
+  }
+
+  const asIp = parseIpAddress(lower);
+  if (asIp && asIp.version === 4) {
+    return {
+      kind: 'ip',
+      raw,
+      canonical: asIp.canonical,
+      ip: asIp,
+      cidr: ipToHostCidr(asIp),
+    };
+  }
+
+  if (looksLikeMalformedIpv4(lower) || !isValidDnsHostname(lower)) {
+    return null;
+  }
+
+  const decodedHost = decodeAndValidatePunycodeForPattern(lower);
+  if (decodedHost === null) {
+    return null;
+  }
+
+  return {
+    kind: 'exact_host',
+    raw,
+    canonical: lower,
+    host: lower,
+    decodedHost,
+  };
+}
+
+function dnsSetsOverlap(
+  aKind: 'exact_host' | 'wildcard',
+  aValue: string,
+  bKind: 'exact_host' | 'wildcard',
+  bValue: string
+): boolean {
+  if (aKind === 'exact_host' && bKind === 'exact_host') {
+    return aValue === bValue;
+  }
+  if (aKind === 'exact_host' && bKind === 'wildcard') {
+    return aValue.endsWith(`.${bValue}`);
+  }
+  if (aKind === 'wildcard' && bKind === 'exact_host') {
+    return bValue.endsWith(`.${aValue}`);
+  }
+  return (
+    aValue === bValue ||
+    aValue.endsWith(`.${bValue}`) ||
+    bValue.endsWith(`.${aValue}`)
+  );
+}
+
+function compiledDnsPatternsOverlap(
+  a: Extract<CompiledHostPattern, { kind: 'exact_host' | 'wildcard' }>,
+  b: Extract<CompiledHostPattern, { kind: 'exact_host' | 'wildcard' }>
+): boolean {
+  const aForms =
+    a.kind === 'exact_host'
+      ? a.decodedHost === a.host
+        ? [a.host]
+        : [a.host, a.decodedHost]
+      : a.decodedBase === a.base
+        ? [a.base]
+        : [a.base, a.decodedBase];
+  const bForms =
+    b.kind === 'exact_host'
+      ? b.decodedHost === b.host
+        ? [b.host]
+        : [b.host, b.decodedHost]
+      : b.decodedBase === b.base
+        ? [b.base]
+        : [b.base, b.decodedBase];
+
+  for (const af of aForms) {
+    for (const bf of bForms) {
+      if (dnsSetsOverlap(a.kind, af, b.kind, bf)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function matchDefaultBlockedOverlap(
+  entry: Extract<CompiledHostPattern, { kind: 'exact_host' | 'wildcard' }>
+): string | undefined {
+  const forms =
+    entry.kind === 'exact_host'
+      ? entry.decodedHost === entry.host
+        ? [entry.host]
+        : [entry.host, entry.decodedHost]
+      : entry.decodedBase === entry.base
+        ? [entry.base]
+        : [entry.base, entry.decodedBase];
+
+  const sortedExactHosts = sortAscii(DEFAULT_BLOCKED_EXACT_HOSTS);
+  for (const form of forms) {
+    for (const exact of sortedExactHosts) {
+      if (dnsSetsOverlap(entry.kind, form, 'exact_host', exact)) {
+        return exact;
+      }
+    }
+    for (const suffix of DEFAULT_BLOCKED_HOST_SUFFIXES) {
+      const base = suffix.slice(1);
+      if (dnsSetsOverlap(entry.kind, form, 'wildcard', base)) {
+        return `*${suffix}`;
+      }
+    }
+  }
+  return undefined;
+}
+
+function matchPrivateCidrOverlap(cidr: ParsedCidr): string | undefined {
+  if (cidr.version === 4) {
+    for (const rule of DEFAULT_BLOCKED_IPV4_CIDRS) {
+      if (cidrsOverlapSameVersion(cidr, rule.cidr)) {
+        return formatCanonicalCidr(rule.cidr);
+      }
+    }
+    return undefined;
+  }
+
+  if (cidrContainedIn(cidr, IPV4_MAPPED_IPV6_CIDR)) {
+    for (const rule of DEFAULT_BLOCKED_IPV4_CIDRS) {
+      if (cidrsOverlapSameVersion(cidr, liftIpv4CidrToMappedIpv6(rule.cidr))) {
+        return formatCanonicalCidr(rule.cidr);
+      }
+    }
+    return undefined;
+  }
+
+  for (const rule of DEFAULT_BLOCKED_IPV6_CIDRS) {
+    if (cidrsOverlapSameVersion(cidr, rule.cidr)) {
+      return formatCanonicalCidr(rule.cidr);
+    }
+  }
+
+  if (!cidrContainedIn(cidr, IPV6_GLOBAL_UNICAST_CIDR)) {
+    return 'non_global_ipv6';
+  }
+
+  return undefined;
+}
+
+function sortAscii(values: Iterable<string>): string[] {
+  return Array.from(new Set(values)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function computeCanonicalPolicyHash(normalized: NormalizedOutboundUrlPolicy): string {
+  // Exact lexicographically sorted JSON keys matching Python json.dumps(..., sort_keys=True, separators=(',', ':')).
+  const canonicalPayload = {
+    allowHttpsDowngrade: normalized.allowHttpsDowngrade,
+    allowPrivateNetworks: normalized.allowPrivateNetworks,
+    allowedDomains: normalized.allowedDomains,
+    allowedPorts:
+      normalized.allowedPorts !== undefined ? normalized.allowedPorts : null,
+    allowedProtocols: normalized.allowedProtocols,
+    blockSensitiveTlds: normalized.blockSensitiveTlds,
+    blockedCidrs: normalized.blockedCidrs,
+    blockedHosts: normalized.blockedHosts,
+    maxRedirects: normalized.maxRedirects,
+    maxUrlLength: normalized.maxUrlLength,
+  };
+  const canonicalJson = JSON.stringify(canonicalPayload);
+  return createHash('sha256').update(canonicalJson, 'utf8').digest('hex');
+}
+
+/**
+ * Compiles and statically validates an `OutboundUrlPolicy`, failing closed on:
+ * - malformed `allowedDomains` / `blockedHosts` patterns or invalid `blockedCidrs`,
+ * - invalid protocols, ports, redirect limits, or URL length limits,
+ * - allow-vs-deny set overlaps (`blockedHosts`, `blockedCidrs`, default private/SSRF ranges
+ *   when `allowPrivateNetworks` is false, and sensitive TLDs when `blockSensitiveTlds` is true).
+ *
+ * Returns a normalized policy and a deterministic cross-language identical SHA-256
+ * `canonicalPolicyHash` when valid. Set `{ strict: true }` to throw `OutboundPolicyCompileError`.
+ */
+export function compileOutboundPolicy(
+  policy: OutboundUrlPolicy = {},
+  options: CompileOutboundPolicyOptions = {}
+): CompiledOutboundPolicyResult {
+  const errors: PolicyCompileError[] = [];
+
+  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) {
+    errors.push({
+      code: 'invalid_policy',
+      field: 'policy',
+      message: 'OutboundUrlPolicy must be a plain object.',
+    });
+    if (options.strict) {
+      throw new OutboundPolicyCompileError(errors);
+    }
+    return { ok: false, errors };
+  }
+
+  const rawRecord = policy as Record<string, unknown>;
+
+  // Validate boolean flags
+  let allowPrivateNetworks = false;
+  if (rawRecord['allowPrivateNetworks'] !== undefined) {
+    if (typeof rawRecord['allowPrivateNetworks'] !== 'boolean') {
+      errors.push({
+        code: 'invalid_policy',
+        field: 'allowPrivateNetworks',
+        value: String(rawRecord['allowPrivateNetworks']),
+        message: 'allowPrivateNetworks must be a boolean.',
+      });
+    } else {
+      allowPrivateNetworks = rawRecord['allowPrivateNetworks'];
+    }
+  }
+
+  let blockSensitiveTlds = false;
+  if (rawRecord['blockSensitiveTlds'] !== undefined) {
+    if (typeof rawRecord['blockSensitiveTlds'] !== 'boolean') {
+      errors.push({
+        code: 'invalid_policy',
+        field: 'blockSensitiveTlds',
+        value: String(rawRecord['blockSensitiveTlds']),
+        message: 'blockSensitiveTlds must be a boolean.',
+      });
+    } else {
+      blockSensitiveTlds = rawRecord['blockSensitiveTlds'];
+    }
+  }
+
+  let allowHttpsDowngrade = false;
+  if (rawRecord['allowHttpsDowngrade'] !== undefined) {
+    if (typeof rawRecord['allowHttpsDowngrade'] !== 'boolean') {
+      errors.push({
+        code: 'invalid_policy',
+        field: 'allowHttpsDowngrade',
+        value: String(rawRecord['allowHttpsDowngrade']),
+        message: 'allowHttpsDowngrade must be a boolean.',
+      });
+    } else {
+      allowHttpsDowngrade = rawRecord['allowHttpsDowngrade'];
+    }
+  }
+
+  // Validate maxRedirects
+  let maxRedirects = DEFAULT_MAX_REDIRECTS;
+  if (rawRecord['maxRedirects'] !== undefined) {
+    const val = rawRecord['maxRedirects'];
+    if (
+      typeof val !== 'number' ||
+      !Number.isFinite(val) ||
+      !Number.isInteger(val) ||
+      val < 0
+    ) {
+      errors.push({
+        code: 'invalid_max_redirects',
+        field: 'maxRedirects',
+        value: String(val),
+        message: 'maxRedirects must be a non-negative integer.',
+      });
+    } else {
+      maxRedirects = val;
+    }
+  }
+
+  // Validate maxUrlLength
+  let maxUrlLength = DEFAULT_MAX_URL_LENGTH;
+  if (rawRecord['maxUrlLength'] !== undefined) {
+    const val = rawRecord['maxUrlLength'];
+    if (
+      typeof val !== 'number' ||
+      !Number.isFinite(val) ||
+      !Number.isInteger(val) ||
+      val < 0
+    ) {
+      errors.push({
+        code: 'invalid_max_url_length',
+        field: 'maxUrlLength',
+        value: String(val),
+        message: 'maxUrlLength must be a non-negative integer.',
+      });
+    } else {
+      maxUrlLength = val;
+    }
+  }
+
+  // Validate allowedProtocols
+  const parsedProtocols: string[] = [];
+  if (rawRecord['allowedProtocols'] !== undefined) {
+    const rawProtos = rawRecord['allowedProtocols'];
+    if (!Array.isArray(rawProtos)) {
+      errors.push({
+        code: 'invalid_protocol',
+        field: 'allowedProtocols',
+        message: 'allowedProtocols must be an array of scheme strings.',
+      });
+    } else if (rawProtos.length === 0) {
+      parsedProtocols.push(...DEFAULT_ALLOWED_PROTOCOLS);
+    } else {
+      for (const proto of rawProtos) {
+        if (typeof proto !== 'string' || !PROTOCOL_PATTERN_RE.test(proto)) {
+          errors.push({
+            code: 'invalid_protocol',
+            field: 'allowedProtocols',
+            value: String(proto),
+            message: `Invalid protocol "${String(proto)}".`,
+          });
+        } else {
+          const lower = proto.toLowerCase();
+          parsedProtocols.push(lower.endsWith(':') ? lower : `${lower}:`);
+        }
+      }
+    }
+  } else {
+    parsedProtocols.push(...DEFAULT_ALLOWED_PROTOCOLS);
+  }
+
+  // Validate allowedPorts
+  let normalizedPorts: number[] | undefined;
+  if (rawRecord['allowedPorts'] !== undefined && rawRecord['allowedPorts'] !== null) {
+    const rawPorts = rawRecord['allowedPorts'];
+    if (!Array.isArray(rawPorts)) {
+      errors.push({
+        code: 'invalid_port',
+        field: 'allowedPorts',
+        message: 'allowedPorts must be an array of TCP port integers (1..65535).',
+      });
+    } else if (rawPorts.length > 0) {
+      const portSet = new Set<number>();
+      for (const port of rawPorts) {
+        if (
+          typeof port !== 'number' ||
+          !Number.isFinite(port) ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535
+        ) {
+          errors.push({
+            code: 'invalid_port',
+            field: 'allowedPorts',
+            value: String(port),
+            message: `Invalid port "${String(port)}"; expected integer in 1..65535.`,
+          });
+        } else {
+          portSet.add(port);
+        }
+      }
+      normalizedPorts = Array.from(portSet).sort((a, b) => a - b);
+    }
+  }
+
+  // Validate allowedDomains
+  const compiledAllowed: CompiledHostPattern[] = [];
+  if (rawRecord['allowedDomains'] !== undefined) {
+    const rawAllowed = rawRecord['allowedDomains'];
+    if (!Array.isArray(rawAllowed)) {
+      errors.push({
+        code: 'malformed_domain_pattern',
+        field: 'allowedDomains',
+        message: 'allowedDomains must be an array of host, wildcard, IP, or CIDR patterns.',
+      });
+    } else {
+      for (const entry of rawAllowed) {
+        const parsed = parseStrictHostPattern(entry);
+        if (!parsed) {
+          errors.push({
+            code: 'malformed_domain_pattern',
+            field: 'allowedDomains',
+            value: String(entry),
+            message: `Malformed allowedDomains pattern "${String(entry)}".`,
+          });
+        } else {
+          compiledAllowed.push(parsed);
+        }
+      }
+    }
+  }
+
+  // Validate blockedHosts
+  const compiledBlockedHosts: CompiledHostPattern[] = [];
+  if (rawRecord['blockedHosts'] !== undefined) {
+    const rawBlocked = rawRecord['blockedHosts'];
+    if (!Array.isArray(rawBlocked)) {
+      errors.push({
+        code: 'malformed_blocked_host',
+        field: 'blockedHosts',
+        message: 'blockedHosts must be an array of host, wildcard, IP, or CIDR patterns.',
+      });
+    } else {
+      for (const entry of rawBlocked) {
+        const parsed = parseStrictHostPattern(entry);
+        if (!parsed) {
+          errors.push({
+            code: 'malformed_blocked_host',
+            field: 'blockedHosts',
+            value: String(entry),
+            message: `Malformed blockedHosts pattern "${String(entry)}".`,
+          });
+        } else {
+          compiledBlockedHosts.push(parsed);
+        }
+      }
+    }
+  }
+
+  // Validate blockedCidrs
+  const compiledBlockedCidrs: ParsedCidr[] = [];
+  if (rawRecord['blockedCidrs'] !== undefined) {
+    const rawCidrs = rawRecord['blockedCidrs'];
+    if (!Array.isArray(rawCidrs)) {
+      errors.push({
+        code: 'invalid_cidr',
+        field: 'blockedCidrs',
+        message: 'blockedCidrs must be an array of IPv4/IPv6 CIDR strings.',
+      });
+    } else {
+      for (const entry of rawCidrs) {
+        const parsed = typeof entry === 'string' ? parseStrictCidr(entry) : null;
+        if (!parsed) {
+          errors.push({
+            code: 'invalid_cidr',
+            field: 'blockedCidrs',
+            value: String(entry),
+            message: `Invalid CIDR entry "${String(entry)}".`,
+          });
+        } else {
+          compiledBlockedCidrs.push(parsed);
+        }
+      }
+    }
+  }
+
+  // Static allow-vs-deny set disjointness checks
+  for (const allowEntry of compiledAllowed) {
+    // 1. Check against blockedHosts
+    for (const blockEntry of compiledBlockedHosts) {
+      const bothDns =
+        (allowEntry.kind === 'exact_host' || allowEntry.kind === 'wildcard') &&
+        (blockEntry.kind === 'exact_host' || blockEntry.kind === 'wildcard');
+      const bothIp =
+        (allowEntry.kind === 'ip' || allowEntry.kind === 'cidr') &&
+        (blockEntry.kind === 'ip' || blockEntry.kind === 'cidr');
+
+      if (
+        (bothDns && compiledDnsPatternsOverlap(allowEntry, blockEntry)) ||
+        (bothIp && cidrsOverlap(allowEntry.cidr, blockEntry.cidr))
+      ) {
+        errors.push({
+          code: 'allow_deny_conflict',
+          field: 'allowedDomains',
+          value: allowEntry.canonical,
+          conflictWith: `blockedHosts:${blockEntry.canonical}`,
+          message: `allowedDomains entry "${allowEntry.canonical}" overlaps blockedHosts entry "${blockEntry.canonical}".`,
+        });
+      }
+    }
+
+    // 2. Check against blockedCidrs
+    if (allowEntry.kind === 'ip' || allowEntry.kind === 'cidr') {
+      for (const blockedCidr of compiledBlockedCidrs) {
+        if (cidrsOverlap(allowEntry.cidr, blockedCidr)) {
+          const canonicalBlocked = formatCanonicalCidr(blockedCidr);
+          errors.push({
+            code: 'allow_deny_conflict',
+            field: 'allowedDomains',
+            value: allowEntry.canonical,
+            conflictWith: `blockedCidrs:${canonicalBlocked}`,
+            message: `allowedDomains entry "${allowEntry.canonical}" overlaps blockedCidrs entry "${canonicalBlocked}".`,
+          });
+        }
+      }
+    }
+
+    // 3. Check against default private/reserved/SSRF ranges when allowPrivateNetworks is false
+    if (!allowPrivateNetworks) {
+      if (allowEntry.kind === 'exact_host' || allowEntry.kind === 'wildcard') {
+        const defaultBlocked = matchDefaultBlockedOverlap(allowEntry);
+        if (defaultBlocked) {
+          errors.push({
+            code: 'allow_private_conflict',
+            field: 'allowedDomains',
+            value: allowEntry.canonical,
+            conflictWith: `defaultBlockedHost:${defaultBlocked}`,
+            message: `allowedDomains entry "${allowEntry.canonical}" overlaps default SSRF-blocked host "${defaultBlocked}" while allowPrivateNetworks is false.`,
+          });
+        }
+      } else {
+        const privateCidr = matchPrivateCidrOverlap(allowEntry.cidr);
+        if (privateCidr) {
+          errors.push({
+            code: 'allow_private_conflict',
+            field: 'allowedDomains',
+            value: allowEntry.canonical,
+            conflictWith: `privateCidr:${privateCidr}`,
+            message: `allowedDomains entry "${allowEntry.canonical}" overlaps private/reserved IP range "${privateCidr}" while allowPrivateNetworks is false.`,
+          });
+        }
+      }
+    }
+
+    // 4. Check against sensitive TLDs when blockSensitiveTlds is true
+    if (
+      blockSensitiveTlds &&
+      (allowEntry.kind === 'exact_host' || allowEntry.kind === 'wildcard')
+    ) {
+      const targetForm =
+        allowEntry.kind === 'exact_host' ? allowEntry.host : allowEntry.base;
+      const decodedForm =
+        allowEntry.kind === 'exact_host'
+          ? allowEntry.decodedHost
+          : allowEntry.decodedBase;
+      const matchedTld =
+        matchSensitiveTld(targetForm) ?? matchSensitiveTld(decodedForm);
+      if (matchedTld) {
+        errors.push({
+          code: 'allow_sensitive_tld_conflict',
+          field: 'allowedDomains',
+          value: allowEntry.canonical,
+          conflictWith: `sensitiveTld:${matchedTld}`,
+          message: `allowedDomains entry "${allowEntry.canonical}" conflicts with blockSensitiveTlds (${matchedTld}).`,
+        });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    if (options.strict) {
+      throw new OutboundPolicyCompileError(errors);
+    }
+    return {
+      ok: false,
+      errors,
+    };
+  }
+
+  const normalizedPolicy: NormalizedOutboundUrlPolicy = {
+    allowedDomains: sortAscii(compiledAllowed.map((e) => e.canonical)),
+    allowedProtocols: sortAscii(parsedProtocols),
+    ...(normalizedPorts !== undefined ? { allowedPorts: normalizedPorts } : {}),
+    blockedHosts: sortAscii(compiledBlockedHosts.map((e) => e.canonical)),
+    blockedCidrs: sortAscii(compiledBlockedCidrs.map(formatCanonicalCidr)),
+    allowPrivateNetworks,
+    blockSensitiveTlds,
+    maxRedirects,
+    allowHttpsDowngrade,
+    maxUrlLength,
+  };
+
+  const canonicalPolicyHash = computeCanonicalPolicyHash(normalizedPolicy);
+
+  return {
+    ok: true,
+    errors: [],
+    normalizedPolicy,
+    canonicalPolicyHash,
+  };
+}
+
+/**
+ * Strict helper that compiles an `OutboundUrlPolicy` and throws `OutboundPolicyCompileError`
+ * on any malformed pattern or allow-vs-deny contradiction.
+ */
+export function assertCompiledOutboundPolicy(
+  policy: OutboundUrlPolicy = {}
+): CompiledOutboundPolicySuccess {
+  const result = compileOutboundPolicy(policy, { strict: true });
+  return result as CompiledOutboundPolicySuccess;
 }
