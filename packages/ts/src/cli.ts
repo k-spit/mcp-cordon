@@ -2,6 +2,13 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
+import {
+  AUDIT_VERIFY_FAILED_EXIT_CODE,
+  AUDIT_VERIFY_OK_EXIT_CODE,
+  AuditLedgerSink,
+  resolveAuditHmacKeyFromEnv,
+  verifyAuditLedger,
+} from './audit.js';
 import { parseCidr, type OutboundUrlPolicy } from './egress.js';
 import {
   checkLaneIsolation,
@@ -41,6 +48,7 @@ Usage:
   mcp-cordon wrap [options] -- <command> [args...]
   mcp-cordon check [options] [--] [file | -]
   mcp-cordon check-lane --sink <name> [options]
+  mcp-cordon verify-audit [--hmac-key-env <ENV_VAR>] [--json] <ledger.jsonl>
 
 Wrap options:
   --mode <redact|block|audit>     Secret handling mode (default: redact)
@@ -66,6 +74,10 @@ Wrap options:
   --deny-lane <name>              Immutable denied lane name (repeatable)
   --allow-lane-root <dir>         Explicitly allowed lane root prefix (repeatable)
   --allow-lane <name>             Explicitly allowed lane name (repeatable)
+  --deny-remote <pattern>         Immutable denied git remote URL/glob (repeatable)
+  --allow-remote <pattern>        Explicitly allowed git remote URL/glob (repeatable)
+  --audit-log <path>              Append tamper-evident zero-echo JSONL audit records (0600)
+  --audit-hmac-key-env <ENV_VAR>  Sign audit records with HMAC-SHA256 key from <ENV_VAR>
   --config <file.json>            Load GuardOptions from a JSON config file
 
 Check options:
@@ -86,10 +98,17 @@ Check-lane options:
   --deny-lane <name>              Immutable denied lane name (repeatable)
   --allow-root <dir>              Explicitly allowed lane root prefix (repeatable; alias: --allow-lane-root)
   --allow-lane <name>             Explicitly allowed lane name (repeatable)
+  --deny-remote <pattern>         Immutable denied git remote URL/glob (repeatable)
+  --allow-remote <pattern>        Explicitly allowed git remote URL/glob (repeatable)
   --payload <json|text>           Inline JSON or text payload to scan for embedded paths
   --payload-file <file|->         Read JSON or text payload from file or stdin (-)
   --no-env                        Ignore MCP_CORDON_* environment variables
   --json                          Emit structured JSON result (exit 0 on ALLOW, exit ${MCP_CORDON_LANE_DENIED_EXIT_CODE} on DENY)
+
+Verify-audit options:
+  --hmac-key-env <ENV_VAR>        Verify HMAC-SHA256 record signatures using key from <ENV_VAR>
+  --allow-empty                   Treat a 0-byte empty ledger file as intact (0 records)
+  --json                          Emit machine-readable JSON verification report (exit 0 intact, exit 1 tampered/truncated/bad-HMAC, exit 2 usage/IO error)
 
 General options:
   -h, --help                      Show this help message
@@ -214,6 +233,8 @@ type ParsedWrapResult =
       help: false;
       options: GuardOptions;
       maxLineBytes: number;
+      auditLogPath?: string;
+      auditHmacKeyEnv?: string;
       command: string;
       commandArgs: string[];
     };
@@ -247,6 +268,10 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
   const denyLanes: string[] = [];
   const allowLaneRoots: string[] = [];
   const allowLanes: string[] = [];
+  const denyRemotes: string[] = [];
+  const allowRemotes: string[] = [];
+  let auditLogPath: string | undefined;
+  let auditHmacKeyEnv: string | undefined;
 
   for (let i = 0; i < flagArgs.length; i++) {
     const rawArg = flagArgs[i]!;
@@ -407,6 +432,36 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
         i = res.nextIndex;
         break;
       }
+      case '--deny-remote': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        denyRemotes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-remote': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        allowRemotes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--audit-log': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        if (!res.value.trim()) {
+          throw new Error('Invalid --audit-log: path must not be empty.');
+        }
+        auditLogPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case '--audit-hmac-key-env': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        if (!res.value.trim()) {
+          throw new Error('Invalid --audit-hmac-key-env: environment variable name must not be empty.');
+        }
+        auditHmacKeyEnv = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
       case '-h':
       case '--help':
         if (inlineValue !== undefined) {
@@ -416,6 +471,10 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
       default:
         throw new Error(`Unknown wrap option: ${rawArg}`);
     }
+  }
+
+  if (auditHmacKeyEnv !== undefined && auditLogPath === undefined) {
+    throw new Error('Option --audit-hmac-key-env requires --audit-log <path>.');
   }
 
   if (cmdPart.length === 0) {
@@ -492,7 +551,9 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
     denyLaneRoots.length > 0 ||
     denyLanes.length > 0 ||
     allowLaneRoots.length > 0 ||
-    allowLanes.length > 0;
+    allowLanes.length > 0 ||
+    denyRemotes.length > 0 ||
+    allowRemotes.length > 0;
 
   const mergedLanes: LaneIsolationPolicyOptions | undefined =
     baseConfig.lanes || hasCliLanes
@@ -533,6 +594,22 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
           ...(allowLanes.length > 0
             ? {
                 allowedLanes: [...(baseConfig.lanes?.allowedLanes ?? []), ...allowLanes],
+              }
+            : {}),
+          ...(denyRemotes.length > 0
+            ? {
+                deniedRemotes: [
+                  ...(baseConfig.lanes?.deniedRemotes ?? []),
+                  ...denyRemotes,
+                ],
+              }
+            : {}),
+          ...(allowRemotes.length > 0
+            ? {
+                allowedRemotes: [
+                  ...(baseConfig.lanes?.allowedRemotes ?? []),
+                  ...allowRemotes,
+                ],
               }
             : {}),
         }
@@ -613,6 +690,8 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
       ...(mergedLanes ? { lanes: mergedLanes } : {}),
     },
     maxLineBytes,
+    ...(auditLogPath !== undefined ? { auditLogPath } : {}),
+    ...(auditHmacKeyEnv !== undefined ? { auditHmacKeyEnv } : {}),
     command: cmdPart[0]!,
     commandArgs: cmdPart.slice(1),
   };
@@ -735,16 +814,58 @@ async function runWrap(argv: string[]): Promise<number> {
     return 0;
   }
 
-  const { options, maxLineBytes, command, commandArgs } = parsedArgs;
-  const engine = createMessageGuard(options);
-  const secretOpts: SecretScanOptions | undefined =
-    options.secrets === false ? undefined : { mode: 'redact', ...(options.secrets ?? {}) };
+  const { options, maxLineBytes, auditLogPath, auditHmacKeyEnv, command, commandArgs } =
+    parsedArgs;
 
-  const child = spawn(command, commandArgs, {
-    stdio: ['pipe', 'pipe', 'inherit'],
-  });
+  let auditSink: AuditLedgerSink | undefined;
+  let effectiveOptions: GuardOptions = options;
+  if (auditLogPath !== undefined) {
+    const hmacKey =
+      auditHmacKeyEnv !== undefined
+        ? resolveAuditHmacKeyFromEnv(auditHmacKeyEnv)
+        : undefined;
+    auditSink = new AuditLedgerSink({
+      filePath: auditLogPath,
+      ...(hmacKey !== undefined ? { hmacKey } : {}),
+      policy: options,
+    });
+    const prevOnViolation = options.onViolation;
+    const sinkRef = auditSink;
+    effectiveOptions = {
+      ...options,
+      onViolation: (ev) => {
+        sinkRef.append(ev);
+        if (prevOnViolation) {
+          prevOnViolation(ev);
+        }
+      },
+    };
+  }
+
+  let engine;
+  try {
+    engine = createMessageGuard(effectiveOptions);
+  } catch (err) {
+    auditSink?.close();
+    throw err;
+  }
+  const secretOpts: SecretScanOptions | undefined =
+    effectiveOptions.secrets === false
+      ? undefined
+      : { mode: 'redact', ...(effectiveOptions.secrets ?? {}) };
+
+  let child;
+  try {
+    child = spawn(command, commandArgs, {
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+  } catch (err) {
+    auditSink?.close();
+    throw err;
+  }
 
   if (!child.stdin || !child.stdout) {
+    auditSink?.close();
     throw new Error('Failed to attach stdio pipes to child process.');
   }
 
@@ -849,6 +970,18 @@ async function runWrap(argv: string[]): Promise<number> {
     {
       maxLineBytes,
       onOversizeLine: () => {
+        if (auditSink) {
+          try {
+            auditSink.append({
+              ruleId: 'max_line_bytes',
+              category: 'size',
+              direction: 'inbound',
+              action: 'blocked',
+            });
+          } catch {
+            // Never bypass oversize blocking
+          }
+        }
         const oversizeErr = {
           jsonrpc: '2.0',
           id: null,
@@ -869,8 +1002,30 @@ async function runWrap(argv: string[]): Promise<number> {
         parsed = JSON.parse(line) as JsonRpcPayload;
       } catch {
         // Non-JSON line on child stdout: scrub secrets before emitting.
-        const outLine = secretOpts ? redactText(line, secretOpts).text : line;
-        process.stdout.write(`${outLine}\n`);
+        if (secretOpts) {
+          const redactedRes = redactText(line, secretOpts);
+          if (auditSink && redactedRes.matches.length > 0) {
+            const seenRules = new Set<string>();
+            for (const m of redactedRes.matches) {
+              if (!seenRules.has(m.ruleId)) {
+                seenRules.add(m.ruleId);
+                try {
+                  auditSink.append({
+                    ruleId: m.ruleId,
+                    category: 'secret',
+                    direction: 'outbound',
+                    action: 'redacted',
+                  });
+                } catch {
+                  // Ignore audit write failure on raw line
+                }
+              }
+            }
+          }
+          process.stdout.write(`${redactedRes.text}\n`);
+        } else {
+          process.stdout.write(`${line}\n`);
+        }
         return;
       }
 
@@ -898,6 +1053,18 @@ async function runWrap(argv: string[]): Promise<number> {
     {
       maxLineBytes,
       onOversizeLine: () => {
+        if (auditSink) {
+          try {
+            auditSink.append({
+              ruleId: 'max_line_bytes',
+              category: 'size',
+              direction: 'outbound',
+              action: 'blocked',
+            });
+          } catch {
+            // Never bypass oversize blocking
+          }
+        }
         const oversizeErr = {
           jsonrpc: '2.0',
           id: null,
@@ -929,6 +1096,7 @@ async function runWrap(argv: string[]): Promise<number> {
   });
 
   const cleanup = () => {
+    auditSink?.close();
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
     process.stdin.off('data', onStdinData);
@@ -1119,6 +1287,8 @@ async function runCheckLane(argv: string[]): Promise<number> {
   const deniedLanes: string[] = [];
   const allowedLaneRoots: string[] = [];
   const allowedLanes: string[] = [];
+  const deniedRemotes: string[] = [];
+  const allowedRemotes: string[] = [];
   let inlinePayload: string | undefined;
   let payloadFile: string | undefined;
   let useEnv = true;
@@ -1205,6 +1375,18 @@ async function runCheckLane(argv: string[]): Promise<number> {
         i = res.nextIndex;
         break;
       }
+      case '--deny-remote': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        deniedRemotes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-remote': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        allowedRemotes.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
       case '--payload': {
         const res = consumeOptionValue(argv, i, flag, inlineValue);
         inlinePayload = res.value;
@@ -1280,6 +1462,8 @@ async function runCheckLane(argv: string[]): Promise<number> {
     ...(deniedLanes.length > 0 ? { deniedLanes } : {}),
     ...(allowedLaneRoots.length > 0 ? { allowedLaneRoots } : {}),
     ...(allowedLanes.length > 0 ? { allowedLanes } : {}),
+    ...(deniedRemotes.length > 0 ? { deniedRemotes } : {}),
+    ...(allowedRemotes.length > 0 ? { allowedRemotes } : {}),
   };
 
   const result = checkLaneIsolation(input, policy);
@@ -1298,6 +1482,110 @@ async function runCheckLane(argv: string[]): Promise<number> {
   }
 
   return result.allowed ? 0 : MCP_CORDON_LANE_DENIED_EXIT_CODE;
+}
+
+async function runVerifyAudit(argv: string[]): Promise<number> {
+  let hmacKeyEnv: string | undefined;
+  let allowEmpty = false;
+  let jsonMode = false;
+  let targetFile: string | undefined;
+  let positionalOnly = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const rawArg = argv[i]!;
+
+    if (positionalOnly) {
+      if (targetFile !== undefined) {
+        throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+      }
+      targetFile = rawArg;
+      continue;
+    }
+
+    if (rawArg === '--') {
+      positionalOnly = true;
+      continue;
+    }
+
+    const { flag, inlineValue } = splitLongFlag(rawArg);
+
+    switch (flag) {
+      case '--hmac-key-env': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        if (!res.value.trim()) {
+          throw new Error(
+            'Invalid --hmac-key-env: environment variable name must not be empty.'
+          );
+        }
+        hmacKeyEnv = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case '--allow-empty':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        allowEmpty = true;
+        break;
+      case '--json':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        jsonMode = true;
+        break;
+      case '-h':
+      case '--help':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        printHelp();
+        return 0;
+      default:
+        if (rawArg.startsWith('-')) {
+          throw new Error(`Unknown verify-audit option: ${rawArg}`);
+        }
+        if (targetFile !== undefined) {
+          throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+        }
+        targetFile = rawArg;
+        break;
+    }
+  }
+
+  if (!targetFile || !targetFile.trim()) {
+    throw new Error(
+      'Missing required <ledger.jsonl> path. Usage: mcp-cordon verify-audit [--hmac-key-env <ENV_VAR>] [--json] <ledger.jsonl>'
+    );
+  }
+
+  const hmacKey =
+    hmacKeyEnv !== undefined ? resolveAuditHmacKeyFromEnv(hmacKeyEnv) : undefined;
+
+  const verifyResult = verifyAuditLedger(targetFile, {
+    ...(hmacKey !== undefined ? { hmacKey } : {}),
+    allowEmpty,
+  });
+
+  if (jsonMode) {
+    process.stdout.write(`${JSON.stringify(verifyResult, null, 2)}\n`);
+  } else if (verifyResult.valid) {
+    const hmacSuffix = verifyResult.hmacVerified ? ', hmac=verified' : '';
+    process.stdout.write(
+      `OK: audit ledger intact (${verifyResult.recordCount} record(s), headHash=${verifyResult.headHash ?? 'none'}${hmacSuffix}).\n`
+    );
+  } else {
+    const locSuffix =
+      verifyResult.failedAtLine !== undefined
+        ? ` (line ${verifyResult.failedAtLine})`
+        : '';
+    process.stderr.write(
+      `INVALID [${verifyResult.code ?? 'TAMPERED'}]${locSuffix}: ${verifyResult.reason ?? 'Audit ledger verification failed.'}\n`
+    );
+  }
+
+  return verifyResult.valid
+    ? AUDIT_VERIFY_OK_EXIT_CODE
+    : AUDIT_VERIFY_FAILED_EXIT_CODE;
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
@@ -1323,6 +1611,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   if (command === 'check-lane') {
     return runCheckLane(rest);
+  }
+
+  if (command === 'verify-audit') {
+    return runVerifyAudit(rest);
   }
 
   throw new Error(`Unknown command "${command}". Run "mcp-cordon --help" for usage.`);

@@ -1,0 +1,346 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared cross-language golden SHA-256 and HMAC-SHA256 hash-chain vectors, zero-echo sanitization vectors, and policyHash vectors executed identically in TypeScript (Vitest) and Python (pytest).",
+  "genesisPrevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "goldenChains": [
+    {
+      "id": "unsigned_four_record_chain",
+      "description": "Unsigned 4-record violation chain covering secret redaction, path glob block, null toolName egress block, and null policyHash lane block.",
+      "hmacKey": null,
+      "policyHash": "234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98",
+      "expectedHeadHash": "852042d53c90d7db6ec4a000e5c0ebd0ffe45638631905e820f39cb0fdb2c901",
+      "records": [
+        {
+          "input": {
+            "timestamp": "2026-06-15T12:00:00.000Z",
+            "ruleId": "openai_api_key_scoped",
+            "category": "secret",
+            "direction": "inbound",
+            "action": "redacted",
+            "toolName": "chat_completion"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"redacted\",\"category\":\"secret\",\"direction\":\"inbound\",\"policyHash\":\"234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98\",\"prevHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"ruleId\":\"openai_api_key_scoped\",\"schemaVersion\":1,\"seq\":1,\"timestamp\":\"2026-06-15T12:00:00.000Z\",\"toolName\":\"chat_completion\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 1,
+            "timestamp": "2026-06-15T12:00:00.000Z",
+            "ruleId": "openai_api_key_scoped",
+            "category": "secret",
+            "direction": "inbound",
+            "action": "redacted",
+            "toolName": "chat_completion",
+            "policyHash": "234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "hash": "ebca33b4d4073e001e74134d7dcdd79920715d0641d5a4badc790c60281768fa",
+            "hmac": null
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":1,\"timestamp\":\"2026-06-15T12:00:00.000Z\",\"ruleId\":\"openai_api_key_scoped\",\"category\":\"secret\",\"direction\":\"inbound\",\"action\":\"redacted\",\"toolName\":\"chat_completion\",\"policyHash\":\"234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98\",\"prevHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"hash\":\"ebca33b4d4073e001e74134d7dcdd79920715d0641d5a4badc790c60281768fa\",\"hmac\":null}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T12:00:01.250Z",
+            "ruleId": "denied_glob:**/.ssh/**",
+            "category": "path",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "read_file"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"path\",\"direction\":\"inbound\",\"policyHash\":\"234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98\",\"prevHash\":\"ebca33b4d4073e001e74134d7dcdd79920715d0641d5a4badc790c60281768fa\",\"ruleId\":\"denied_glob:**/.ssh/**\",\"schemaVersion\":1,\"seq\":2,\"timestamp\":\"2026-06-15T12:00:01.250Z\",\"toolName\":\"read_file\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 2,
+            "timestamp": "2026-06-15T12:00:01.250Z",
+            "ruleId": "denied_glob:**/.ssh/**",
+            "category": "path",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "read_file",
+            "policyHash": "234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98",
+            "prevHash": "ebca33b4d4073e001e74134d7dcdd79920715d0641d5a4badc790c60281768fa",
+            "hash": "dd6a23dd8ba2e0847e9226922093933de9d0d4fad0f16ad28d8d8956de474996",
+            "hmac": null
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":2,\"timestamp\":\"2026-06-15T12:00:01.250Z\",\"ruleId\":\"denied_glob:**/.ssh/**\",\"category\":\"path\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":\"read_file\",\"policyHash\":\"234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98\",\"prevHash\":\"ebca33b4d4073e001e74134d7dcdd79920715d0641d5a4badc790c60281768fa\",\"hash\":\"dd6a23dd8ba2e0847e9226922093933de9d0d4fad0f16ad28d8d8956de474996\",\"hmac\":null}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T12:00:02.500Z",
+            "ruleId": "egress_private_ip",
+            "category": "egress",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": null
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"egress\",\"direction\":\"inbound\",\"policyHash\":\"234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98\",\"prevHash\":\"dd6a23dd8ba2e0847e9226922093933de9d0d4fad0f16ad28d8d8956de474996\",\"ruleId\":\"egress_private_ip\",\"schemaVersion\":1,\"seq\":3,\"timestamp\":\"2026-06-15T12:00:02.500Z\",\"toolName\":null}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 3,
+            "timestamp": "2026-06-15T12:00:02.500Z",
+            "ruleId": "egress_private_ip",
+            "category": "egress",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": null,
+            "policyHash": "234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98",
+            "prevHash": "dd6a23dd8ba2e0847e9226922093933de9d0d4fad0f16ad28d8d8956de474996",
+            "hash": "e9cdab1de3de777dc10a54c04d5ec04e17363c353be3d2f17f46269f44829dc3",
+            "hmac": null
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":3,\"timestamp\":\"2026-06-15T12:00:02.500Z\",\"ruleId\":\"egress_private_ip\",\"category\":\"egress\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":null,\"policyHash\":\"234a5dd45d8ad3ac3c016c62623563dba9aaa94964706b748971be544c007d98\",\"prevHash\":\"dd6a23dd8ba2e0847e9226922093933de9d0d4fad0f16ad28d8d8956de474996\",\"hash\":\"e9cdab1de3de777dc10a54c04d5ec04e17363c353be3d2f17f46269f44829dc3\",\"hmac\":null}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T12:00:03.750Z",
+            "ruleId": "LANE_ISOLATION_DENIED",
+            "category": "lane",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "dispatch_sink",
+            "policyHash": null
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"lane\",\"direction\":\"inbound\",\"policyHash\":null,\"prevHash\":\"e9cdab1de3de777dc10a54c04d5ec04e17363c353be3d2f17f46269f44829dc3\",\"ruleId\":\"LANE_ISOLATION_DENIED\",\"schemaVersion\":1,\"seq\":4,\"timestamp\":\"2026-06-15T12:00:03.750Z\",\"toolName\":\"dispatch_sink\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 4,
+            "timestamp": "2026-06-15T12:00:03.750Z",
+            "ruleId": "LANE_ISOLATION_DENIED",
+            "category": "lane",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "dispatch_sink",
+            "policyHash": null,
+            "prevHash": "e9cdab1de3de777dc10a54c04d5ec04e17363c353be3d2f17f46269f44829dc3",
+            "hash": "852042d53c90d7db6ec4a000e5c0ebd0ffe45638631905e820f39cb0fdb2c901",
+            "hmac": null
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":4,\"timestamp\":\"2026-06-15T12:00:03.750Z\",\"ruleId\":\"LANE_ISOLATION_DENIED\",\"category\":\"lane\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":\"dispatch_sink\",\"policyHash\":null,\"prevHash\":\"e9cdab1de3de777dc10a54c04d5ec04e17363c353be3d2f17f46269f44829dc3\",\"hash\":\"852042d53c90d7db6ec4a000e5c0ebd0ffe45638631905e820f39cb0fdb2c901\",\"hmac\":null}"
+        }
+      ]
+    },
+    {
+      "id": "hmac_signed_unicode_and_escaping_chain",
+      "description": "HMAC-SHA256 signed 3-record chain covering non-ASCII UTF-8 emoji/CJK, embedded quotes, and backslashes.",
+      "hmacKey": "cordon-testonly-golden-hmac-v1-key-0123456789",
+      "policyHash": "d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e",
+      "expectedHeadHash": "b0c941e51717ad603bfce3af57e1f98df50414f2a853a91cc29342442d243aeb",
+      "records": [
+        {
+          "input": {
+            "timestamp": "2026-06-15T13:10:00.000Z",
+            "ruleId": "tool_denied:exec_*",
+            "category": "tool",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "exec_shell"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"tool\",\"direction\":\"inbound\",\"policyHash\":\"d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e\",\"prevHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"ruleId\":\"tool_denied:exec_*\",\"schemaVersion\":1,\"seq\":1,\"timestamp\":\"2026-06-15T13:10:00.000Z\",\"toolName\":\"exec_shell\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 1,
+            "timestamp": "2026-06-15T13:10:00.000Z",
+            "ruleId": "tool_denied:exec_*",
+            "category": "tool",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "exec_shell",
+            "policyHash": "d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "hash": "0cdab043d2d19774d7b6c1e5aa98006d43656de2bd4953529d1763252f1863cd",
+            "hmac": "b80df3173cf2d232fbd8663171b6f18c4ea4cabf84db316ad21adb4a827dafee"
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":1,\"timestamp\":\"2026-06-15T13:10:00.000Z\",\"ruleId\":\"tool_denied:exec_*\",\"category\":\"tool\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":\"exec_shell\",\"policyHash\":\"d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e\",\"prevHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"hash\":\"0cdab043d2d19774d7b6c1e5aa98006d43656de2bd4953529d1763252f1863cd\",\"hmac\":\"b80df3173cf2d232fbd8663171b6f18c4ea4cabf84db316ad21adb4a827dafee\"}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T13:10:05.000Z",
+            "ruleId": "pi_system_prompt_override",
+            "category": "injection",
+            "direction": "outbound",
+            "action": "blocked",
+            "toolName": "fetch_page_🚀_日本語"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"injection\",\"direction\":\"outbound\",\"policyHash\":\"d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e\",\"prevHash\":\"0cdab043d2d19774d7b6c1e5aa98006d43656de2bd4953529d1763252f1863cd\",\"ruleId\":\"pi_system_prompt_override\",\"schemaVersion\":1,\"seq\":2,\"timestamp\":\"2026-06-15T13:10:05.000Z\",\"toolName\":\"fetch_page_🚀_日本語\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 2,
+            "timestamp": "2026-06-15T13:10:05.000Z",
+            "ruleId": "pi_system_prompt_override",
+            "category": "injection",
+            "direction": "outbound",
+            "action": "blocked",
+            "toolName": "fetch_page_🚀_日本語",
+            "policyHash": "d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e",
+            "prevHash": "0cdab043d2d19774d7b6c1e5aa98006d43656de2bd4953529d1763252f1863cd",
+            "hash": "425c71fcd51673ed2e9673b15a948eaa56c512415423e1ebb96e28d1acac542e",
+            "hmac": "966b8dc3f2101cb19b044dfe841876ad81566d70fc3501faa2d28470df6a1c95"
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":2,\"timestamp\":\"2026-06-15T13:10:05.000Z\",\"ruleId\":\"pi_system_prompt_override\",\"category\":\"injection\",\"direction\":\"outbound\",\"action\":\"blocked\",\"toolName\":\"fetch_page_🚀_日本語\",\"policyHash\":\"d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e\",\"prevHash\":\"0cdab043d2d19774d7b6c1e5aa98006d43656de2bd4953529d1763252f1863cd\",\"hash\":\"425c71fcd51673ed2e9673b15a948eaa56c512415423e1ebb96e28d1acac542e\",\"hmac\":\"966b8dc3f2101cb19b044dfe841876ad81566d70fc3501faa2d28470df6a1c95\"}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T13:10:10.000Z",
+            "ruleId": "max_response_bytes",
+            "category": "size",
+            "direction": "outbound",
+            "action": "truncated",
+            "toolName": "search_\"quoted\"\\tool"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"truncated\",\"category\":\"size\",\"direction\":\"outbound\",\"policyHash\":\"d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e\",\"prevHash\":\"425c71fcd51673ed2e9673b15a948eaa56c512415423e1ebb96e28d1acac542e\",\"ruleId\":\"max_response_bytes\",\"schemaVersion\":1,\"seq\":3,\"timestamp\":\"2026-06-15T13:10:10.000Z\",\"toolName\":\"search_\\\"quoted\\\"\\\\tool\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 3,
+            "timestamp": "2026-06-15T13:10:10.000Z",
+            "ruleId": "max_response_bytes",
+            "category": "size",
+            "direction": "outbound",
+            "action": "truncated",
+            "toolName": "search_\"quoted\"\\tool",
+            "policyHash": "d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e",
+            "prevHash": "425c71fcd51673ed2e9673b15a948eaa56c512415423e1ebb96e28d1acac542e",
+            "hash": "b0c941e51717ad603bfce3af57e1f98df50414f2a853a91cc29342442d243aeb",
+            "hmac": "611d50c3b9fae159cb45af444c32b764945f17c820e543a94ec03e69198727bc"
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":3,\"timestamp\":\"2026-06-15T13:10:10.000Z\",\"ruleId\":\"max_response_bytes\",\"category\":\"size\",\"direction\":\"outbound\",\"action\":\"truncated\",\"toolName\":\"search_\\\"quoted\\\"\\\\tool\",\"policyHash\":\"d6ae162968901711edd59ed10969c77ec9a6bcef6e65701916f1fd8512ddfc5e\",\"prevHash\":\"425c71fcd51673ed2e9673b15a948eaa56c512415423e1ebb96e28d1acac542e\",\"hash\":\"b0c941e51717ad603bfce3af57e1f98df50414f2a853a91cc29342442d243aeb\",\"hmac\":\"611d50c3b9fae159cb45af444c32b764945f17c820e543a94ec03e69198727bc\"}"
+        }
+      ]
+    },
+    {
+      "id": "hmac_signed_zero_echo_sanitization_chain",
+      "description": "HMAC-SHA256 signed zero-echo chain proving raw secret tokens (including underscore-prefixed) and concrete sensitive paths in toolName/ruleId are scrubbed identically in TS and Python.",
+      "hmacKey": "cordon-testonly-zero-echo-hmac-v1-key",
+      "policyHash": "55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac",
+      "expectedHeadHash": "e69b8c0ac331c57224ad9020f32b713a770fcda0b9822ad0f78b1877da583109",
+      "records": [
+        {
+          "input": {
+            "timestamp": "2026-06-15T14:00:00.000Z",
+            "ruleId": "tool_not_in_allowlist",
+            "category": "tool",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolNameParts": [
+              "call_",
+              "gh",
+              "p_TESTONLYAuditCorpus0123456789abcdef1"
+            ]
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"tool\",\"direction\":\"inbound\",\"policyHash\":\"55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac\",\"prevHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"ruleId\":\"tool_not_in_allowlist\",\"schemaVersion\":1,\"seq\":1,\"timestamp\":\"2026-06-15T14:00:00.000Z\",\"toolName\":\"call_[REDACTED:github_token]\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 1,
+            "timestamp": "2026-06-15T14:00:00.000Z",
+            "ruleId": "tool_not_in_allowlist",
+            "category": "tool",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "call_[REDACTED:github_token]",
+            "policyHash": "55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac",
+            "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "hash": "189c0b6fa9f46d938b0784690c0ed250ac9c5365ab2eaa6982c065995652bfcf",
+            "hmac": "9f4db9ddd5f476edaa6bf7f0671773e92fafe952f02faaf3cf4af33c9ff95dfc"
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":1,\"timestamp\":\"2026-06-15T14:00:00.000Z\",\"ruleId\":\"tool_not_in_allowlist\",\"category\":\"tool\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":\"call_[REDACTED:github_token]\",\"policyHash\":\"55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac\",\"prevHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"hash\":\"189c0b6fa9f46d938b0784690c0ed250ac9c5365ab2eaa6982c065995652bfcf\",\"hmac\":\"9f4db9ddd5f476edaa6bf7f0671773e92fafe952f02faaf3cf4af33c9ff95dfc\"}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T14:00:01.000Z",
+            "ruleId": "denied_glob:/home/alice/project/.env.production",
+            "category": "path",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "../../.ssh/id_rsa"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"path\",\"direction\":\"inbound\",\"policyHash\":\"55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac\",\"prevHash\":\"189c0b6fa9f46d938b0784690c0ed250ac9c5365ab2eaa6982c065995652bfcf\",\"ruleId\":\"denied_glob:[REDACTED:sensitive_path]\",\"schemaVersion\":1,\"seq\":2,\"timestamp\":\"2026-06-15T14:00:01.000Z\",\"toolName\":\"[REDACTED:sensitive_path]\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 2,
+            "timestamp": "2026-06-15T14:00:01.000Z",
+            "ruleId": "denied_glob:[REDACTED:sensitive_path]",
+            "category": "path",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "[REDACTED:sensitive_path]",
+            "policyHash": "55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac",
+            "prevHash": "189c0b6fa9f46d938b0784690c0ed250ac9c5365ab2eaa6982c065995652bfcf",
+            "hash": "9f2a824d3c07af36b1dfa213d5d221565a18a16ec8ac8ebf179ba22b755eb616",
+            "hmac": "d5c1be61a2e1c9b15406fe4a100478da8ca08aa7c04c9d51cd2546218decc42b"
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":2,\"timestamp\":\"2026-06-15T14:00:01.000Z\",\"ruleId\":\"denied_glob:[REDACTED:sensitive_path]\",\"category\":\"path\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":\"[REDACTED:sensitive_path]\",\"policyHash\":\"55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac\",\"prevHash\":\"189c0b6fa9f46d938b0784690c0ed250ac9c5365ab2eaa6982c065995652bfcf\",\"hash\":\"9f2a824d3c07af36b1dfa213d5d221565a18a16ec8ac8ebf179ba22b755eb616\",\"hmac\":\"d5c1be61a2e1c9b15406fe4a100478da8ca08aa7c04c9d51cd2546218decc42b\"}"
+        },
+        {
+          "input": {
+            "timestamp": "2026-06-15T14:00:02.000Z",
+            "ruleIdParts": [
+              "tool_denied:",
+              "sk-pr",
+              "oj-TESTONLY_AuditCorpus_0123456789abcdef"
+            ],
+            "category": "tool",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "file:///Users/alice/.aws/credentials"
+          },
+          "expectedCanonicalPayload": "{\"action\":\"blocked\",\"category\":\"tool\",\"direction\":\"inbound\",\"policyHash\":\"55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac\",\"prevHash\":\"9f2a824d3c07af36b1dfa213d5d221565a18a16ec8ac8ebf179ba22b755eb616\",\"ruleId\":\"tool_denied:[REDACTED:openai_api_key_scoped]\",\"schemaVersion\":1,\"seq\":3,\"timestamp\":\"2026-06-15T14:00:02.000Z\",\"toolName\":\"[REDACTED:sensitive_path]\"}",
+          "expectedRecord": {
+            "schemaVersion": 1,
+            "seq": 3,
+            "timestamp": "2026-06-15T14:00:02.000Z",
+            "ruleId": "tool_denied:[REDACTED:openai_api_key_scoped]",
+            "category": "tool",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "[REDACTED:sensitive_path]",
+            "policyHash": "55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac",
+            "prevHash": "9f2a824d3c07af36b1dfa213d5d221565a18a16ec8ac8ebf179ba22b755eb616",
+            "hash": "e69b8c0ac331c57224ad9020f32b713a770fcda0b9822ad0f78b1877da583109",
+            "hmac": "ae6e395471a0abb15c29bb60c8b335db9e5882f969692bbea54a4cee2d1d8fbe"
+          },
+          "expectedJsonlLine": "{\"schemaVersion\":1,\"seq\":3,\"timestamp\":\"2026-06-15T14:00:02.000Z\",\"ruleId\":\"tool_denied:[REDACTED:openai_api_key_scoped]\",\"category\":\"tool\",\"direction\":\"inbound\",\"action\":\"blocked\",\"toolName\":\"[REDACTED:sensitive_path]\",\"policyHash\":\"55638d2d5c92d9ae0d89fc8e9d14d27eb1ad54dcd8b8874d312f2892bb85bcac\",\"prevHash\":\"9f2a824d3c07af36b1dfa213d5d221565a18a16ec8ac8ebf179ba22b755eb616\",\"hash\":\"e69b8c0ac331c57224ad9020f32b713a770fcda0b9822ad0f78b1877da583109\",\"hmac\":\"ae6e395471a0abb15c29bb60c8b335db9e5882f969692bbea54a4cee2d1d8fbe\"}"
+        }
+      ]
+    }
+  ],
+  "goldenPolicyHashVectors": [
+    {
+      "id": "default_guard_options",
+      "options": {},
+      "expectedPolicyHash": "f3d4de81ee8abdcc75297eefdd3118794836e3f671dc7848fc872fc7cb406cb6"
+    },
+    {
+      "id": "strict_block_and_egress_guard_options",
+      "options": {
+        "secrets": {
+          "mode": "block",
+          "disableRules": [
+            "jwt_token"
+          ]
+        },
+        "tools": {
+          "allow": [
+            "read_*",
+            "search_*"
+          ],
+          "deny": [
+            "delete_*"
+          ],
+          "maxResponseBytes": 65536,
+          "onOversize": "block"
+        },
+        "egress": {
+          "allowedDomains": [
+            "api.example.com"
+          ],
+          "blockSensitiveTlds": true
+        },
+        "untrusted": {
+          "enabled": true,
+          "mode": "block-high",
+          "trustedTools": [
+            "read_local"
+          ]
+        }
+      },
+      "expectedPolicyHash": "9047c383d9e2bc7c4ad39f103b5f7b2bca5ba3a34ebf583c5b295b4cb76003f1"
+    }
+  ]
+}

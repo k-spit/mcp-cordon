@@ -741,7 +741,7 @@ def resolve_path_symlink_safe(
         except OSError as err:
             if err.errno == errno.ELOOP:
                 raise SymlinkLoopError() from err
-            if err.errno in (errno.ENOENT, errno.ENOTDIR):
+            if err.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
                 resolved_parts.append(part)
                 continue
             raise

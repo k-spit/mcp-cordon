@@ -15,7 +15,10 @@ import types
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Callable, Generic, Literal, Mapping, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Generic, Literal, Mapping, Sequence, TypeVar
+
+if TYPE_CHECKING:
+    from .lanes import LaneIsolationPolicyOptions
 
 from .egress import OutboundUrlPolicy, coerce_outbound_url_policy
 from .paths import PathPolicyOptions, coerce_path_policy_options
@@ -40,7 +43,15 @@ from .untrusted import (
 MCP_CORDON_BLOCKED_CODE = -32001
 
 ViolationCategory = Literal[
-    "secret", "path", "project", "tool", "size", "egress", "download", "injection"
+    "secret",
+    "path",
+    "project",
+    "tool",
+    "size",
+    "egress",
+    "download",
+    "injection",
+    "lane",
 ]
 ViolationDirection = Literal["inbound", "outbound", "error"]
 ViolationAction = Literal["blocked", "redacted", "truncated", "audited"]
@@ -200,6 +211,7 @@ class GuardOptions:
     tools: ToolPolicyOptions | Mapping[str, Any] | None = None
     egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None
     untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None = None
+    lanes: LaneIsolationPolicyOptions | Mapping[str, Any] | None = None
     on_violation: Callable[[ViolationEvent], Any] | None = None
 
 
@@ -376,6 +388,7 @@ def coerce_guard_options(
     raw_tools = options.get("tools", None)
     raw_egress = options.get("egress", None)
     raw_untrusted = options.get("untrusted", None)
+    raw_lanes = options.get("lanes", None)
     raw_on_violation = options.get("on_violation", options.get("onViolation"))
 
     return GuardOptions(
@@ -385,6 +398,7 @@ def coerce_guard_options(
         tools=coerce_tool_policy_options(raw_tools),
         egress=raw_egress,
         untrusted=raw_untrusted,
+        lanes=raw_lanes,
         on_violation=raw_on_violation,
     )
 
@@ -510,11 +524,19 @@ def emit_violation(
     return event
 
 
-def create_blocked_jsonrpc_error(rule_id: str) -> dict[str, Any]:
-    return {
+_BLOCKED_DATA_OMITTED: Any = object()
+
+
+def create_blocked_jsonrpc_error(
+    rule_id: str, data: Any = _BLOCKED_DATA_OMITTED
+) -> dict[str, Any]:
+    err: dict[str, Any] = {
         "code": MCP_CORDON_BLOCKED_CODE,
         "message": f"Blocked by mcp-cordon policy (rule: {rule_id})",
     }
+    if data is not _BLOCKED_DATA_OMITTED:
+        err["data"] = data
+    return err
 
 
 def resolve_effective_path_options(

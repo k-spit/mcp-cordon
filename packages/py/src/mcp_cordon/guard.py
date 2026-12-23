@@ -6,6 +6,7 @@ import functools
 import inspect
 import json
 import math
+import os
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -16,6 +17,13 @@ from .egress import (
     check_outbound_url,
     inspect_value_urls,
     is_http_url_string,
+)
+from .lanes import (
+    LaneIsolationPolicyOptions,
+    build_lane_check_input_from_mcp,
+    check_lane_isolation,
+    coerce_lane_isolation_policy_options,
+    resolve_request_sink,
 )
 from .paths import (
     PathPolicyOptions,
@@ -72,6 +80,20 @@ _PROTOCOL_EXEMPT_SIZE_METHODS: frozenset[str] = frozenset(
     }
 )
 
+_PROTOCOL_EXEMPT_LANE_METHODS: frozenset[str] = frozenset(
+    {
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/list",
+        "notifications/cancelled",
+        "logging/setLevel",
+    }
+)
+
 _MCP_LOG_LEVELS: frozenset[str] = frozenset(
     {
         "debug",
@@ -101,11 +123,17 @@ def _is_tool_error_result(result: Any) -> bool:
 class McpCordonError(Exception):
     """Exception raised when mcp-cordon blocks a tool call or response."""
 
-    def __init__(self, rule_id: str, category: ViolationCategory) -> None:
+    def __init__(
+        self,
+        rule_id: str,
+        category: ViolationCategory,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(f"Blocked by mcp-cordon policy (rule: {rule_id})")
         self.code: int = MCP_CORDON_BLOCKED_CODE
         self.rule_id: str = rule_id
         self.category: ViolationCategory = category
+        self.details: dict[str, Any] | None = details
 
 
 @dataclass(frozen=True)
@@ -208,6 +236,11 @@ class MessageGuardEngine:
         self._egress_options = resolve_effective_egress_options(self._options)
         self._untrusted_options = resolve_effective_untrusted_options(self._options)
         self._tools_policy = coerce_tool_policy_options(self._options.tools)
+        self._lane_policy = (
+            coerce_lane_isolation_policy_options(self._options.lanes)
+            if self._options.lanes is not None
+            else None
+        )
         self._has_tool_contracts = bool(
             self._tools_policy is not None
             and self._tools_policy.contracts
@@ -222,18 +255,89 @@ class MessageGuardEngine:
             self._pending_requests.popitem(last=False)
         self._pending_requests[req_id] = info
 
-    def _block_inbound(self, message: Mapping[str, Any], rule_id: str) -> InboundDecision:
+    def _block_inbound(
+        self, message: Mapping[str, Any], rule_id: str, data: Any = _MISSING
+    ) -> InboundDecision:
         req_id = message.get("id")
         if _has_valid_request_id(req_id):
+            err_obj = (
+                create_blocked_jsonrpc_error(rule_id, data)
+                if data is not _MISSING
+                else create_blocked_jsonrpc_error(rule_id)
+            )
             return InboundDecision(
                 action="block",
                 error_response={
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": create_blocked_jsonrpc_error(rule_id),
+                    "error": err_obj,
                 },
             )
         return InboundDecision(action="drop")
+
+    def _enforce_inbound_lane_isolation(
+        self,
+        message: Mapping[str, Any],
+        method: str,
+        tool_name: str | None,
+        params: Mapping[str, Any] | None,
+    ) -> InboundDecision | None:
+        lane_policy = self._lane_policy
+        if lane_policy is None or method in _PROTOCOL_EXEMPT_LANE_METHODS:
+            return None
+
+        resolved_sink = resolve_request_sink(
+            lane_policy,
+            {"method": method, "toolName": tool_name, "params": params},
+        )
+        env_map = lane_policy.env if lane_policy.env is not None else os.environ
+        raw_env_policy_file = env_map.get("MCP_CORDON_LANE_POLICY_FILE")
+        has_env_lane_policy_file = bool(
+            lane_policy.use_env
+            and isinstance(raw_env_policy_file, str)
+            and raw_env_policy_file.strip()
+        )
+        if (
+            resolved_sink is None
+            and (
+                (
+                    method == "tools/call"
+                    and tool_name is not None
+                    and lane_policy.tool_sink_map is not None
+                )
+                or lane_policy.resolve_sink is not None
+            )
+            and lane_policy.sink is None
+            and lane_policy.policy_file_path is None
+            and not has_env_lane_policy_file
+        ):
+            return None
+
+        lane_input = build_lane_check_input_from_mcp(resolved_sink, method, params)
+        lane_res = check_lane_isolation(lane_input, lane_policy)
+        if not lane_res.allowed:
+            rule_id = lane_res.code or "LANE_ISOLATION_DENIED"
+            emit_violation(
+                self._options,
+                rule_id=rule_id,
+                category="lane",
+                direction="inbound",
+                action="blocked",
+                method=method,
+                tool_name=tool_name,
+                match_count=1,
+            )
+            err_data: dict[str, Any] = {
+                "allowed": False,
+                "code": rule_id,
+                "reason": lane_res.reason,
+                "sink": lane_res.sink,
+            }
+            if lane_res.matched_path is not None:
+                err_data["matchedPath"] = lane_res.matched_path
+            return self._block_inbound(message, rule_id, err_data)
+
+        return None
 
     def _inspect_single_inbound(self, message: Any) -> InboundDecision:
         if not isinstance(message, dict):
@@ -257,6 +361,17 @@ class MessageGuardEngine:
         method = message.get("method")
         if not isinstance(method, str):
             # Inbound client->server JSON-RPC response (e.g. sampling/createMessage reply)
+            if self._lane_policy is not None:
+                response_params: dict[str, Any] = {}
+                for field in ("result", "error", "params"):
+                    if field in message and message[field] is not None:
+                        response_params[field] = message[field]
+                lane_decision = self._enforce_inbound_lane_isolation(
+                    message, "jsonrpc/response", None, response_params
+                )
+                if lane_decision is not None:
+                    return InboundDecision(action="drop")
+
             if self._secret_options is None:
                 return InboundDecision(action="forward", message=message)
 
@@ -297,6 +412,7 @@ class MessageGuardEngine:
             if isinstance(raw_tool_name, str) and len(raw_tool_name) > 0
             else None
         )
+        lane_checked = False
 
         # 1. tools/call enforcement
         if method == "tools/call":
@@ -398,6 +514,14 @@ class MessageGuardEngine:
                             match_count=1,
                         )
                     return self._block_inbound(message, "unknown_arg_key")
+
+            # 1a-lane. Fail-closed repo-lane & sink isolation check (before forwarding / handler execution)
+            lane_checked = True
+            lane_decision = self._enforce_inbound_lane_isolation(
+                message, method, tool_name, params
+            )
+            if lane_decision is not None:
+                return lane_decision
 
             # 1b. Opt-in outbound URL / SSRF egress checks on arguments (contract overrides global)
             eff_tool_egress = (
@@ -512,6 +636,13 @@ class MessageGuardEngine:
             and params is not None
             and isinstance(params.get("uri"), str)
         ):
+            lane_checked = True
+            lane_decision = self._enforce_inbound_lane_isolation(
+                message, method, None, params
+            )
+            if lane_decision is not None:
+                return lane_decision
+
             uri: str = params["uri"]
             uri_is_http = is_http_url_string(uri)
             uri_is_file = _is_file_uri(uri)
@@ -629,6 +760,13 @@ class MessageGuardEngine:
             and params is not None
             and params.get("arguments") is not None
         ):
+            lane_checked = True
+            lane_decision = self._enforce_inbound_lane_isolation(
+                message, method, None, params
+            )
+            if lane_decision is not None:
+                return lane_decision
+
             prompt_args = params["arguments"]
             if self._egress_options is not None:
                 url_findings = inspect_value_urls(prompt_args, self._egress_options)
@@ -706,6 +844,14 @@ class MessageGuardEngine:
                         "audited",
                         method=method,
                     )
+
+        # 4. Fail-closed repo-lane isolation for any other non-exempt inbound method
+        if not lane_checked:
+            lane_decision = self._enforce_inbound_lane_isolation(
+                message, method, tool_name, params
+            )
+            if lane_decision is not None:
+                return lane_decision
 
         req_id = message.get("id")
         if _has_valid_request_id(req_id):
@@ -1144,6 +1290,7 @@ def create_message_guard(
     tools: ToolPolicyOptions | Mapping[str, Any] | None = None,
     egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None,
     untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None = None,
+    lanes: LaneIsolationPolicyOptions | Mapping[str, Any] | None = None,
     on_violation: Callable[[ViolationEvent], Any] | None = None,
 ) -> MessageGuardEngine:
     """Create a stateful JSON-RPC 2.0 message inspection engine."""
@@ -1157,6 +1304,7 @@ def create_message_guard(
         tools=tools if tools is not None else base.tools,
         egress=egress if egress is not None else base.egress,
         untrusted=untrusted if untrusted is not None else base.untrusted,
+        lanes=lanes if lanes is not None else base.lanes,
         on_violation=on_violation if on_violation is not None else base.on_violation,
     )
     return MessageGuardEngine(merged)
@@ -1171,6 +1319,7 @@ def _resolve_guard_tool_options(
     tools: ToolPolicyOptions | Mapping[str, Any] | None,
     egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None,
     untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None,
+    lanes: LaneIsolationPolicyOptions | Mapping[str, Any] | None,
     on_violation: Callable[[ViolationEvent], Any] | None,
     on_block: OnBlockMode | Literal["throw"] | None,
 ) -> GuardToolOptions:
@@ -1199,6 +1348,7 @@ def _resolve_guard_tool_options(
         tools=tools if tools is not None else base.tools,
         egress=egress if egress is not None else base.egress,
         untrusted=untrusted if untrusted is not None else base.untrusted,
+        lanes=lanes if lanes is not None else base.lanes,
         on_violation=on_violation if on_violation is not None else base.on_violation,
         on_block=raw_on_block,
     )
@@ -1215,6 +1365,7 @@ def guard_tool(
     tools: ToolPolicyOptions | Mapping[str, Any] | None = None,
     egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None,
     untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None = None,
+    lanes: LaneIsolationPolicyOptions | Mapping[str, Any] | None = None,
     on_violation: Callable[[ViolationEvent], Any] | None = None,
     on_block: OnBlockMode | Literal["throw"] | None = None,
 ) -> Any:
@@ -1244,6 +1395,7 @@ def guard_tool(
         tools=tools,
         egress=egress,
         untrusted=untrusted,
+        lanes=lanes,
         on_violation=on_violation,
         on_block=on_block,
     )
@@ -1252,9 +1404,18 @@ def guard_tool(
     global_untrusted_options = resolve_effective_untrusted_options(resolved_opts)
     secret_options = resolve_effective_secret_options(resolved_opts)
     tools_policy = coerce_tool_policy_options(resolved_opts.tools)
+    lane_policy = (
+        coerce_lane_isolation_policy_options(resolved_opts.lanes)
+        if resolved_opts.lanes is not None
+        else None
+    )
     eff_on_block = resolved_opts.on_block
 
-    def _handle_block(rule_id: str, category: ViolationCategory) -> dict[str, Any]:
+    def _handle_block(
+        rule_id: str,
+        category: ViolationCategory,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if eff_on_block == "mcp-error":
             return {
                 "isError": True,
@@ -1265,7 +1426,7 @@ def guard_tool(
                     }
                 ],
             }
-        raise McpCordonError(rule_id, category)
+        raise McpCordonError(rule_id, category, details)
 
     def _wrap(fn: F) -> F:
         eff_name = (
@@ -1395,6 +1556,114 @@ def guard_tool(
                         call_args,
                         call_kwargs,
                     )
+
+            # 1c. Fail-closed repo-lane & sink isolation check (before handler execution)
+            if lane_policy is not None:
+                if (
+                    len(call_args) == 1
+                    and not call_kwargs
+                    and isinstance(call_args[0], Mapping)
+                ):
+                    combined_lane_args: Any = call_args[0]
+                elif bound is not None:
+                    flat_lane: dict[str, Any] = {}
+                    for p_name, p_val in bound.arguments.items():
+                        p_obj = sig.parameters.get(p_name) if sig is not None else None
+                        if (
+                            p_obj is not None
+                            and p_obj.kind == inspect.Parameter.VAR_KEYWORD
+                            and isinstance(p_val, Mapping)
+                        ):
+                            for kw_k, kw_v in p_val.items():
+                                flat_lane[str(kw_k)] = kw_v
+                        elif (
+                            p_obj is not None
+                            and p_obj.kind == inspect.Parameter.VAR_POSITIONAL
+                            and isinstance(p_val, tuple)
+                        ):
+                            if len(p_val) == 1 and isinstance(p_val[0], Mapping) and not flat_lane:
+                                flat_lane.update(p_val[0])
+                            else:
+                                flat_lane[p_name] = p_val
+                        else:
+                            flat_lane[p_name] = p_val
+                    combined_lane_args = flat_lane if flat_lane else None
+                elif not call_args and call_kwargs:
+                    combined_lane_args = call_kwargs
+                elif has_input:
+                    combined_lane_args = {"args": call_args, "kwargs": call_kwargs}
+                else:
+                    combined_lane_args = None
+
+                resolved_sink = resolve_request_sink(
+                    lane_policy,
+                    {
+                        "method": "tools/call",
+                        "toolName": eff_name,
+                        "params": (
+                            {"name": eff_name, "arguments": combined_lane_args}
+                            if combined_lane_args is not None
+                            else {"name": eff_name}
+                        ),
+                    },
+                )
+                env_map = (
+                    lane_policy.env if lane_policy.env is not None else os.environ
+                )
+                raw_env_pol = env_map.get("MCP_CORDON_LANE_POLICY_FILE")
+                has_env_pol = bool(
+                    lane_policy.use_env
+                    and isinstance(raw_env_pol, str)
+                    and raw_env_pol.strip()
+                )
+                skip_unmapped = (
+                    resolved_sink is None
+                    and (
+                        lane_policy.tool_sink_map is not None
+                        or lane_policy.resolve_sink is not None
+                    )
+                    and lane_policy.sink is None
+                    and lane_policy.policy_file_path is None
+                    and not has_env_pol
+                )
+
+                if not skip_unmapped:
+                    lane_inp = (
+                        build_lane_check_input_from_mcp(
+                            resolved_sink, "tools/call", None, combined_lane_args
+                        )
+                        if combined_lane_args is not None
+                        else build_lane_check_input_from_mcp(
+                            resolved_sink, "tools/call", None
+                        )
+                    )
+                    lane_res = check_lane_isolation(lane_inp, lane_policy)
+                    if not lane_res.allowed:
+                        rule_id = lane_res.code or "LANE_ISOLATION_DENIED"
+                        emit_violation(
+                            resolved_opts,
+                            rule_id=rule_id,
+                            category="lane",
+                            direction="inbound",
+                            action="blocked",
+                            method="tools/call",
+                            tool_name=eff_name or None,
+                            match_count=1,
+                        )
+                        details: dict[str, Any] = {
+                            "allowed": False,
+                            "code": rule_id,
+                            "reason": lane_res.reason,
+                            "sink": lane_res.sink,
+                        }
+                        if lane_res.matched_path is not None:
+                            details["matchedPath"] = lane_res.matched_path
+                        return (
+                            True,
+                            _handle_block(rule_id, "lane", details),
+                            call_args,
+                            call_kwargs,
+                        )
 
             # 2a. Inbound opt-in egress URL / SSRF checks
             if egress_options is not None and has_input:

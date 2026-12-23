@@ -2456,4 +2456,108 @@ rl.on('line', (line) => {
       expect(benignDocRes.resolvedLane).toBe('personal');
     });
   });
+
+  describe('12. Dynamic .git worktree, alternates, and remote ancestor isolation', () => {
+    it('blocks linked git worktrees, object alternates, and clones of denied remotes while allowing verified personal worktrees', () => {
+      const gitRoot = join(rootTmp, 'git-ancestry-suite');
+      const gitWorkRoot = join(gitRoot, 'work');
+      const gitWorkRepo = join(gitWorkRoot, 'corp-api');
+      const gitPersonalRoot = join(gitRoot, 'personal');
+      const gitPersonalRepo = join(gitPersonalRoot, 'oss-tool');
+
+      mkdirSync(join(gitWorkRepo, '.git', 'worktrees', 'sneaky-wt'), { recursive: true });
+      mkdirSync(join(gitWorkRepo, '.git', 'objects'), { recursive: true });
+      mkdirSync(join(gitPersonalRepo, '.git', 'worktrees', 'orca-child'), { recursive: true });
+
+      writeFileSync(
+        join(gitWorkRepo, '.git', 'config'),
+        '[remote "origin"]\n\turl = git@github.com:discovered-corp/corp-api.git\n'
+      );
+
+      const policy: LaneIsolationPolicyOptions = {
+        sink: 'restricted-sink',
+        restrictedSinks: RESTRICTED_SINKS,
+        deniedLaneRoots: [gitWorkRoot],
+        allowedLaneRoots: [gitPersonalRoot],
+        deniedRemotes: ['github.com/explicit-work-org', '*secret-corp/*'],
+        homeDir: fakeHome,
+        useEnv: false,
+      };
+
+      // 1. Linked worktree inside personal repo pointing back to work repo
+      const sneakyWt = join(gitPersonalRepo, 'sneaky-wt');
+      mkdirSync(join(sneakyWt, 'src'), { recursive: true });
+      writeFileSync(join(gitWorkRepo, '.git', 'worktrees', 'sneaky-wt', 'commondir'), '../..\n');
+      writeFileSync(
+        join(gitWorkRepo, '.git', 'worktrees', 'sneaky-wt', 'gitdir'),
+        `${join(sneakyWt, '.git')}\n`
+      );
+      writeFileSync(
+        join(sneakyWt, '.git'),
+        `gitdir: ${join(gitWorkRepo, '.git', 'worktrees', 'sneaky-wt')}\n`
+      );
+
+      const wtDenied = checkLaneIsolation({ cwd: join(sneakyWt, 'src') }, policy);
+      expect(wtDenied.allowed).toBe(false);
+      expect(wtDenied.code).toBe('LANE_ISOLATION_DENIED');
+
+      // 2. Git alternates pointing to denied work repo objects
+      const altClone = join(gitPersonalRepo, 'alt-clone');
+      mkdirSync(join(altClone, '.git', 'objects', 'info'), { recursive: true });
+      writeFileSync(
+        join(altClone, '.git', 'objects', 'info', 'alternates'),
+        `${join(gitWorkRepo, '.git', 'objects')}\n`
+      );
+      const altDenied = checkLaneIsolation({ cwd: altClone }, policy);
+      expect(altDenied.allowed).toBe(false);
+      expect(altDenied.code).toBe('LANE_ISOLATION_DENIED');
+
+      // 3. Clone inside personal repo with explicit or auto-discovered denied git remote
+      const remoteClone = join(gitPersonalRepo, 'remote-clone');
+      mkdirSync(join(remoteClone, '.git'), { recursive: true });
+      writeFileSync(
+        join(remoteClone, '.git', 'config'),
+        '[remote "origin"]\n\turl = https://github.com/explicit-work-org/service.git\n'
+      );
+      const remDenied = checkLaneIsolation({ cwd: remoteClone }, policy);
+      expect(remDenied.allowed).toBe(false);
+      expect(remDenied.code).toBe('LANE_ISOLATION_DENIED');
+
+      const discoveredClone = join(gitPersonalRepo, 'discovered-clone');
+      mkdirSync(join(discoveredClone, '.git'), { recursive: true });
+      writeFileSync(
+        join(discoveredClone, '.git', 'config'),
+        '[remote "origin"]\n\turl = https://github.com/discovered-corp/corp-api\n'
+      );
+      const discDenied = checkLaneIsolation({ cwd: discoveredClone }, policy);
+      expect(discDenied.allowed).toBe(false);
+      expect(discDenied.code).toBe('LANE_ISOLATION_DENIED');
+
+      // 4. Legitimate bidirectionally verified linked git worktree of personal repo
+      const orcaChildWt = join(gitRoot, 'external-worktrees', 'oss-child');
+      mkdirSync(join(orcaChildWt, 'src'), { recursive: true });
+      writeFileSync(
+        join(gitPersonalRepo, '.git', 'worktrees', 'orca-child', 'commondir'),
+        '../..\n'
+      );
+      writeFileSync(
+        join(gitPersonalRepo, '.git', 'worktrees', 'orca-child', 'gitdir'),
+        `${join(orcaChildWt, '.git')}\n`
+      );
+      writeFileSync(
+        join(orcaChildWt, '.git'),
+        `gitdir: ${join(gitPersonalRepo, '.git', 'worktrees', 'orca-child')}\n`
+      );
+      const wtAllowed = checkLaneIsolation({ cwd: join(orcaChildWt, 'src') }, policy);
+      expect(wtAllowed.allowed).toBe(true);
+
+      // 5. Forged one-way .git file without back-pointer fails closed
+      const forgedWt = join(gitRoot, 'external-worktrees', 'forged');
+      mkdirSync(forgedWt, { recursive: true });
+      writeFileSync(join(forgedWt, '.git'), `gitdir: ${join(gitPersonalRepo, '.git')}\n`);
+      const forgedRes = checkLaneIsolation({ cwd: forgedWt }, policy);
+      expect(forgedRes.allowed).toBe(false);
+      expect(forgedRes.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+    });
+  });
 });

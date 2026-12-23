@@ -196,7 +196,43 @@ npx mcp-cordon check-lane \
   --json
 ```
 
-Immutable environment variables (`MCP_CORDON_DENY_ROOTS`, `MCP_CORDON_DENY_LANES`, `MCP_CORDON_RESTRICTED_SINKS`, `MCP_CORDON_LANE_POLICY_FILE`, `MCP_CORDON_STACK_CONFIG`) always take precedence over `stack.yaml`. Missing, unreadable, or malformed config files fail closed with `LANE_POLICY_INVALID_FAIL_CLOSED`.
+Immutable environment variables (`MCP_CORDON_DENY_ROOTS`, `MCP_CORDON_DENY_LANES`, `MCP_CORDON_DENY_REMOTES`, `MCP_CORDON_RESTRICTED_SINKS`, `MCP_CORDON_LANE_POLICY_FILE`, `MCP_CORDON_STACK_CONFIG`) always take precedence over `stack.yaml`. Missing, unreadable, or malformed config files fail closed with `LANE_POLICY_INVALID_FAIL_CLOSED`.
+
+### 6. Tamper-Evident Zero-Echo Audit Ledger & `verify-audit`
+
+Record every violation event to an append-only `0600` JSONL hash-chained ledger (SHA-256 over canonical sorted-key JSON from genesis `0000...`, plus optional constant-time HMAC-SHA256 record signing) without ever echoing raw secrets or raw sensitive paths:
+
+```ts
+import { AuditLedgerSink, guardTransport, verifyAuditLedger } from 'mcp-cordon';
+
+const auditSink = new AuditLedgerSink({
+  filePath: './cordon-audit.jsonl',
+  hmacKey: process.env.CORDON_AUDIT_HMAC_KEY,
+});
+
+const transport = guardTransport(rawTransport, {
+  secrets: { mode: 'redact' },
+  onViolation: auditSink.asViolationHandler(),
+});
+
+// Verify hash-chain continuity, sequence numbers, and HMAC signatures offline:
+const report = verifyAuditLedger('./cordon-audit.jsonl', {
+  hmacKey: process.env.CORDON_AUDIT_HMAC_KEY,
+});
+// report.valid === true, report.hmacVerified === true
+```
+
+Or enable audit logging and verification directly from the CLI:
+
+```bash
+npx mcp-cordon wrap \
+  --audit-log ./cordon-audit.jsonl \
+  --audit-hmac-key-env CORDON_AUDIT_HMAC_KEY \
+  -- node my-mcp-server.js
+
+# Exit 0 intact, exit 1 tampered/truncated/bad-HMAC, exit 2 usage/IO error
+npx mcp-cordon verify-audit --hmac-key-env CORDON_AUDIT_HMAC_KEY --json ./cordon-audit.jsonl
+```
 
 ---
 

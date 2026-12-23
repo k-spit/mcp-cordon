@@ -16,9 +16,22 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 from . import __version__ as VERSION
+from .audit import (
+    AUDIT_VERIFY_FAILED_EXIT_CODE,
+    AUDIT_VERIFY_OK_EXIT_CODE,
+    AuditLedgerSink,
+    resolve_audit_hmac_key_from_env,
+    verify_audit_ledger,
+)
 from .egress import parse_cidr
 from .guard import create_message_guard
-from .policy import create_blocked_jsonrpc_error
+from .lanes import (
+    MCP_CORDON_LANE_DENIED_EXIT_CODE,
+    LaneCheckInput,
+    LaneIsolationPolicyOptions,
+    check_lane_isolation,
+)
+from .policy import ViolationDirection, create_blocked_jsonrpc_error
 from .secrets import SecretActionMode, SecretMatch, redact_text, scan_text
 
 DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -31,6 +44,8 @@ def _print_help() -> None:
 Usage:
   mcp-cordon wrap [options] -- <command> [args...]
   mcp-cordon check [options] [--] [file | -]
+  mcp-cordon check-lane --sink <name> [options]
+  mcp-cordon verify-audit [--hmac-key-env <ENV_VAR>] [--json] <ledger.jsonl>
 
 Wrap options:
   --mode <redact|block|audit>     Secret handling mode (default: redact)
@@ -48,12 +63,49 @@ Wrap options:
   --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
   --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: {DEFAULT_MAX_LINE_BYTES})
   --on-oversize <truncate|block>  Oversize response action (default: truncate)
+  --sink <name>                   Target sink identifier for fail-closed lane isolation
+  --lane-policy <file>            Immutable lane policy JSON/YAML file
+  --stack-yaml <file>             External lane/repo inventory YAML/JSON file
+  --restricted-sink <name>        Restricted sink identifier (repeatable)
+  --deny-lane-root <dir>          Immutable denied lane root prefix (repeatable)
+  --deny-lane <name>              Immutable denied lane name (repeatable)
+  --allow-lane-root <dir>         Explicitly allowed lane root prefix (repeatable)
+  --allow-lane <name>             Explicitly allowed lane name (repeatable)
+  --deny-remote <pattern>         Immutable denied git remote URL/glob (repeatable)
+  --allow-remote <pattern>        Explicitly allowed git remote URL/glob (repeatable)
+  --audit-log <path>              Append tamper-evident zero-echo JSONL audit records (0600)
+  --audit-hmac-key-env <ENV_VAR>  Sign audit records with HMAC-SHA256 key from <ENV_VAR>
   --config <file.json>            Load GuardOptions from a JSON config file
 
 Check options:
   --redact                        Print redacted text to stdout and exit 0 (mutually exclusive with --json)
   --json                          Emit machine-readable JSON findings (never raw secrets)
   --config <file.json>            Load secret rule options from a JSON config file
+
+Check-lane options:
+  --sink <name>                   Target sink identifier (required)
+  --path <path>                   Candidate path or file:// URI to validate (repeatable)
+  --cwd <dir>                     Working directory context
+  --repo-path <dir>               Repository root path context (alias: --repo)
+  --lane <name>                   Explicit lane label to validate
+  --policy <file>                 Immutable lane policy JSON/YAML file
+  --stack-yaml <file>             External lane/repo inventory YAML/JSON file (alias: --stack-config)
+  --restricted-sink <name>        Restricted sink identifier (repeatable)
+  --deny-root <dir>               Immutable denied lane root prefix (repeatable; alias: --deny-lane-root)
+  --deny-lane <name>              Immutable denied lane name (repeatable)
+  --allow-root <dir>              Explicitly allowed lane root prefix (repeatable; alias: --allow-lane-root)
+  --allow-lane <name>             Explicitly allowed lane name (repeatable)
+  --deny-remote <pattern>         Immutable denied git remote URL/glob (repeatable)
+  --allow-remote <pattern>        Explicitly allowed git remote URL/glob (repeatable)
+  --payload <json|text>           Inline JSON or text payload to scan for embedded paths
+  --payload-file <file|->         Read JSON or text payload from file or stdin (-)
+  --no-env                        Ignore MCP_CORDON_* environment variables
+  --json                          Emit structured JSON result (exit 0 on ALLOW, exit {MCP_CORDON_LANE_DENIED_EXIT_CODE} on DENY)
+
+Verify-audit options:
+  --hmac-key-env <ENV_VAR>        Verify HMAC-SHA256 record signatures using key from <ENV_VAR>
+  --allow-empty                   Treat a 0-byte empty ledger file as intact (0 records)
+  --json                          Emit machine-readable JSON verification report (exit 0 intact, exit 1 tampered/truncated/bad-HMAC, exit 2 usage/IO error)
 
 General options:
   -h, --help                      Show this help message
@@ -133,6 +185,8 @@ class _ParsedWrapArgs:
     help: bool
     options: dict[str, Any] | None = None
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
+    audit_log_path: str | None = None
+    audit_hmac_key_env: str | None = None
     command: str = ""
     command_args: tuple[str, ...] = ()
 
@@ -162,6 +216,18 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
     max_response_bytes: int | None = None
     max_line_bytes = DEFAULT_MAX_LINE_BYTES
     on_oversize: str | None = None
+    lane_sink: str | None = None
+    lane_policy_file_path: str | None = None
+    stack_config_path: str | None = None
+    restricted_sinks: list[str] = []
+    deny_lane_roots: list[str] = []
+    deny_lanes: list[str] = []
+    allow_lane_roots: list[str] = []
+    allow_lanes: list[str] = []
+    deny_remotes: list[str] = []
+    allow_remotes: list[str] = []
+    audit_log_path: str | None = None
+    audit_hmac_key_env: str | None = None
 
     i = 0
     while i < len(flag_args):
@@ -226,6 +292,49 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
                     f'Invalid --on-oversize "{val}". Expected truncate or block.'
                 )
             on_oversize = val
+        elif flag == "--sink":
+            lane_sink, i = _consume_option_value(flag_args, i, flag, inline_val)
+        elif flag == "--lane-policy":
+            lane_policy_file_path, i = _consume_option_value(
+                flag_args, i, flag, inline_val
+            )
+        elif flag in ("--stack-yaml", "--stack-config"):
+            stack_config_path, i = _consume_option_value(
+                flag_args, i, flag, inline_val
+            )
+        elif flag == "--restricted-sink":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            restricted_sinks.append(val)
+        elif flag == "--deny-lane-root":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            deny_lane_roots.append(val)
+        elif flag == "--deny-lane":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            deny_lanes.append(val)
+        elif flag == "--allow-lane-root":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            allow_lane_roots.append(val)
+        elif flag == "--allow-lane":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            allow_lanes.append(val)
+        elif flag == "--deny-remote":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            deny_remotes.append(val)
+        elif flag == "--allow-remote":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            allow_remotes.append(val)
+        elif flag == "--audit-log":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            if not val.strip():
+                raise ValueError("Invalid --audit-log: path must not be empty.")
+            audit_log_path = val
+        elif flag == "--audit-hmac-key-env":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            if not val.strip():
+                raise ValueError(
+                    "Invalid --audit-hmac-key-env: environment variable name must not be empty."
+                )
+            audit_hmac_key_env = val.strip()
         elif flag in ("-h", "--help"):
             if inline_val is not None:
                 raise ValueError(f"Option {flag} does not accept a value.")
@@ -234,6 +343,9 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
             raise ValueError(f"Unknown wrap option: {raw_arg}")
 
         i += 1
+
+    if audit_hmac_key_env is not None and audit_log_path is None:
+        raise ValueError("Option --audit-hmac-key-env requires --audit-log <path>.")
 
     if not cmd_part:
         raise ValueError(
@@ -375,6 +487,74 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
             merged_untrusted["trusted_tools"] = [*existing_trusted, *trusted_tools]
             merged_untrusted.pop("trustedTools", None)
 
+    has_cli_lanes = bool(
+        lane_sink is not None
+        or lane_policy_file_path is not None
+        or stack_config_path is not None
+        or restricted_sinks
+        or deny_lane_roots
+        or deny_lanes
+        or allow_lane_roots
+        or allow_lanes
+        or deny_remotes
+        or allow_remotes
+    )
+    raw_base_lanes = base_config.get("lanes")
+    base_lanes = raw_base_lanes if isinstance(raw_base_lanes, dict) else None
+    merged_lanes: dict[str, Any] | None = None
+    if base_lanes is not None or has_cli_lanes:
+        merged_lanes = dict(base_lanes) if base_lanes is not None else {}
+        if lane_sink is not None:
+            merged_lanes["sink"] = lane_sink
+        if lane_policy_file_path is not None:
+            merged_lanes["policy_file_path"] = lane_policy_file_path
+            merged_lanes.pop("policyFilePath", None)
+        if stack_config_path is not None:
+            merged_lanes["stack_config_path"] = stack_config_path
+            merged_lanes.pop("stackConfigPath", None)
+        if restricted_sinks:
+            existing_rs = merged_lanes.get(
+                "restricted_sinks", merged_lanes.get("restrictedSinks", [])
+            )
+            merged_lanes["restricted_sinks"] = [*existing_rs, *restricted_sinks]
+            merged_lanes.pop("restrictedSinks", None)
+        if deny_lane_roots:
+            existing_dr = merged_lanes.get(
+                "denied_lane_roots", merged_lanes.get("deniedLaneRoots", [])
+            )
+            merged_lanes["denied_lane_roots"] = [*existing_dr, *deny_lane_roots]
+            merged_lanes.pop("deniedLaneRoots", None)
+        if deny_lanes:
+            existing_dl = merged_lanes.get(
+                "denied_lanes", merged_lanes.get("deniedLanes", [])
+            )
+            merged_lanes["denied_lanes"] = [*existing_dl, *deny_lanes]
+            merged_lanes.pop("deniedLanes", None)
+        if allow_lane_roots:
+            existing_ar = merged_lanes.get(
+                "allowed_lane_roots", merged_lanes.get("allowedLaneRoots", [])
+            )
+            merged_lanes["allowed_lane_roots"] = [*existing_ar, *allow_lane_roots]
+            merged_lanes.pop("allowedLaneRoots", None)
+        if allow_lanes:
+            existing_al = merged_lanes.get(
+                "allowed_lanes", merged_lanes.get("allowedLanes", [])
+            )
+            merged_lanes["allowed_lanes"] = [*existing_al, *allow_lanes]
+            merged_lanes.pop("allowedLanes", None)
+        if deny_remotes:
+            existing_drem = merged_lanes.get(
+                "denied_remotes", merged_lanes.get("deniedRemotes", [])
+            )
+            merged_lanes["denied_remotes"] = [*existing_drem, *deny_remotes]
+            merged_lanes.pop("deniedRemotes", None)
+        if allow_remotes:
+            existing_arem = merged_lanes.get(
+                "allowed_remotes", merged_lanes.get("allowedRemotes", [])
+            )
+            merged_lanes["allowed_remotes"] = [*existing_arem, *allow_remotes]
+            merged_lanes.pop("allowedRemotes", None)
+
     merged_options: dict[str, Any] = {
         "secrets": merged_secrets,
         "paths": merged_paths,
@@ -384,6 +564,8 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
         merged_options["egress"] = merged_egress
     if include_untrusted:
         merged_options["untrusted"] = merged_untrusted
+    if merged_lanes is not None:
+        merged_options["lanes"] = merged_lanes
     if top_level_exclude:
         merged_options["exclude_projects"] = top_level_exclude
 
@@ -391,6 +573,8 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
         help=False,
         options=merged_options,
         max_line_bytes=max_line_bytes,
+        audit_log_path=audit_log_path,
+        audit_hmac_key_env=audit_hmac_key_env,
         command=cmd_part[0],
         command_args=cmd_part[1:],
     )
@@ -509,9 +693,39 @@ def _run_wrap(argv: Sequence[str]) -> int:
         return 0
 
     assert parsed.options is not None
-    options = parsed.options
+    options = dict(parsed.options)
     max_line_bytes = parsed.max_line_bytes
-    engine = create_message_guard(options)
+
+    audit_sink: AuditLedgerSink | None = None
+    if parsed.audit_log_path is not None:
+        hmac_key = (
+            resolve_audit_hmac_key_from_env(parsed.audit_hmac_key_env)
+            if parsed.audit_hmac_key_env is not None
+            else None
+        )
+        audit_sink = AuditLedgerSink(
+            parsed.audit_log_path,
+            hmac_key=hmac_key,
+            policy=options,
+        )
+        prev_on_violation = options.get("on_violation", options.get("onViolation"))
+        sink_ref = audit_sink
+
+        def _on_violation_with_audit(ev: Any) -> None:
+            sink_ref.append(ev)
+            if callable(prev_on_violation):
+                prev_on_violation(ev)
+
+        options["on_violation"] = _on_violation_with_audit
+        options.pop("onViolation", None)
+
+    try:
+        engine = create_message_guard(options)
+    except Exception:
+        if audit_sink is not None:
+            audit_sink.close()
+        raise
+
     raw_secrets = options.get("secrets")
     secret_opts: dict[str, Any] | None = (
         None
@@ -519,12 +733,17 @@ def _run_wrap(argv: Sequence[str]) -> int:
         else {"mode": "redact", **(raw_secrets if isinstance(raw_secrets, dict) else {})}
     )
 
-    child = subprocess.Popen(
-        [parsed.command, *parsed.command_args],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=None,
-    )
+    try:
+        child = subprocess.Popen(
+            [parsed.command, *parsed.command_args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+        )
+    except Exception:
+        if audit_sink is not None:
+            audit_sink.close()
+        raise
     assert child.stdin is not None and child.stdout is not None
     child_stdin = child.stdin
     child_stdout = child.stdout
@@ -548,7 +767,19 @@ def _run_wrap(argv: Sequence[str]) -> int:
         except (BrokenPipeError, OSError, ValueError):
             pass
 
-    def emit_oversize_error() -> None:
+    def emit_oversize_error(direction: ViolationDirection) -> None:
+        if audit_sink is not None:
+            try:
+                audit_sink.append(
+                    {
+                        "ruleId": "max_line_bytes",
+                        "category": "size",
+                        "direction": direction,
+                        "action": "blocked",
+                    }
+                )
+            except Exception:
+                pass
         oversize_err = {
             "jsonrpc": "2.0",
             "id": None,
@@ -620,9 +851,27 @@ def _run_wrap(argv: Sequence[str]) -> int:
         try:
             payload = json.loads(line)
         except Exception:
-            out_line = (
-                redact_text(line, secret_opts).text if secret_opts is not None else line
-            )
+            if secret_opts is not None:
+                redacted_res = redact_text(line, secret_opts)
+                if audit_sink is not None and redacted_res.matches:
+                    seen_rules: set[str] = set()
+                    for m in redacted_res.matches:
+                        if m.rule_id not in seen_rules:
+                            seen_rules.add(m.rule_id)
+                            try:
+                                audit_sink.append(
+                                    {
+                                        "ruleId": m.rule_id,
+                                        "category": "secret",
+                                        "direction": "outbound",
+                                        "action": "redacted",
+                                    }
+                                )
+                            except Exception:
+                                pass
+                out_line = redacted_res.text
+            else:
+                out_line = line
             safe_write_stdout((out_line + "\n").encode("utf-8", errors="replace"))
             return
 
@@ -648,12 +897,12 @@ def _run_wrap(argv: Sequence[str]) -> int:
     inbound_splitter = _BoundedLineSplitter(
         handle_inbound_line,
         max_line_bytes=max_line_bytes,
-        on_oversize_line=emit_oversize_error,
+        on_oversize_line=lambda: emit_oversize_error("inbound"),
     )
     outbound_splitter = _BoundedLineSplitter(
         handle_outbound_line,
         max_line_bytes=max_line_bytes,
-        on_oversize_line=emit_oversize_error,
+        on_oversize_line=lambda: emit_oversize_error("outbound"),
     )
 
     stop_event = threading.Event()
@@ -818,6 +1067,8 @@ def _run_wrap(argv: Sequence[str]) -> int:
         for remaining_errs in remaining_batches:
             safe_write_stdout(_compact_json_line(remaining_errs))
     finally:
+        if audit_sink is not None:
+            audit_sink.close()
         for fd in (wake_r, wake_w):
             if fd is not None:
                 try:
@@ -938,6 +1189,273 @@ def _run_check(argv: Sequence[str]) -> int:
     return 1 if scan_res.matched else 0
 
 
+def _parse_payload_text(raw_text: str) -> Any:
+    trimmed = raw_text.strip()
+    if not trimmed:
+        return None
+    if trimmed.startswith("{") or trimmed.startswith("["):
+        try:
+            return json.loads(trimmed)
+        except Exception:
+            return raw_text
+    return raw_text
+
+
+def _run_check_lane(argv: Sequence[str]) -> int:
+    sink: str | None = None
+    paths: list[str] = []
+    cwd: str | None = None
+    repo_path: str | None = None
+    lane: str | None = None
+    policy_file_path: str | None = None
+    stack_config_path: str | None = None
+    restricted_sinks: list[str] = []
+    denied_lane_roots: list[str] = []
+    denied_lanes: list[str] = []
+    allowed_lane_roots: list[str] = []
+    allowed_lanes: list[str] = []
+    denied_remotes: list[str] = []
+    allowed_remotes: list[str] = []
+    inline_payload: str | None = None
+    payload_file: str | None = None
+    use_env = True
+    json_mode = False
+
+    i = 0
+    while i < len(argv):
+        raw_arg = argv[i]
+        flag, inline_val = _split_long_flag(raw_arg)
+
+        if flag == "--sink":
+            sink, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag == "--path":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            paths.append(val)
+        elif flag == "--cwd":
+            cwd, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag in ("--repo-path", "--repo"):
+            repo_path, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag == "--lane":
+            lane, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag == "--policy":
+            policy_file_path, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag in ("--stack-yaml", "--stack-config"):
+            stack_config_path, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag == "--restricted-sink":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            restricted_sinks.append(val)
+        elif flag in ("--deny-root", "--deny-lane-root"):
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            denied_lane_roots.append(val)
+        elif flag == "--deny-lane":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            denied_lanes.append(val)
+        elif flag in ("--allow-root", "--allow-lane-root"):
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            allowed_lane_roots.append(val)
+        elif flag == "--allow-lane":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            allowed_lanes.append(val)
+        elif flag == "--deny-remote":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            denied_remotes.append(val)
+        elif flag == "--allow-remote":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            allowed_remotes.append(val)
+        elif flag == "--payload":
+            inline_payload, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag == "--payload-file":
+            payload_file, i = _consume_option_value(argv, i, flag, inline_val)
+        elif flag == "--no-env":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            use_env = False
+        elif flag == "--json":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            json_mode = True
+        elif flag in ("-h", "--help"):
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            _print_help()
+            return 0
+        else:
+            raise ValueError(f"Unknown check-lane option: {raw_arg}")
+        i += 1
+
+    if inline_payload is not None and payload_file is not None:
+        raise ValueError("Options --payload and --payload-file are mutually exclusive.")
+
+    has_env_policy_file = use_env and bool(
+        os.environ.get("MCP_CORDON_LANE_POLICY_FILE", "").strip()
+    )
+    if (
+        (sink is None or not sink.strip())
+        and policy_file_path is None
+        and not has_env_policy_file
+    ):
+        raise ValueError("Missing required option --sink <name>.")
+
+    has_payload = False
+    payload: Any = None
+    if inline_payload is not None:
+        payload = _parse_payload_text(inline_payload)
+        has_payload = payload is not None
+    elif payload_file is not None:
+        if payload_file == "-":
+            raw_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        else:
+            with open(payload_file, encoding="utf-8") as fh:
+                raw_text = fh.read()
+        payload = _parse_payload_text(raw_text)
+        has_payload = payload is not None
+
+    input_dict: dict[str, Any] = {}
+    if sink is not None:
+        input_dict["sink"] = sink
+    if cwd is not None:
+        input_dict["cwd"] = cwd
+    if repo_path is not None:
+        input_dict["repo_path"] = repo_path
+    if lane is not None:
+        input_dict["lane"] = lane
+    if paths:
+        input_dict["paths"] = paths
+    if has_payload:
+        input_dict["payload"] = payload
+
+    policy_opts = LaneIsolationPolicyOptions(
+        sink=sink,
+        use_env=use_env,
+        policy_file_path=policy_file_path,
+        stack_config_path=stack_config_path,
+        restricted_sinks=tuple(restricted_sinks) if restricted_sinks else None,
+        denied_lane_roots=tuple(denied_lane_roots) if denied_lane_roots else None,
+        denied_lanes=tuple(denied_lanes) if denied_lanes else None,
+        allowed_lane_roots=tuple(allowed_lane_roots) if allowed_lane_roots else None,
+        allowed_lanes=tuple(allowed_lanes) if allowed_lanes else None,
+        denied_remotes=tuple(denied_remotes) if denied_remotes else None,
+        allowed_remotes=tuple(allowed_remotes) if allowed_remotes else None,
+    )
+
+    result = check_lane_isolation(LaneCheckInput(**input_dict) if input_dict else LaneCheckInput(), policy_opts)
+
+    if json_mode:
+        sys.stdout.write(json.dumps(result.to_dict(), indent=2) + "\n")
+        sys.stdout.flush()
+    elif result.allowed:
+        lane_suffix = f" (lane: {result.resolved_lane})" if result.resolved_lane else ""
+        restriction_note = "" if result.restricted_sink else " [non-restricted sink]"
+        sys.stdout.write(
+            f"ALLOW: sink={result.sink}{lane_suffix}{restriction_note}\n"
+        )
+        sys.stdout.flush()
+    else:
+        path_suffix = (
+            f" (matchedPath: {result.matched_path})" if result.matched_path else ""
+        )
+        sys.stderr.write(
+            f"DENY [{result.code or 'LANE_ISOLATION_DENIED'}]: sink={result.sink} - {result.reason or 'Policy denied'}{path_suffix}\n"
+        )
+        sys.stderr.flush()
+
+    return 0 if result.allowed else MCP_CORDON_LANE_DENIED_EXIT_CODE
+
+
+def _run_verify_audit(argv: Sequence[str]) -> int:
+    hmac_key_env: str | None = None
+    allow_empty = False
+    json_mode = False
+    target_file: str | None = None
+    positional_only = False
+
+    i = 0
+    while i < len(argv):
+        raw_arg = argv[i]
+        if positional_only:
+            if target_file is not None:
+                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+            target_file = raw_arg
+            i += 1
+            continue
+
+        if raw_arg == "--":
+            positional_only = True
+            i += 1
+            continue
+
+        flag, inline_val = _split_long_flag(raw_arg)
+        if flag == "--hmac-key-env":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            if not val.strip():
+                raise ValueError(
+                    "Invalid --hmac-key-env: environment variable name must not be empty."
+                )
+            hmac_key_env = val.strip()
+        elif flag == "--allow-empty":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            allow_empty = True
+        elif flag == "--json":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            json_mode = True
+        elif flag in ("-h", "--help"):
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            _print_help()
+            return 0
+        else:
+            if raw_arg.startswith("-"):
+                raise ValueError(f"Unknown verify-audit option: {raw_arg}")
+            if target_file is not None:
+                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+            target_file = raw_arg
+        i += 1
+
+    if not target_file or not target_file.strip():
+        raise ValueError(
+            "Missing required <ledger.jsonl> path. Usage: mcp-cordon verify-audit [--hmac-key-env <ENV_VAR>] [--json] <ledger.jsonl>"
+        )
+
+    hmac_key = (
+        resolve_audit_hmac_key_from_env(hmac_key_env)
+        if hmac_key_env is not None
+        else None
+    )
+    verify_res = verify_audit_ledger(
+        target_file,
+        hmac_key=hmac_key,
+        allow_empty=allow_empty,
+    )
+
+    if json_mode:
+        sys.stdout.write(json.dumps(verify_res.to_dict(), indent=2) + "\n")
+        sys.stdout.flush()
+    elif verify_res.valid:
+        hmac_suffix = ", hmac=verified" if verify_res.hmac_verified else ""
+        sys.stdout.write(
+            f"OK: audit ledger intact ({verify_res.record_count} record(s), headHash={verify_res.head_hash or 'none'}{hmac_suffix}).\n"
+        )
+        sys.stdout.flush()
+    else:
+        loc_suffix = (
+            f" (line {verify_res.failed_at_line})"
+            if verify_res.failed_at_line is not None
+            else ""
+        )
+        sys.stderr.write(
+            f"INVALID [{verify_res.code or 'TAMPERED'}]{loc_suffix}: {verify_res.reason or 'Audit ledger verification failed.'}\n"
+        )
+        sys.stderr.flush()
+
+    return (
+        AUDIT_VERIFY_OK_EXIT_CODE
+        if verify_res.valid
+        else AUDIT_VERIFY_FAILED_EXIT_CODE
+    )
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     """Programmatic entry point returning an integer exit code (raises on invalid args)."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -958,6 +1476,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
     if cmd == "check":
         return _run_check(rest)
+
+    if cmd == "check-lane":
+        return _run_check_lane(rest)
+
+    if cmd == "verify-audit":
+        return _run_verify_audit(rest)
 
     raise ValueError(
         f'Unknown command "{cmd}". Run "mcp-cordon --help" for usage.'

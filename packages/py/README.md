@@ -141,6 +141,49 @@ envelope = wrap_untrusted_content(
 # envelope.trust == "untrusted", envelope.instructions_allowed is False
 ```
 
+### 6. Fail-Closed Repo-Lane Isolation & Tamper-Evident Audit Ledger
+
+```python
+from mcp_cordon import (
+    AuditLedgerSink,
+    check_lane_isolation,
+    create_lane_guard,
+    verify_audit_ledger,
+)
+
+decision = check_lane_isolation(
+    {"sink": "restricted-sink", "cwd": "/workspace/work/secret-app"},
+    {
+        "restricted_sinks": ["restricted-sink"],
+        "denied_lane_roots": ["/workspace/work"],
+        "stack_config_path": "/etc/mcp-cordon/stack.yaml",
+    },
+)
+# decision.allowed is False, decision.code == "LANE_ISOLATION_DENIED"
+
+with AuditLedgerSink("./cordon-audit.jsonl", hmac_key=hmac_key) as audit_sink:
+    audit_sink.append(
+        {
+            "ruleId": "LANE_ISOLATION_DENIED",
+            "category": "lane",
+            "direction": "inbound",
+            "action": "blocked",
+            "toolName": "dispatch_sink",
+        }
+    )
+
+report = verify_audit_ledger("./cordon-audit.jsonl", hmac_key=hmac_key)
+# report.valid is True, report.hmac_verified is True
+```
+
+CLI parity (`check-lane` exits `3` on lane violation; `verify-audit` exits `0` intact, `1` tampered/truncated/bad-HMAC, `2` usage/IO error):
+
+```bash
+mcp-cordon check-lane --sink restricted-sink --cwd /workspace/personal/app --policy ./lane-policy.json --json
+mcp-cordon wrap --audit-log ./audit.jsonl --audit-hmac-key-env AUDIT_KEY -- python my_mcp_server.py
+mcp-cordon verify-audit --hmac-key-env AUDIT_KEY --json ./audit.jsonl
+```
+
 ## License
 
 MIT
