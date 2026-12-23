@@ -5,6 +5,7 @@ Strictly zero runtime dependencies and zero network I/O.
 
 from __future__ import annotations
 
+import collections.abc
 import dataclasses
 import math
 import re
@@ -2056,24 +2057,160 @@ _URL_LIKE_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_URL_KEY_SUFFIX_RE = re.compile(
-    r"(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$",
+_URL_KEY_SEP_SUFFIX_RE = re.compile(
+    r"(?:^|[_-])(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$",
     re.IGNORECASE,
 )
 
-_URL_WS_CONTROL_STRIP_RE = re.compile(r"[\x00-\x20]+")
-_HTTP_URL_PREFIX_RE = re.compile(r"\Ahttps?://", re.IGNORECASE)
+_URL_KEY_CAMEL_SUFFIX_RE = re.compile(
+    r"[a-z0-9](?:Url|Urls|Uri|Uris|Endpoint|Endpoints|Webhook|Webhooks|Callback|Callbacks)$"
+)
+
+_NETWORK_URL_STRIP_RE = re.compile(r"[\x00-\x20\x7f\ufeff\s]+")
+_NETWORK_URL_SCHEME_RE = re.compile(
+    r"\A(?:https?:(?:[/\\]+|[^\s/\\])|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh)://)",
+    re.IGNORECASE,
+)
+
+_SKIP_URL_OBJECT_TYPES = (
+    type,
+    types.ModuleType,
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+)
+
+
+def _get_url_instance_dict(node: Any) -> dict[str, Any] | None:
+    try:
+        d = object.__getattribute__(node, "__dict__")
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _safe_get_url_model_dump(node: Any) -> Any:
+    if callable(getattr(type(node), "model_dump", None)):
+        try:
+            return getattr(node, "model_dump")
+        except Exception:
+            return None
+    d = _get_url_instance_dict(node)
+    if d is not None:
+        fn = d.get("model_dump")
+        if callable(fn):
+            return fn
+    return None
+
+
+def _iter_url_object_attributes(node: Any) -> list[tuple[str, Any]]:
+    """Collect inspectable attributes from dataclasses, __slots__ (incl. mangled), @property, and Pydantic models."""
+    attrs: list[tuple[str, Any]] = []
+    seen_names: set[str] = set()
+
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            seen_names.add(f.name)
+            try:
+                attrs.append((f.name, getattr(node, f.name)))
+            except Exception:
+                continue
+
+    node_dict = _get_url_instance_dict(node)
+    if node_dict is not None:
+        for k, v in node_dict.items():
+            if not isinstance(k, str):
+                continue
+            if k.startswith("__") and k.endswith("__"):
+                continue
+            if k in seen_names:
+                continue
+            seen_names.add(k)
+            attrs.append((k, v))
+
+    for cls in type(node).__mro__:
+        raw_slots = cls.__dict__.get("__slots__", ())
+        slot_names: Sequence[str] = (
+            (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+        )
+        for slot in slot_names:
+            if not isinstance(slot, str) or slot in (
+                "__dict__",
+                "__weakref__",
+                "__pydantic_fields_set__",
+            ):
+                continue
+            if slot.startswith("__") and not slot.endswith("__"):
+                cls_name = cls.__name__.lstrip("_")
+                slot = f"_{cls_name}{slot}" if cls_name else slot
+            if slot in seen_names:
+                continue
+            seen_names.add(slot)
+            try:
+                attrs.append((slot, getattr(node, slot)))
+            except Exception:
+                continue
+
+        for name, desc in cls.__dict__.items():
+            if name.startswith("_") or name in seen_names:
+                continue
+            if isinstance(desc, property):
+                seen_names.add(name)
+                try:
+                    attrs.append((name, getattr(node, name)))
+                except Exception:
+                    continue
+
+    model_fields = getattr(type(node), "model_fields", None)
+    if isinstance(model_fields, Mapping):
+        for name in model_fields:
+            if not isinstance(name, str) or name in seen_names:
+                continue
+            seen_names.add(name)
+            try:
+                attrs.append((name, getattr(node, name)))
+            except Exception:
+                continue
+
+    model_dump_fn = _safe_get_url_model_dump(node)
+    if callable(model_dump_fn):
+        try:
+            dumped = model_dump_fn()
+        except Exception:
+            dumped = None
+        if isinstance(dumped, Mapping):
+            for k, v in dumped.items():
+                k_str = str(k)
+                if k_str in seen_names:
+                    continue
+                seen_names.add(k_str)
+                attrs.append((k_str, v))
+
+    return attrs
 
 
 def is_url_like_key(key: str) -> bool:
-    """Return True when an argument key denotes a URL/URI/endpoint/webhook/callback field."""
-    return key.lower() in _URL_LIKE_KEYS or _URL_KEY_SUFFIX_RE.search(key) is not None
+    """Return True when an argument key denotes a URL/URI/endpoint/webhook/callback field.
+
+    Requires an exact match, a `_`/`-` separator boundary, or a camelCase boundary to avoid
+    false positives on ordinary words like `curl`, `tauri`, or `missouri`.
+    """
+    return (
+        key.lower() in _URL_LIKE_KEYS
+        or _URL_KEY_SEP_SUFFIX_RE.search(key) is not None
+        or _URL_KEY_CAMEL_SUFFIX_RE.search(key) is not None
+    )
 
 
 def is_http_url_string(value: str) -> bool:
-    """Return True when a string value is an http:// or https:// URL (even with obfuscated whitespace/controls)."""
-    stripped = _URL_WS_CONTROL_STRIP_RE.sub("", value)
-    return _HTTP_URL_PREFIX_RE.match(stripped) is not None
+    """Return True when a string value is an HTTP(S) URL (including WHATWG slash/backslash/
+    schemeless-slash smuggling and obfuscated ASCII/Unicode whitespace or control prefixes)
+    or a dangerous non-file hierarchical network scheme (`ftp://`, `gopher://`, `dict://`,
+    `ldap://`, `ws://`, `wss://`, `telnet://`, `ssh://`, etc.).
+    """
+    stripped = _NETWORK_URL_STRIP_RE.sub("", value)
+    return _NETWORK_URL_SCHEME_RE.match(stripped) is not None
 
 
 def inspect_value_urls(
@@ -2084,12 +2221,17 @@ def inspect_value_urls(
     """Recursively inspect a value for outbound URL policy violations.
 
     Validates strings under URL-like keys (`url`, `urls`, `uri`, `uris`, `endpoint`,
-    `webhook`, `callback`, `targetUrl`, `*Url`, `*Uri`) as well as any `http(s)://`
-    string value under any key. Fails closed if recursion depth exceeds `max_depth`.
+    `webhook`, `callback`, `targetUrl`, `*Url`, `*Uri`) as well as any `http(s)://` /
+    network-scheme string value under any key. Supports mappings, sequences, NamedTuples,
+    dataclasses, `__slots__` (incl. mangled slots), `@property`, and Pydantic v2 models.
+    Maintains separate visited sets for plain vs URL-key contexts to prevent container-aliasing
+    bypasses. Fails closed if recursion depth exceeds `max_depth`.
     """
     eff_policy = _coerce_outbound_url_policy(policy)
     findings: list[UrlViolationFinding] = []
-    seen: set[int] = set()
+    seen_plain: set[int] = set()
+    seen_under_url_key: set[int] = set()
+    keepalive: list[Any] = []
 
     def _inspect_str(text: str, field_path: str) -> None:
         res = check_outbound_url(text, eff_policy)
@@ -2108,20 +2250,36 @@ def inspect_value_urls(
                 _inspect_str(node, field_path)
             return
 
-        if node is None or isinstance(node, (bool, int, float, bytes, bytearray)):
+        if node is None or isinstance(
+            node, (bool, int, float, complex, bytes, bytearray, memoryview)
+        ):
             return
 
-        if isinstance(
-            node,
-            (
-                type,
-                types.ModuleType,
-                types.FunctionType,
-                types.MethodType,
-                types.BuiltinFunctionType,
-                types.BuiltinMethodType,
-            ),
-        ):
+        if isinstance(node, _SKIP_URL_OBJECT_TYPES):
+            return
+
+        is_mapping = isinstance(node, collections.abc.Mapping)
+        is_seq = isinstance(
+            node, (list, tuple, set, frozenset, collections.abc.Sequence)
+        )
+        is_custom_obj = (
+            not is_mapping
+            and not is_seq
+            and (
+                (dataclasses.is_dataclass(node) and not isinstance(node, type))
+                or _get_url_instance_dict(node) is not None
+                or _safe_get_url_model_dump(node) is not None
+                or any(
+                    "__slots__" in cls.__dict__
+                    or any(
+                        isinstance(v, property) and not k.startswith("_")
+                        for k, v in cls.__dict__.items()
+                    )
+                    for cls in type(node).__mro__
+                )
+            )
+        )
+        if not (is_mapping or is_seq or is_custom_obj):
             return
 
         if depth > max_depth:
@@ -2135,11 +2293,34 @@ def inspect_value_urls(
             return
 
         obj_id = id(node)
-        if obj_id in seen:
+        active_seen = seen_under_url_key if under_url_key else seen_plain
+        if obj_id in active_seen:
             return
-        seen.add(obj_id)
+        active_seen.add(obj_id)
+        keepalive.append(node)
 
-        if isinstance(node, Mapping):
+        if is_seq:
+            nt_fields = (
+                getattr(type(node), "_fields", None)
+                if isinstance(node, tuple)
+                else None
+            )
+            if (
+                isinstance(nt_fields, tuple)
+                and len(nt_fields) == len(node)
+                and all(isinstance(f, str) for f in nt_fields)
+            ):
+                for fname, item in zip(nt_fields, node):
+                    child_path = f"{field_path}.{fname}" if field_path else fname
+                    key_is_url = under_url_key or is_url_like_key(fname)
+                    _walk(item, child_path, key_is_url, depth + 1)
+                return
+            for idx, item in enumerate(node):
+                child_path = f"{field_path}[{idx}]" if field_path else f"[{idx}]"
+                _walk(item, child_path, under_url_key, depth + 1)
+            return
+
+        if is_mapping:
             for raw_k, val in node.items():
                 key = str(raw_k)
                 child_path = f"{field_path}.{key}" if field_path else key
@@ -2147,35 +2328,10 @@ def inspect_value_urls(
                 _walk(val, child_path, key_is_url, depth + 1)
             return
 
-        if isinstance(node, (list, tuple, set, frozenset)):
-            for idx, item in enumerate(node):
-                child_path = f"{field_path}[{idx}]" if field_path else f"[{idx}]"
-                _walk(item, child_path, under_url_key, depth + 1)
-            return
-
-        if dataclasses.is_dataclass(node) and not isinstance(node, type):
-            for f in dataclasses.fields(node):
-                child_path = f"{field_path}.{f.name}" if field_path else f.name
-                key_is_url = under_url_key or is_url_like_key(f.name)
-                try:
-                    val = getattr(node, f.name)
-                except Exception:
-                    continue
-                _walk(val, child_path, key_is_url, depth + 1)
-            return
-
-        try:
-            raw_dict = object.__getattribute__(node, "__dict__")
-        except Exception:
-            raw_dict = None
-        if isinstance(raw_dict, dict):
-            for key, val in raw_dict.items():
-                if isinstance(key, str) and not (
-                    key.startswith("__") and key.endswith("__")
-                ):
-                    child_path = f"{field_path}.{key}" if field_path else key
-                    key_is_url = under_url_key or is_url_like_key(key)
-                    _walk(val, child_path, key_is_url, depth + 1)
+        for attr_name, attr_val in _iter_url_object_attributes(node):
+            child_path = f"{field_path}.{attr_name}" if field_path else attr_name
+            key_is_url = under_url_key or is_url_like_key(attr_name)
+            _walk(attr_val, child_path, key_is_url, depth + 1)
 
     _walk(value, "", False, 0)
     return findings

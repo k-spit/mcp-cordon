@@ -129,6 +129,7 @@ class _PendingRequestInfo:
 
 _FILE_SCHEME_STRIP_RE = re.compile(r"[\x00-\x20]+")
 _FILE_SCHEME_PREFIX_RE = re.compile(r"\Afile:", re.IGNORECASE)
+_MISSING = object()
 
 
 def _is_file_uri(uri: str) -> bool:
@@ -299,7 +300,7 @@ class MessageGuardEngine:
 
         # 1. tools/call enforcement
         if method == "tools/call":
-            if isinstance(raw_tool_name, str):
+            if isinstance(raw_tool_name, str) and len(raw_tool_name) > 0:
                 tool_check = check_tool_policy(raw_tool_name, self._tools_policy)
                 if not tool_check.allowed:
                     rule_id = tool_check.rule_id or "tool_denied"
@@ -315,6 +316,20 @@ class MessageGuardEngine:
                     )
                     return self._block_inbound(message, rule_id)
             else:
+                if raw_tool_name == "":
+                    empty_check = check_tool_policy("", self._tools_policy)
+                    if not empty_check.allowed:
+                        rule_id = empty_check.rule_id or "tool_denied"
+                        emit_violation(
+                            self._options,
+                            rule_id=rule_id,
+                            category="tool",
+                            direction="inbound",
+                            action="blocked",
+                            method=method,
+                            match_count=1,
+                        )
+                        return self._block_inbound(message, rule_id)
                 has_allow = bool(
                     self._tools_policy
                     and self._tools_policy.allow
@@ -325,7 +340,7 @@ class MessageGuardEngine:
                     and self._tools_policy.deny
                     and len(self._tools_policy.deny) > 0
                 )
-                if has_allow or has_deny:
+                if has_allow or has_deny or self._has_tool_contracts:
                     rule_id = "tool_not_in_allowlist" if has_allow else "tool_invalid_name"
                     emit_violation(
                         self._options,
@@ -338,19 +353,25 @@ class MessageGuardEngine:
                     )
                     return self._block_inbound(message, rule_id)
 
-            args = params.get("arguments") if params is not None else None
+            raw_args = (
+                params.get("arguments", _MISSING)
+                if params is not None
+                else _MISSING
+            )
+            args = None if raw_args is _MISSING else raw_args
             tool_contract = (
                 resolve_tool_contract(tool_name, self._tools_policy)
                 if self._has_tool_contracts and tool_name is not None
                 else None
             )
 
-            # 1a. Per-tool contract allowed_arg_keys check (fail-closed)
+            # 1a. Per-tool contract allowed_arg_keys check (fail-closed; explicit null fails closed)
             if (
                 tool_contract is not None
                 and tool_contract.allowed_arg_keys is not None
+                and raw_args is not _MISSING
             ):
-                key_check = check_allowed_arg_keys(args, tool_contract.allowed_arg_keys)
+                key_check = check_allowed_arg_keys(raw_args, tool_contract.allowed_arg_keys)
                 if not key_check.allowed:
                     if key_check.unknown_keys:
                         for unknown_key in key_check.unknown_keys:
@@ -870,6 +891,7 @@ class MessageGuardEngine:
             )
 
             # 2a-untrusted. Opt-in outbound untrusted framing / injection scanning / block-high
+            active_boundary_tag: str | None = None
             if (
                 self._untrusted_options is not None
                 or (
@@ -888,6 +910,8 @@ class MessageGuardEngine:
                     )
                 )
                 if eff_untrusted is not None:
+                    if eff_untrusted.mode in ("frame", "block-high"):
+                        active_boundary_tag = eff_untrusted.boundary_tag
                     untrusted_res = apply_untrusted_output_policy(
                         current_result,
                         eff_untrusted,
@@ -919,7 +943,7 @@ class MessageGuardEngine:
                     elif untrusted_res.modified:
                         current_result = untrusted_res.payload
 
-            # 2b. Enforce max_response_bytes on non-exempt methods (contract overrides global)
+            # 2b. Enforce max_response_bytes on non-exempt methods (contract overrides global; preserves intact envelopes)
             max_bytes = (
                 outbound_contract.max_response_bytes
                 if outbound_contract is not None
@@ -949,7 +973,12 @@ class MessageGuardEngine:
                         else "truncate"
                     )
                 )
-                size_res = enforce_response_size(current_result, max_bytes, on_oversize)
+                size_res = enforce_response_size(
+                    current_result,
+                    max_bytes,
+                    on_oversize,
+                    preserve_boundary_tag=active_boundary_tag,
+                )
                 if size_res.exceeded:
                     if size_res.action == "blocked":
                         emit_violation(
@@ -1531,7 +1560,10 @@ def guard_tool(
                         )
 
             # 5b. Outbound opt-in untrusted framing / injection scanning / block-high
+            active_boundary_tag: str | None = None
             if untrusted_options is not None and result is not None:
+                if untrusted_options.mode in ("frame", "block-high"):
+                    active_boundary_tag = untrusted_options.boundary_tag
                 untrusted_res = apply_untrusted_output_policy(
                     result,
                     untrusted_options,
@@ -1544,12 +1576,12 @@ def guard_tool(
                 if untrusted_res.blocked:
                     return _handle_block(
                         untrusted_res.rule_id or "pi_high_risk_injection",
-                        "injection",
+                        untrusted_res.block_category or "injection",
                     )
                 if untrusted_res.modified:
                     result = untrusted_res.payload
 
-            # 6. Outbound max_response_bytes enforcement (contract overrides global)
+            # 6. Outbound max_response_bytes enforcement (contract overrides global; preserves intact envelopes)
             max_bytes = (
                 tool_contract.max_response_bytes
                 if tool_contract is not None
@@ -1571,7 +1603,12 @@ def guard_tool(
                         else "truncate"
                     )
                 )
-                size_res = enforce_response_size(result, max_bytes, on_oversize)
+                size_res = enforce_response_size(
+                    result,
+                    max_bytes,
+                    on_oversize,
+                    preserve_boundary_tag=active_boundary_tag,
+                )
                 if size_res.exceeded:
                     if size_res.action == "blocked":
                         emit_violation(

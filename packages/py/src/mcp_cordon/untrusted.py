@@ -46,9 +46,25 @@ UNTRUSTED_ENVELOPE_HEADER = (
 
 _VALID_BOUNDARY_TAG_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9_-]{0,63}\Z")
 _VALID_META_KEY_RE = re.compile(r"\A[a-zA-Z_][a-zA-Z0-9_-]{0,63}\Z")
+_VALID_META_ATTR_RE = re.compile(r"\Ameta_[a-zA-Z_][a-zA-Z0-9_-]{0,63}\Z")
+_VALID_ATTR_NAME_RE = re.compile(r"\A[a-zA-Z_][a-zA-Z0-9_-]{0,68}\Z")
 _ATTR_CONTROL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]")
-_TRUST_UNTRUSTED_ATTR_RE = re.compile(r'\btrust="untrusted"')
-_INJECTION_RISK_ATTR_RE = re.compile(r'\binjection_risk="(none|low|medium|high)"')
+_OPEN_TAG_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_VALID_SOURCE_KINDS: frozenset[str] = frozenset(
+    {
+        "web",
+        "pdf",
+        "code",
+        "ocr",
+        "email",
+        "mcp_tool",
+        "file",
+        "api",
+        "database",
+        "other",
+    }
+)
+_VALID_RISK_LEVELS: frozenset[str] = frozenset({"none", "low", "medium", "high"})
 
 
 @dataclass(frozen=True)
@@ -56,6 +72,7 @@ class WrappedUntrustedExtraction:
     wrapped: bool
     body: str | None = None
     declared_risk: InjectionRiskLevel | None = None
+    open_tag_line: str | None = None
 
 
 @dataclass(frozen=True)
@@ -454,11 +471,90 @@ def escape_boundary_delimiters(
     return tag_re.sub(_repl, content), escaped
 
 
+def has_invisible_characters(text: str) -> bool:
+    """Return True if `text` contains any bidi-override, zero-width, or Unicode tag characters."""
+    for ch in text:
+        cp = ord(ch)
+        if _is_bidi_control(cp) or _is_zero_width(cp) or _is_unicode_tag(cp):
+            return True
+    return False
+
+
+def _parse_canonical_open_tag_attrs(attrs_str: str) -> dict[str, str] | None:
+    if (
+        not attrs_str
+        or _OPEN_TAG_CONTROL_RE.search(attrs_str) is not None
+        or has_invisible_characters(attrs_str)
+    ):
+        return None
+    attrs: dict[str, str] = {}
+    pos = 0
+    length = len(attrs_str)
+
+    while pos < length:
+        if pos > 0:
+            if attrs_str[pos] != " ":
+                return None
+            pos += 1
+            if pos >= length:
+                return None
+
+        eq_idx = attrs_str.find('="', pos)
+        if eq_idx == -1:
+            return None
+        name = attrs_str[pos:eq_idx]
+        if _VALID_ATTR_NAME_RE.match(name) is None or name in attrs:
+            return None
+
+        val_start = eq_idx + 2
+        val_end = attrs_str.find('"', val_start)
+        if val_end == -1:
+            return None
+        val = attrs_str[val_start:val_end]
+        if "<" in val or ">" in val:
+            return None
+
+        is_known = (
+            name
+            in (
+                "trust",
+                "source_kind",
+                "origin",
+                "retrieved_at",
+                "injection_risk",
+                "content_type",
+            )
+            or _VALID_META_ATTR_RE.match(name) is not None
+        )
+        if not is_known:
+            return None
+
+        attrs[name] = val
+        pos = val_end + 1
+
+    if attrs.get("trust") != "untrusted":
+        return None
+    if attrs.get("source_kind") not in _VALID_SOURCE_KINDS:
+        return None
+    if not attrs.get("origin"):
+        return None
+    if not attrs.get("retrieved_at"):
+        return None
+    if attrs.get("injection_risk") not in _VALID_RISK_LEVELS:
+        return None
+
+    return attrs
+
+
 def extract_wrapped_untrusted_body(
-    content: str, boundary_tag: str = "untrusted_data"
+    content: str,
+    boundary_tag: str = "untrusted_data",
+    injection_options: PromptInjectionScanOptions | Mapping[str, Any] | None = None,
 ) -> WrappedUntrustedExtraction:
     """Detect whether `content` is already legitimately wrapped by `wrap_untrusted_content`
-    with `boundary_tag` and contains zero unescaped inner boundary delimiters.
+    with `boundary_tag`, strictly validating canonical opening-tag attribute grammar, rejecting
+    control/invisible/prompt-injection payloads in the opening tag, and rejecting unescaped
+    inner boundary delimiters.
     """
     if not _VALID_BOUNDARY_TAG_RE.match(boundary_tag):
         return WrappedUntrustedExtraction(wrapped=False)
@@ -475,10 +571,18 @@ def extract_wrapped_untrusted_body(
     open_tag_line = content[len(UNTRUSTED_ENVELOPE_HEADER) + 1 : open_line_end]
     if not open_tag_line.endswith(">"):
         return WrappedUntrustedExtraction(wrapped=False)
-    inner_tag = open_tag_line[1:-1]
-    if "<" in inner_tag or ">" in inner_tag:
+    if (
+        _OPEN_TAG_CONTROL_RE.search(open_tag_line) is not None
+        or has_invisible_characters(open_tag_line)
+    ):
         return WrappedUntrustedExtraction(wrapped=False)
-    if _TRUST_UNTRUSTED_ATTR_RE.search(inner_tag) is None:
+
+    attrs_str = open_tag_line[len(boundary_tag) + 2 : -1]
+    parsed_attrs = _parse_canonical_open_tag_attrs(attrs_str)
+    if parsed_attrs is None:
+        return WrappedUntrustedExtraction(wrapped=False)
+
+    if scan_prompt_injection(open_tag_line, injection_options).flagged:
         return WrappedUntrustedExtraction(wrapped=False)
 
     body_start = open_line_end + 1
@@ -492,12 +596,12 @@ def extract_wrapped_untrusted_body(
     if escaped:
         return WrappedUntrustedExtraction(wrapped=False)
 
-    risk_match = _INJECTION_RISK_ATTR_RE.search(inner_tag)
-    declared_risk: InjectionRiskLevel | None = (
-        risk_match.group(1) if risk_match is not None else None  # type: ignore[assignment]
-    )
+    declared_risk: InjectionRiskLevel = parsed_attrs["injection_risk"]  # type: ignore[assignment]
     return WrappedUntrustedExtraction(
-        wrapped=True, body=body, declared_risk=declared_risk
+        wrapped=True,
+        body=body,
+        declared_risk=declared_risk,
+        open_tag_line=open_tag_line,
     )
 
 

@@ -2274,30 +2274,46 @@ const URL_LIKE_KEYS = new Set([
   'target_uri',
 ]);
 
-const URL_KEY_SUFFIX_RE =
-  /(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$/i;
+const URL_KEY_SEP_SUFFIX_RE =
+  /(?:^|[_-])(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$/i;
+
+const URL_KEY_CAMEL_SUFFIX_RE =
+  /[a-z0-9](?:Url|Urls|Uri|Uris|Endpoint|Endpoints|Webhook|Webhooks|Callback|Callbacks)$/;
+
+const NETWORK_URL_STRIP_RE = /[\x00-\x20\x7f\ufeff\s]+/g;
+const NETWORK_URL_SCHEME_RE =
+  /^(?:https?:(?:[/\\]+|[^\s/\\])|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh):\/\/)/i;
 
 /**
  * Returns `true` when an argument key name denotes a URL/URI/endpoint/webhook/callback field.
+ * Requires an exact match, a `_`/`-` separator boundary, or a camelCase boundary to avoid
+ * false positives on ordinary words like `curl`, `tauri`, or `missouri`.
  */
 export function isUrlLikeKey(key: string): boolean {
-  return URL_LIKE_KEYS.has(key.toLowerCase()) || URL_KEY_SUFFIX_RE.test(key);
+  return (
+    URL_LIKE_KEYS.has(key.toLowerCase()) ||
+    URL_KEY_SEP_SUFFIX_RE.test(key) ||
+    URL_KEY_CAMEL_SUFFIX_RE.test(key)
+  );
 }
 
 /**
- * Returns `true` when a string value is an `http://` or `https://` URL (including obfuscated
- * leading/embedded ASCII whitespace or control characters).
+ * Returns `true` when a string value is an HTTP(S) URL (including WHATWG slash/backslash/
+ * schemeless-slash smuggling and obfuscated ASCII/Unicode whitespace or control prefixes)
+ * or a dangerous non-file hierarchical network scheme (`ftp://`, `gopher://`, `dict://`,
+ * `ldap://`, `ws://`, `wss://`, `telnet://`, `ssh://`, etc.).
  */
 export function isHttpUrlString(value: string): boolean {
-  const stripped = value.replace(/[\x00-\x20]+/g, '');
-  return /^https?:\/\//i.test(stripped);
+  const stripped = value.replace(NETWORK_URL_STRIP_RE, '');
+  return NETWORK_URL_SCHEME_RE.test(stripped);
 }
 
 /**
  * Recursively inspects a value (e.g. MCP tool or prompt arguments) for outbound URL violations.
  * Validates any string under a URL-like key (`url`, `urls`, `uri`, `uris`, `endpoint`, `webhook`,
- * `callback`, `targetUrl`, `*Url`, `*Uri`) as well as any `http(s)://` string value under any key.
- * Fails closed if recursion depth exceeds `maxDepth`.
+ * `callback`, `targetUrl`, `*Url`, `*Uri`) as well as any `http(s)://` / network-scheme string
+ * value under any key. Maintains separate visited sets for plain vs URL-key contexts to prevent
+ * shared-reference aliasing bypasses. Fails closed if recursion depth exceeds `maxDepth`.
  */
 export function inspectValueUrls(
   value: unknown,
@@ -2305,7 +2321,8 @@ export function inspectValueUrls(
   maxDepth: number = DEFAULT_MAX_URL_INSPECT_DEPTH
 ): UrlViolationFinding[] {
   const findings: UrlViolationFinding[] = [];
-  const seen = new WeakSet<object>();
+  const seenPlain = new WeakSet<object>();
+  const seenUnderUrlKey = new WeakSet<object>();
 
   function inspectCandidateString(str: string, fieldPath: string): void {
     const res = checkOutboundUrl(str, policy);
@@ -2344,10 +2361,11 @@ export function inspectValueUrls(
       return;
     }
 
-    if (seen.has(node)) {
+    const activeSeen = underUrlKey ? seenUnderUrlKey : seenPlain;
+    if (activeSeen.has(node)) {
       return;
     }
-    seen.add(node);
+    activeSeen.add(node);
 
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i++) {

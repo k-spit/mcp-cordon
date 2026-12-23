@@ -76,12 +76,14 @@ mcp-cordon wrap \
   -- python my_mcp_server.py
 ```
 
+Note: `--block-host` and `--block-cidr` activate deny-by-default egress policy and require `--allow-domain` (or `egress.allowedDomains` in `--config`) to allow any outbound URL; `--trusted-tool` applies when `--frame-untrusted`, `--block-high-injection`, or config `untrusted` is active.
+
 ### Per-Tool Capability Contracts (`tools.contracts`)
 
 `GuardOptions` also supports opt-in `egress` (`OutboundUrlPolicy | False`), opt-in `untrusted` (`UntrustedGuardOptions | False`), and per-tool capability contracts under `tools.contracts` (keyed by exact tool name or glob pattern):
 
-- **Precedence**: `tools.deny` > `tools.allow` > `tools.contracts`. Within `tools.contracts`, exact tool-name matches override glob patterns (globs are ranked by literal character count, fewer wildcards, pattern length, then lexicographical order, merging least-specific to most-specific). Contract fields (`paths`, `egress`, `untrusted_output`, `max_response_bytes`, `on_oversize`) override global `GuardOptions` defaults (`untrusted_output` also overrides global `untrusted.trusted_tools`).
-- **Fail-closed `allowed_arg_keys`**: When declared on a matched contract (including `()`), any unknown top-level argument key or non-mapping argument payload is rejected before execution with `rule_id="unknown_arg_key"` and JSON-RPC `-32001`.
+- **Precedence**: `tools.deny` > `tools.allow` > `tools.contracts`. Within `tools.contracts`, exact tool-name matches override glob patterns (globs are ranked by literal character count, fewer wildcards, then lexicographically earlier Unicode code point, merging least-specific to most-specific). Contract fields (`paths`, `egress`, `untrusted_output`, `max_response_bytes`, `on_oversize`) override global `GuardOptions` defaults without loosening global `deny_globs`, `exclude_projects` (even when `paths=False`), `use_default_deny_globs=True`, `blocked_hosts`, `blocked_cidrs`, or `allow_private_networks=False`. Passing a dict mapping for `untrusted_output` inherits unspecified fields from global `untrusted`, whereas a typed `UntrustedGuardOptions` dataclass specifies all fields explicitly.
+- **Fail-closed `allowed_arg_keys`**: When declared on a matched contract (including `()`), any unknown top-level argument key or non-mapping argument payload (including explicit `None`/`null`) is rejected before execution with `rule_id="unknown_arg_key"` and JSON-RPC `-32001`.
 
 ### 4. Scan or Redact Files & Stdin via CLI
 

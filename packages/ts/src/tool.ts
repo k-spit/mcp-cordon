@@ -71,6 +71,9 @@ function emitSecretFindings(
   action: 'blocked' | 'redacted' | 'audited',
   toolName: string
 ): void {
+  if (!options?.onViolation) {
+    return;
+  }
   for (const finding of findings) {
     const countsByRule = new Map<string, number>();
     for (const m of finding.matches) {
@@ -178,14 +181,32 @@ export function guardTool<TArgs extends unknown[], TResult>(
     const forwardArgs = [...callArgs] as TArgs;
     // For 0-schema McpServer.tool(name, desc, (extra) => ...), callArgs[0] is RequestHandlerExtra
     // (carrying AbortSignal, sendNotification, sendRequest), not user arguments — avoid cloning/mutating it.
+    const nonExtraArgs = callArgs.filter(
+      (arg) => arg !== undefined && !isRequestHandlerExtra(arg)
+    );
     const isZeroSchemaExtra =
       callArgs.length === 1 && isRequestHandlerExtra(callArgs[0]);
     const hasToolInput =
       callArgs.length > 0 && callArgs[0] !== undefined && !isZeroSchemaExtra;
 
-    // 1a. Per-tool contract allowedArgKeys check (fail closed on unknown keys or non-object args)
-    if (toolContract?.allowedArgKeys !== undefined && hasToolInput) {
-      const keyCheck = checkAllowedArgKeys(callArgs[0], toolContract.allowedArgKeys);
+    // 1a. Per-tool contract allowedArgKeys check (fail closed on unknown keys, non-object args, or unexpected extra positional args)
+    if (toolContract?.allowedArgKeys !== undefined && nonExtraArgs.length > 0) {
+      if (nonExtraArgs.length > 1) {
+        emitViolation(options, {
+          ruleId: 'unknown_arg_key',
+          category: 'tool',
+          direction: 'inbound',
+          action: 'blocked',
+          method: 'tools/call',
+          toolName: name,
+          matchCount: 1,
+        });
+        return handleBlock('unknown_arg_key', 'tool');
+      }
+      const keyCheck = checkAllowedArgKeys(
+        nonExtraArgs[0],
+        toolContract.allowedArgKeys
+      );
       if (!keyCheck.allowed) {
         if (keyCheck.unknownKeys.length > 0) {
           for (const unknownKey of keyCheck.unknownKeys) {
@@ -285,47 +306,51 @@ export function guardTool<TArgs extends unknown[], TResult>(
       }
     }
 
-    // 2a. Inbound opt-in egress URL / SSRF checks on tool arguments
-    if (egressOptions && hasToolInput) {
-      const urlFindings = inspectValueUrls(callArgs[0], egressOptions);
-      if (urlFindings.length > 0) {
-        for (const f of urlFindings) {
-          emitViolation(options, {
-            ruleId: f.ruleId,
-            category: 'egress',
-            direction: 'inbound',
-            action: 'blocked',
-            method: 'tools/call',
-            toolName: name,
-            fieldPath: f.fieldPath || undefined,
-            matchCount: 1,
-          });
+    // 2a. Inbound opt-in egress URL / SSRF checks across all non-RequestHandlerExtra arguments
+    if (egressOptions && nonExtraArgs.length > 0) {
+      for (const arg of nonExtraArgs) {
+        const urlFindings = inspectValueUrls(arg, egressOptions);
+        if (urlFindings.length > 0) {
+          for (const f of urlFindings) {
+            emitViolation(options, {
+              ruleId: f.ruleId,
+              category: 'egress',
+              direction: 'inbound',
+              action: 'blocked',
+              method: 'tools/call',
+              toolName: name,
+              fieldPath: f.fieldPath || undefined,
+              matchCount: 1,
+            });
+          }
+          return handleBlock(urlFindings[0]!.ruleId, 'egress');
         }
-        return handleBlock(urlFindings[0]!.ruleId, 'egress');
       }
     }
 
-    // 2b. Inbound path & excluded project checks on tool arguments
-    if (pathPolicyActive && hasToolInput) {
-      const pathFindings = inspectValuePaths(callArgs[0], pathOptions);
-      if (pathFindings.length > 0) {
-        for (const f of pathFindings) {
-          emitViolation(options, {
-            ruleId: f.ruleId,
-            category: f.reason === 'excluded_project' ? 'project' : 'path',
-            direction: 'inbound',
-            action: 'blocked',
-            method: 'tools/call',
-            toolName: name,
-            fieldPath: f.fieldPath || undefined,
-            matchCount: 1,
-          });
+    // 2b. Inbound path & excluded project checks across all non-RequestHandlerExtra arguments
+    if (pathPolicyActive && nonExtraArgs.length > 0) {
+      for (const arg of nonExtraArgs) {
+        const pathFindings = inspectValuePaths(arg, pathOptions);
+        if (pathFindings.length > 0) {
+          for (const f of pathFindings) {
+            emitViolation(options, {
+              ruleId: f.ruleId,
+              category: f.reason === 'excluded_project' ? 'project' : 'path',
+              direction: 'inbound',
+              action: 'blocked',
+              method: 'tools/call',
+              toolName: name,
+              fieldPath: f.fieldPath || undefined,
+              matchCount: 1,
+            });
+          }
+          const first = pathFindings[0]!;
+          return handleBlock(
+            first.ruleId,
+            first.reason === 'excluded_project' ? 'project' : 'path'
+          );
         }
-        const first = pathFindings[0]!;
-        return handleBlock(
-          first.ruleId,
-          first.reason === 'excluded_project' ? 'project' : 'path'
-        );
       }
     }
 
@@ -393,7 +418,12 @@ export function guardTool<TArgs extends unknown[], TResult>(
     }
 
     // 5b. Outbound opt-in untrusted framing / injection scanning / block-high
+    let activeBoundaryTag: string | undefined;
     if (untrustedOptions && result !== undefined) {
+      const effectiveMode = untrustedOptions.mode ?? 'frame';
+      if (effectiveMode === 'frame' || effectiveMode === 'block-high') {
+        activeBoundaryTag = untrustedOptions.boundaryTag ?? 'untrusted_data';
+      }
       const untrustedRes = applyUntrustedOutputPolicy(
         result,
         untrustedOptions,
@@ -408,7 +438,7 @@ export function guardTool<TArgs extends unknown[], TResult>(
       if (untrustedRes.blocked) {
         return handleBlock(
           untrustedRes.ruleId ?? 'pi_high_risk_injection',
-          'injection'
+          untrustedRes.blockCategory ?? 'injection'
         );
       }
       if (untrustedRes.modified) {
@@ -416,13 +446,18 @@ export function guardTool<TArgs extends unknown[], TResult>(
       }
     }
 
-    // 6. Outbound maxResponseBytes enforcement (contract overrides global)
+    // 6. Outbound maxResponseBytes enforcement (contract overrides global; preserves intact envelopes)
     const maxBytes =
       toolContract?.maxResponseBytes ?? options?.tools?.maxResponseBytes;
     if (maxBytes !== undefined && maxBytes > 0 && result !== undefined) {
       const onOversize =
         toolContract?.onOversize ?? options?.tools?.onOversize ?? 'truncate';
-      const sizeRes = enforceResponseSize(result, maxBytes, onOversize);
+      const sizeRes = enforceResponseSize(
+        result,
+        maxBytes,
+        onOversize,
+        activeBoundaryTag
+      );
       if (sizeRes.exceeded) {
         if (sizeRes.action === 'blocked') {
           emitViolation(options, {

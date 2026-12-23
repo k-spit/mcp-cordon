@@ -95,7 +95,7 @@ npx mcp-cordon wrap \
   -- npx -y @modelcontextprotocol/server-filesystem "$PWD"
 ```
 
-Add `--block-high-injection` to block outbound tool/resource responses containing high-risk prompt injections with JSON-RPC `-32001` (while framing benign/lower-risk outputs).
+Add `--block-high-injection` to block outbound tool/resource responses containing high-risk prompt injections with JSON-RPC `-32001` (while framing benign/lower-risk outputs). Note that `--block-host` and `--block-cidr` activate deny-by-default egress policy and require `--allow-domain` (or `egress.allowedDomains` in `--config`) to permit any outbound URL; `--trusted-tool` applies when `--frame-untrusted`, `--block-high-injection`, or config `untrusted` is active.
 
 Scan or redact files / stdin in CI or local hooks:
 
@@ -319,17 +319,16 @@ interface GuardOptions {
 
 ### Per-Tool Capability Contracts (`tools.contracts`) Precedence
 
-`tools.contracts` lets you bind least-privilege boundaries per exact tool name or glob pattern (`*`, `?`). Evaluation follows strict, deterministic precedence:
+`tools.contracts` lets you bind least-privilege boundaries per exact tool name or glob pattern (`*`, `?`). Evaluation follows strict, deterministic, non-loosening precedence:
 
-1. **Tool allow/deny always runs first**: `tools.deny` > `tools.allow` > `tools.contracts`. A tool blocked by `tools.deny` or excluded by `tools.allow` is always rejected before any contract is consulted.
+1. **Tool allow/deny always runs first**: `tools.deny` > `tools.allow` > `tools.contracts`. A tool blocked by `tools.deny` or excluded by `tools.allow` is always rejected before any contract is consulted. Missing, empty, or non-string `params.name` fails closed with `tool_invalid_name` whenever `tools.contracts` is active.
 2. **Exact contract key wins over glob patterns**: Within `tools.contracts`, an exact tool-name entry (`fetch_doc`) has strictly higher precedence than any glob entry (`fetch_*`, `*`). Among multiple matching globs, specificity is ordered by:
    - More literal (non-wildcard) characters first,
    - Fewer wildcard characters (`*`, `?`) next,
-   - Longer pattern length next,
-   - Lexicographically earlier pattern as the final deterministic tie-breaker.
-   Matching contracts merge field-by-field from least-specific to most-specific so exact/narrower entries override broader globs (including explicit `false` to disable a field).
-3. **Contract fields override global `GuardOptions` defaults**: For the matched tool, contract `paths`, `egress`, `untrustedOutput`, `maxResponseBytes`, and `onOversize` override the corresponding global `GuardOptions` settings. Setting `untrustedOutput: true` or an object on a contract also overrides global `untrusted.trustedTools`.
-4. **Fail-closed `allowedArgKeys`**: Whenever `allowedArgKeys` is declared on the winning contract (including `[]`), any unknown top-level key in `params.arguments` (or non-object argument payload) is rejected before execution with `ruleId: 'unknown_arg_key'`, `category: 'tool'`, and JSON-RPC `-32001`.
+   - Lexicographically earlier pattern by Unicode code point as the final deterministic tie-breaker.
+   Matching contracts merge field-by-field from least-specific to most-specific without loosening deny rules (`denyGlobs`, `excludeProjects`, `useDefaultDenyGlobs`, `blockedHosts`, `blockedCidrs`, and `allowPrivateNetworks: false`).
+3. **Contract fields override global `GuardOptions` defaults (non-loosening for deny rules)**: For the matched tool, contract `paths`, `egress`, `untrustedOutput`, `maxResponseBytes`, and `onOversize` override global `GuardOptions` settings, while **never loosening** global `paths.denyGlobs`, `excludeProjects` (`paths.excludeProjects` + top-level `excludeProjects`, even when `contract.paths === false`), `useDefaultDenyGlobs: true`, `egress.blockedHosts`, `egress.blockedCidrs`, or `egress.allowPrivateNetworks: false`. Setting `untrustedOutput: true` or an object on a contract overrides global `untrusted.trustedTools` (unless the contract specifies its own `trustedTools`).
+4. **Fail-closed `allowedArgKeys`**: Whenever `allowedArgKeys` is declared on the winning contract (including `[]`), any unknown top-level key in `params.arguments` or non-object argument payload (including explicit `null`) is rejected before execution with `ruleId: 'unknown_arg_key'`, `category: 'tool'`, and JSON-RPC `-32001`.
 
 ### Blocked JSON-RPC Error Contract
 

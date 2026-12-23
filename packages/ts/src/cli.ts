@@ -49,12 +49,12 @@ Wrap options:
   --exclude-project <name>        Exclude exact project path segment (repeatable)
   --allow-tool <glob>             Allow tool name/glob (repeatable)
   --deny-tool <glob>              Deny tool name/glob (repeatable; overrides allow)
-  --allow-domain <domain>         Allow outbound URL domain/pattern (repeatable; enables egress policy)
-  --block-host <host>             Block outbound URL host/pattern (repeatable; enables egress policy)
-  --block-cidr <cidr>             Block outbound IPv4/IPv6 CIDR range (repeatable; enables egress policy)
+  --allow-domain <domain>         Allow outbound URL domain/pattern (repeatable; enables deny-by-default egress)
+  --block-host <host>             Block outbound URL host/pattern (repeatable; requires --allow-domain or config allowedDomains to permit URLs)
+  --block-cidr <cidr>             Block outbound IPv4/IPv6 CIDR range (repeatable; requires --allow-domain or config allowedDomains to permit URLs)
   --frame-untrusted               Wrap outbound tool/resource text in untrusted data envelopes
-  --trusted-tool <glob>           Exempt matching tool name/glob from untrusted framing (repeatable)
-  --block-high-injection          Block outbound responses with high-risk prompt injection (-32001)
+  --trusted-tool <glob>           Exempt matching tool name/glob when untrusted framing/blocking is enabled (repeatable)
+  --block-high-injection          Block outbound responses with high-risk prompt injection (-32001) and frame lower-risk output
   --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
   --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: ${DEFAULT_MAX_LINE_BYTES})
   --on-oversize <truncate|block>  Oversize response action (default: truncate)

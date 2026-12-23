@@ -132,6 +132,9 @@ function emitSecretFindings(
   action: 'blocked' | 'redacted' | 'audited',
   context: { method?: string; toolName?: string }
 ): void {
+  if (!options?.onViolation) {
+    return;
+  }
   for (const finding of findings) {
     // Group matches by ruleId per fieldPath so telemetry stays concise and zero-secret.
     const countsByRule = new Map<string, number>();
@@ -385,7 +388,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
 
     // 1. tools/call enforcement
     if (method === 'tools/call') {
-      if (rawToolName !== undefined) {
+      if (rawToolName !== undefined && rawToolName.length > 0) {
         const toolCheck = checkToolPolicy(rawToolName, options?.tools);
         if (!toolCheck.allowed) {
           const ruleId = toolCheck.ruleId ?? 'tool_denied';
@@ -401,10 +404,25 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
           return blockInbound(msg, ruleId);
         }
       } else {
+        if (rawToolName === '') {
+          const emptyCheck = checkToolPolicy('', options?.tools);
+          if (!emptyCheck.allowed) {
+            const ruleId = emptyCheck.ruleId ?? 'tool_denied';
+            emitViolation(options, {
+              ruleId,
+              category: 'tool',
+              direction: 'inbound',
+              action: 'blocked',
+              method,
+              matchCount: 1,
+            });
+            return blockInbound(msg, ruleId);
+          }
+        }
         const hasAllow = Boolean(options?.tools?.allow && options.tools.allow.length > 0);
         const hasDeny = Boolean(options?.tools?.deny && options.tools.deny.length > 0);
-        if (hasAllow || hasDeny) {
-          // Fail closed when tools.allow or tools.deny is configured and params.name is missing or non-string.
+        if (hasAllow || hasDeny || hasToolContracts) {
+          // Fail closed when tools.allow, tools.deny, or tools.contracts is configured and params.name is missing/empty/non-string.
           const ruleId = hasAllow ? 'tool_not_in_allowlist' : 'tool_invalid_name';
           emitViolation(options, {
             ruleId,
@@ -930,6 +948,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
           : undefined;
 
       // 2a-untrusted. Opt-in outbound untrusted content framing / prompt-injection scanning / block-high
+      let activeBoundaryTag: string | undefined;
       if (untrustedOptions || outboundContract?.untrustedOutput !== undefined) {
         const effectiveUntrusted =
           pending?.method === 'resources/read'
@@ -942,6 +961,10 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               );
 
         if (effectiveUntrusted) {
+          const effectiveMode = effectiveUntrusted.mode ?? 'frame';
+          if (effectiveMode === 'frame' || effectiveMode === 'block-high') {
+            activeBoundaryTag = effectiveUntrusted.boundaryTag ?? 'untrusted_data';
+          }
           const untrustedRes = applyUntrustedOutputPolicy(
             currentResult,
             effectiveUntrusted,
@@ -988,7 +1011,12 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       if (shouldCheckSize) {
         const onOversize =
           outboundContract?.onOversize ?? options?.tools?.onOversize ?? 'truncate';
-        const sizeRes = enforceResponseSize(currentResult, maxBytes, onOversize);
+        const sizeRes = enforceResponseSize(
+          currentResult,
+          maxBytes,
+          onOversize,
+          activeBoundaryTag
+        );
         if (sizeRes.exceeded) {
           if (sizeRes.action === 'blocked') {
             emitViolation(options, {

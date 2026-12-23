@@ -164,6 +164,7 @@ export {
   compilePromptInjectionRule,
   escapeBoundaryDelimiters,
   extractWrappedUntrustedBody,
+  hasInvisibleCharacters,
   loadBuiltinInjectionRulesSpec,
   scanPromptInjection,
   UNTRUSTED_ENVELOPE_HEADER,
