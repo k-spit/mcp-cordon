@@ -1443,5 +1443,14 @@ describe('Slice C1: Opt-in Egress, Outbound Untrusted Framing, and Per-Tool Cont
       expect(failClosedSize.exceeded).toBe(true);
       expect(failClosedSize.action).toBe('blocked');
     });
+
+    it('R3-B1: isHttpUrlString stays strictly linear-time (<50 ms) on 50 KB adversarial ReDoS payload', () => {
+      const adversarial = `http:${'a'.repeat(50_000)} b`;
+      const t0 = performance.now();
+      const matched = isHttpUrlString(adversarial);
+      const elapsedMs = performance.now() - t0;
+      expect(matched).toBe(false);
+      expect(elapsedMs).toBeLessThan(50);
+    });
   });
 });

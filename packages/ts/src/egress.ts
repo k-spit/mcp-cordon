@@ -2282,7 +2282,7 @@ const URL_KEY_CAMEL_SUFFIX_RE =
 
 const NETWORK_URL_CONTROL_STRIP_RE = /[\x00-\x1f\x7f\ufeff]+/g;
 const NETWORK_URL_SCHEME_RE =
-  /^(?:https?:[/\\]+|https?:[^\s/\\]+\S*$|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh):\/\/)/i;
+  /^(?:https?:[/\\]+|https?:[^\s/\\]\S*$|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh):\/\/)/i;
 
 /**
  * Returns `true` when an argument key name denotes a URL/URI/endpoint/webhook/callback field.

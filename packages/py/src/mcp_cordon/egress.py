@@ -2068,7 +2068,7 @@ _URL_KEY_CAMEL_SUFFIX_RE = re.compile(
 
 _NETWORK_URL_CONTROL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f\ufeff]+")
 _NETWORK_URL_SCHEME_RE = re.compile(
-    r"\A(?:https?:[/\\]+|https?:[^\s/\\]+\S*\Z|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh)://)",
+    r"\A(?:https?:[/\\]+|https?:[^\s/\\]\S*\Z|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh)://)",
     re.IGNORECASE,
 )
 

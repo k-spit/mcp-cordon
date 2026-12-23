@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import time
 from typing import NamedTuple
 
 import pytest
@@ -1343,5 +1344,15 @@ def test_c1_r2_blind_review_regressions_and_nits() -> None:
     )
     assert fail_closed.exceeded is True
     assert fail_closed.action == "blocked"
+
+
+def test_c1_r3_b1_is_http_url_string_50kb_redos_linear_time() -> None:
+    adversarial = "http:" + ("a" * 50_000) + " b"
+    t0 = time.perf_counter()
+    matched = is_http_url_string(adversarial)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert matched is False
+    assert elapsed_ms < 50.0
+
 
 
