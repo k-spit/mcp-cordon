@@ -2063,12 +2063,12 @@ _URL_KEY_SEP_SUFFIX_RE = re.compile(
 )
 
 _URL_KEY_CAMEL_SUFFIX_RE = re.compile(
-    r"[a-z0-9](?:Url|Urls|Uri|Uris|Endpoint|Endpoints|Webhook|Webhooks|Callback|Callbacks)$"
+    r"(?:[a-zA-Z0-9](?:Url|Urls|Uri|Uris|Endpoint|Endpoints|Webhook|Webhooks|Callback|Callbacks)|[a-z0-9](?:URL|URLs|URI|URIs))$"
 )
 
-_NETWORK_URL_STRIP_RE = re.compile(r"[\x00-\x20\x7f\ufeff\s]+")
+_NETWORK_URL_CONTROL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f\ufeff]+")
 _NETWORK_URL_SCHEME_RE = re.compile(
-    r"\A(?:https?:(?:[/\\]+|[^\s/\\])|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh)://)",
+    r"\A(?:https?:[/\\]+|https?:[^\s/\\]+\S*\Z|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh)://)",
     re.IGNORECASE,
 )
 
@@ -2205,12 +2205,13 @@ def is_url_like_key(key: str) -> bool:
 
 def is_http_url_string(value: str) -> bool:
     """Return True when a string value is an HTTP(S) URL (including WHATWG slash/backslash/
-    schemeless-slash smuggling and obfuscated ASCII/Unicode whitespace or control prefixes)
-    or a dangerous non-file hierarchical network scheme (`ftp://`, `gopher://`, `dict://`,
-    `ldap://`, `ws://`, `wss://`, `telnet://`, `ssh://`, etc.).
+    schemeless-slash smuggling and obfuscated control/whitespace prefixes) or a dangerous
+    non-file hierarchical network scheme (`ftp://`, `gopher://`, `dict://`, `ldap://`,
+    `ws://`, `wss://`, `telnet://`, `ssh://`, etc.), while preserving internal ASCII spaces
+    so benign prose like `"HTTP: 200 OK"` does not false-positive.
     """
-    stripped = _NETWORK_URL_STRIP_RE.sub("", value)
-    return _NETWORK_URL_SCHEME_RE.match(stripped) is not None
+    normalized = _NETWORK_URL_CONTROL_STRIP_RE.sub("", value).strip()
+    return _NETWORK_URL_SCHEME_RE.match(normalized) is not None
 
 
 def inspect_value_urls(

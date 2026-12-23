@@ -550,6 +550,8 @@ def extract_wrapped_untrusted_body(
     content: str,
     boundary_tag: str = "untrusted_data",
     injection_options: PromptInjectionScanOptions | Mapping[str, Any] | None = None,
+    *,
+    skip_open_tag_injection_scan: bool = False,
 ) -> WrappedUntrustedExtraction:
     """Detect whether `content` is already legitimately wrapped by `wrap_untrusted_content`
     with `boundary_tag`, strictly validating canonical opening-tag attribute grammar, rejecting
@@ -582,7 +584,10 @@ def extract_wrapped_untrusted_body(
     if parsed_attrs is None:
         return WrappedUntrustedExtraction(wrapped=False)
 
-    if scan_prompt_injection(open_tag_line, injection_options).flagged:
+    if (
+        not skip_open_tag_injection_scan
+        and scan_prompt_injection(open_tag_line, injection_options).flagged
+    ):
         return WrappedUntrustedExtraction(wrapped=False)
 
     body_start = open_line_end + 1

@@ -1106,7 +1106,7 @@ def apply_untrusted_output_policy(
             body_scan = scan_prompt_injection(body, injection_options)
             has_body_invisible = strip_invisible and has_invisible_characters(body)
             has_body_secret = (
-                redact_secrets and scan_text(body, secret_options).matched
+                redact_secrets and scan_text(text, secret_options).matched
             )
             risk_downgraded = _risk_level_rank(body_scan.risk_level) > _risk_level_rank(
                 extracted.declared_risk
@@ -1263,61 +1263,112 @@ def apply_untrusted_output_policy(
         origin: str,
         field_path: str,
         item_source_kind: UntrustedSourceKind,
-        seen: set[int],
+        active: set[int],
+        memo: dict[int, tuple[Any, bool]],
+        keepalive: list[Any],
         depth: int,
     ) -> tuple[bool, str | None, ViolationCategory | None, Any, bool]:
+        if depth > 64:
+            emit_violation(
+                options,
+                rule_id="untrusted_max_depth_exceeded",
+                category="injection",
+                direction="outbound",
+                action="audited" if mode == "audit" else "blocked",
+                method=method,
+                tool_name=tool_name,
+                field_path=field_path or None,
+                match_count=1,
+            )
+            if mode == "audit":
+                return (False, None, None, node, False)
+            return (True, "untrusted_max_depth_exceeded", "injection", node, False)
         if isinstance(node, str):
             return _process_text(node, origin, field_path, item_source_kind)
-        if node is None or isinstance(node, (bool, int, float, bytes, bytearray)) or depth > 64:
+        if node is None or isinstance(node, (bool, int, float, bytes, bytearray)):
             return (False, None, None, node, False)
         node_id = id(node)
-        if node_id in seen:
+        if node_id in active:
             return (False, None, None, node, False)
-        seen.add(node_id)
+        if node_id in memo:
+            cached_val, cached_changed = memo[node_id]
+            return (False, None, None, cached_val, cached_changed)
 
-        if isinstance(node, list):
-            changed = False
-            out_list = list(node)
-            for idx, item in enumerate(node):
-                blocked, rule_id, bcat, val, item_changed = _process_structured(
-                    item, origin, f"{field_path}[{idx}]", item_source_kind, seen, depth + 1
-                )
-                if blocked:
-                    return (True, rule_id, bcat, node, False)
-                if item_changed:
-                    changed = True
-                    out_list[idx] = val
-            return (False, None, None, out_list if changed else node, changed)
+        active.add(node_id)
+        keepalive.append(node)
+        try:
+            if isinstance(node, list):
+                changed = False
+                out_list = list(node)
+                for idx, item in enumerate(node):
+                    blocked, rule_id, bcat, val, item_changed = _process_structured(
+                        item,
+                        origin,
+                        f"{field_path}[{idx}]",
+                        item_source_kind,
+                        active,
+                        memo,
+                        keepalive,
+                        depth + 1,
+                    )
+                    if blocked:
+                        return (True, rule_id, bcat, node, False)
+                    if item_changed:
+                        changed = True
+                        out_list[idx] = val
+                res_val = out_list if changed else node
+                memo[node_id] = (res_val, changed)
+                return (False, None, None, res_val, changed)
 
-        if isinstance(node, tuple):
-            changed = False
-            out_items = list(node)
-            for idx, item in enumerate(node):
-                blocked, rule_id, bcat, val, item_changed = _process_structured(
-                    item, origin, f"{field_path}[{idx}]", item_source_kind, seen, depth + 1
-                )
-                if blocked:
-                    return (True, rule_id, bcat, node, False)
-                if item_changed:
-                    changed = True
-                    out_items[idx] = val
-            return (False, None, None, tuple(out_items) if changed else node, changed)
+            if isinstance(node, tuple):
+                changed = False
+                out_items = list(node)
+                for idx, item in enumerate(node):
+                    blocked, rule_id, bcat, val, item_changed = _process_structured(
+                        item,
+                        origin,
+                        f"{field_path}[{idx}]",
+                        item_source_kind,
+                        active,
+                        memo,
+                        keepalive,
+                        depth + 1,
+                    )
+                    if blocked:
+                        return (True, rule_id, bcat, node, False)
+                    if item_changed:
+                        changed = True
+                        out_items[idx] = val
+                res_val = tuple(out_items) if changed else node
+                memo[node_id] = (res_val, changed)
+                return (False, None, None, res_val, changed)
 
-        if isinstance(node, dict):
-            changed = False
-            out_dict = dict(node)
-            for k, v in node.items():
-                blocked, rule_id, bcat, val, item_changed = _process_structured(
-                    v, origin, f"{field_path}.{k}", item_source_kind, seen, depth + 1
-                )
-                if blocked:
-                    return (True, rule_id, bcat, node, False)
-                if item_changed:
-                    changed = True
-                    out_dict[k] = val
-            return (False, None, None, out_dict if changed else node, changed)
+            if isinstance(node, dict):
+                changed = False
+                out_dict = dict(node)
+                for k, v in node.items():
+                    blocked, rule_id, bcat, val, item_changed = _process_structured(
+                        v,
+                        origin,
+                        f"{field_path}.{k}",
+                        item_source_kind,
+                        active,
+                        memo,
+                        keepalive,
+                        depth + 1,
+                    )
+                    if blocked:
+                        return (True, rule_id, bcat, node, False)
+                    if item_changed:
+                        changed = True
+                        out_dict[k] = val
+                res_val = out_dict if changed else node
+                memo[node_id] = (res_val, changed)
+                return (False, None, None, res_val, changed)
 
-        return (False, None, None, node, False)
+            return (False, None, None, node, False)
+        finally:
+            active.discard(node_id)
 
     # Case 1: Dict CallToolResult (`content: [...]` and/or `structuredContent` / `structured_content`)
     if (
@@ -1396,7 +1447,7 @@ def apply_untrusted_output_policy(
         for sc_key in ("structuredContent", "structured_content"):
             if sc_key in payload and payload[sc_key] is not None:
                 blocked, rule_id, bcat, new_sc, sc_changed = _process_structured(
-                    payload[sc_key], origin, sc_key, tool_source_kind, set(), 0
+                    payload[sc_key], origin, sc_key, tool_source_kind, set(), {}, [], 1
                 )
                 if blocked:
                     return UntrustedApplyResult(
@@ -1602,7 +1653,7 @@ def apply_untrusted_output_policy(
             sc_val = getattr(payload, sc_attr, None)
             if sc_val is not None:
                 blocked, rule_id, bcat, new_sc, sc_changed = _process_structured(
-                    sc_val, origin, sc_attr, tool_source_kind, set(), 0
+                    sc_val, origin, sc_attr, tool_source_kind, set(), {}, [], 1
                 )
                 if blocked:
                     return UntrustedApplyResult(
@@ -1837,7 +1888,11 @@ def _split_framed_envelope(
 ) -> tuple[str, str, str] | None:
     if not boundary_tag:
         return None
-    extracted = extract_wrapped_untrusted_body(text, boundary_tag)
+    # Opening tag was already scanned/constructed by apply_untrusted_output_policy; validate strict
+    # canonical grammar & inner boundary delimiters without re-running injection scan on origin/tool name.
+    extracted = extract_wrapped_untrusted_body(
+        text, boundary_tag, skip_open_tag_injection_scan=True
+    )
     if (
         not extracted.wrapped
         or extracted.open_tag_line is None
@@ -2022,6 +2077,18 @@ def enforce_response_size(
                         )
                     break
 
+                if (
+                    framed_parts is None
+                    and preserve_boundary_tag
+                    and item["text"].startswith(UNTRUSTED_ENVELOPE_HEADER)
+                ):
+                    return OversizeCheckResult(
+                        exceeded=True,
+                        action="blocked",
+                        byte_length=byte_length,
+                        payload=payload,
+                    )
+
                 for item_base in candidate_bases:
                     prefix = _fit_prefix_to_json_bytes(
                         item["text"],
@@ -2108,6 +2175,17 @@ def enforce_response_size(
                         truncated_content.append(fitted_res)
                         appended_notice = True
                         break
+                    return OversizeCheckResult(
+                        exceeded=True,
+                        action="blocked",
+                        byte_length=byte_length,
+                        payload=payload,
+                    )
+                if (
+                    framed_parts is None
+                    and preserve_boundary_tag
+                    and res_dict["text"].startswith(UNTRUSTED_ENVELOPE_HEADER)
+                ):
                     return OversizeCheckResult(
                         exceeded=True,
                         action="blocked",
@@ -2254,6 +2332,18 @@ def enforce_response_size(
                             payload=payload,
                         )
                     break
+
+                if (
+                    framed_parts is None
+                    and preserve_boundary_tag
+                    and item["text"].startswith(UNTRUSTED_ENVELOPE_HEADER)
+                ):
+                    return OversizeCheckResult(
+                        exceeded=True,
+                        action="blocked",
+                        byte_length=byte_length,
+                        payload=payload,
+                    )
 
                 for item_base in (dict(item), clean_minimal):
                     chosen_marker = choose_marker(
@@ -2476,6 +2566,18 @@ def enforce_response_size(
                         byte_length=byte_length,
                         payload=f"{open_prefix}{prefix}{marker}{close_suffix}",  # type: ignore[arg-type]
                     )
+            return OversizeCheckResult(
+                exceeded=True,
+                action="blocked",
+                byte_length=byte_length,
+                payload=payload,
+            )
+
+        if (
+            framed_parts is None
+            and preserve_boundary_tag
+            and payload.startswith(UNTRUSTED_ENVELOPE_HEADER)
+        ):
             return OversizeCheckResult(
                 exceeded=True,
                 action="blocked",

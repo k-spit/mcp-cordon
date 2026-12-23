@@ -2278,16 +2278,17 @@ const URL_KEY_SEP_SUFFIX_RE =
   /(?:^|[_-])(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$/i;
 
 const URL_KEY_CAMEL_SUFFIX_RE =
-  /[a-z0-9](?:Url|Urls|Uri|Uris|Endpoint|Endpoints|Webhook|Webhooks|Callback|Callbacks)$/;
+  /(?:[a-zA-Z0-9](?:Url|Urls|Uri|Uris|Endpoint|Endpoints|Webhook|Webhooks|Callback|Callbacks)|[a-z0-9](?:URL|URLs|URI|URIs))$/;
 
-const NETWORK_URL_STRIP_RE = /[\x00-\x20\x7f\ufeff\s]+/g;
+const NETWORK_URL_CONTROL_STRIP_RE = /[\x00-\x1f\x7f\ufeff]+/g;
 const NETWORK_URL_SCHEME_RE =
-  /^(?:https?:(?:[/\\]+|[^\s/\\])|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh):\/\/)/i;
+  /^(?:https?:[/\\]+|https?:[^\s/\\]+\S*$|(?:ftp|ftps|gopher|dict|ldap|ldaps|ws|wss|telnet|ssh):\/\/)/i;
 
 /**
  * Returns `true` when an argument key name denotes a URL/URI/endpoint/webhook/callback field.
- * Requires an exact match, a `_`/`-` separator boundary, or a camelCase boundary to avoid
- * false positives on ordinary words like `curl`, `tauri`, or `missouri`.
+ * Requires an exact match, a `_`/`-` separator boundary, or a camelCase / uppercase-acronym
+ * boundary (`baseURL`, `redirectURL`, `callbackURI`, `APIUrl`, `targetUrl`, `resourceUri`) to
+ * avoid false positives on ordinary words like `curl`, `tauri`, `missouri`, or `furl`.
  */
 export function isUrlLikeKey(key: string): boolean {
   return (
@@ -2299,13 +2300,14 @@ export function isUrlLikeKey(key: string): boolean {
 
 /**
  * Returns `true` when a string value is an HTTP(S) URL (including WHATWG slash/backslash/
- * schemeless-slash smuggling and obfuscated ASCII/Unicode whitespace or control prefixes)
- * or a dangerous non-file hierarchical network scheme (`ftp://`, `gopher://`, `dict://`,
- * `ldap://`, `ws://`, `wss://`, `telnet://`, `ssh://`, etc.).
+ * schemeless-slash smuggling and obfuscated control/whitespace prefixes) or a dangerous
+ * non-file hierarchical network scheme (`ftp://`, `gopher://`, `dict://`, `ldap://`,
+ * `ws://`, `wss://`, `telnet://`, `ssh://`, etc.), while preserving internal ASCII spaces
+ * so benign prose like `"HTTP: 200 OK"` does not false-positive.
  */
 export function isHttpUrlString(value: string): boolean {
-  const stripped = value.replace(NETWORK_URL_STRIP_RE, '');
-  return NETWORK_URL_SCHEME_RE.test(stripped);
+  const normalized = value.replace(NETWORK_URL_CONTROL_STRIP_RE, '').trim();
+  return NETWORK_URL_SCHEME_RE.test(normalized);
 }
 
 /**

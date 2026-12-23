@@ -895,7 +895,7 @@ export function applyUntrustedOutputPolicy<T>(
       const body = extracted.body ?? '';
       const bodyScan = scanPromptInjection(body, injectionOptions);
       const hasBodyInvisible = stripInvisibleChars && hasInvisibleCharacters(body);
-      const hasBodySecret = redactSecrets && scanText(body, secretOptions).matched;
+      const hasBodySecret = redactSecrets && scanText(text, secretOptions).matched;
       const riskDowngraded =
         riskLevelRank(bodyScan.riskLevel) > riskLevelRank(extracted.declaredRisk);
 
@@ -1029,64 +1029,99 @@ export function applyUntrustedOutputPolicy<T>(
     origin: string,
     fieldPath: string,
     itemSourceKind: UntrustedSourceKind,
-    seen: WeakSet<object>,
+    active: WeakSet<object>,
+    memo: WeakMap<object, { value: unknown; changed: boolean }>,
     depth: number
   ):
     | { blocked: true; ruleId: string; blockCategory: ViolationCategory }
     | { blocked: false; value: unknown; changed: boolean } {
+    if (depth > 64) {
+      emitViolation(options, {
+        ruleId: 'untrusted_max_depth_exceeded',
+        category: 'injection',
+        direction: 'outbound',
+        action: mode === 'audit' ? 'audited' : 'blocked',
+        method: context.method,
+        toolName: context.toolName,
+        fieldPath: fieldPath || undefined,
+        matchCount: 1,
+      });
+      if (mode === 'audit') {
+        return { blocked: false, value: node, changed: false };
+      }
+      return {
+        blocked: true,
+        ruleId: 'untrusted_max_depth_exceeded',
+        blockCategory: 'injection',
+      };
+    }
     if (typeof node === 'string') {
       const res = processText(node, origin, fieldPath, itemSourceKind);
       if (res.blocked) return res;
       return { blocked: false, value: res.text, changed: res.changed };
     }
-    if (node === null || typeof node !== 'object' || depth > 64) {
+    if (node === null || typeof node !== 'object') {
       return { blocked: false, value: node, changed: false };
     }
-    if (seen.has(node)) {
+    if (active.has(node)) {
       return { blocked: false, value: node, changed: false };
     }
-    seen.add(node);
+    const cached = memo.get(node);
+    if (cached !== undefined) {
+      return { blocked: false, value: cached.value, changed: cached.changed };
+    }
 
-    if (Array.isArray(node)) {
+    active.add(node);
+    try {
+      if (Array.isArray(node)) {
+        let changed = false;
+        const out = node.slice();
+        for (let i = 0; i < node.length; i++) {
+          const res = processStructuredNode(
+            node[i],
+            origin,
+            `${fieldPath}[${i}]`,
+            itemSourceKind,
+            active,
+            memo,
+            depth + 1
+          );
+          if (res.blocked) return res;
+          if (res.changed) {
+            changed = true;
+            out[i] = res.value;
+          }
+        }
+        const entry = { value: changed ? out : node, changed };
+        memo.set(node, entry);
+        return { blocked: false, value: entry.value, changed: entry.changed };
+      }
+
       let changed = false;
-      const out = node.slice();
-      for (let i = 0; i < node.length; i++) {
+      const rec = node as Record<string, unknown>;
+      const out: Record<string, unknown> = { ...rec };
+      for (const [k, v] of Object.entries(rec)) {
         const res = processStructuredNode(
-          node[i],
+          v,
           origin,
-          `${fieldPath}[${i}]`,
+          `${fieldPath}.${k}`,
           itemSourceKind,
-          seen,
+          active,
+          memo,
           depth + 1
         );
         if (res.blocked) return res;
         if (res.changed) {
           changed = true;
-          out[i] = res.value;
+          out[k] = res.value;
         }
       }
-      return { blocked: false, value: changed ? out : node, changed };
+      const entry = { value: changed ? out : node, changed };
+      memo.set(node, entry);
+      return { blocked: false, value: entry.value, changed: entry.changed };
+    } finally {
+      active.delete(node);
     }
-
-    let changed = false;
-    const rec = node as Record<string, unknown>;
-    const out: Record<string, unknown> = { ...rec };
-    for (const [k, v] of Object.entries(rec)) {
-      const res = processStructuredNode(
-        v,
-        origin,
-        `${fieldPath}.${k}`,
-        itemSourceKind,
-        seen,
-        depth + 1
-      );
-      if (res.blocked) return res;
-      if (res.changed) {
-        changed = true;
-        out[k] = res.value;
-      }
-    }
-    return { blocked: false, value: changed ? out : node, changed };
   }
 
   // Case 1: MCP CallToolResult-shaped payload (`content: [...]` and/or `structuredContent`)
@@ -1178,7 +1213,8 @@ export function applyUntrustedOutputPolicy<T>(
         'structuredContent',
         toolSourceKind,
         new WeakSet<object>(),
-        0
+        new WeakMap<object, { value: unknown; changed: boolean }>(),
+        1
       );
       if (scRes.blocked) {
         return {
@@ -1337,7 +1373,9 @@ function splitFramedEnvelope(
   boundaryTag: string | undefined
 ): { openPrefix: string; body: string; closeSuffix: string } | null {
   if (!boundaryTag) return null;
-  const extracted = extractWrappedUntrustedBody(text, boundaryTag);
+  // Opening tag has already been scanned/constructed by applyUntrustedOutputPolicy; validate strict
+  // canonical grammar & inner boundary delimiters without re-running injection scan on tool/origin name.
+  const extracted = extractWrappedUntrustedBody(text, boundaryTag, undefined, true);
   if (
     !extracted.wrapped ||
     extracted.openTagLine === undefined ||
@@ -1503,6 +1541,16 @@ export function enforceResponseSize<T>(
           break;
         }
 
+        if (!framedParts && preserveBoundaryTag && item.text.startsWith(UNTRUSTED_ENVELOPE_HEADER)) {
+          // Never raw-slice an unparseable envelope-prefixed payload when preserveBoundaryTag is active.
+          return {
+            exceeded: true,
+            action: 'blocked',
+            byteLength,
+            payload,
+          };
+        }
+
         for (const itemBase of candidateBases) {
           const prefix = fitPrefixToJsonBytes(
             item.text,
@@ -1582,6 +1630,18 @@ export function enforceResponseSize<T>(
             appendedNotice = true;
             break;
           }
+          return {
+            exceeded: true,
+            action: 'blocked',
+            byteLength,
+            payload,
+          };
+        }
+        if (
+          !framedParts &&
+          preserveBoundaryTag &&
+          (resObj.text as string).startsWith(UNTRUSTED_ENVELOPE_HEADER)
+        ) {
           return {
             exceeded: true,
             action: 'blocked',
@@ -1740,6 +1800,15 @@ export function enforceResponseSize<T>(
             };
           }
           break;
+        }
+
+        if (!framedParts && preserveBoundaryTag && item.text.startsWith(UNTRUSTED_ENVELOPE_HEADER)) {
+          return {
+            exceeded: true,
+            action: 'blocked',
+            byteLength,
+            payload,
+          };
         }
 
         for (const itemBase of candidateBases) {
@@ -1961,6 +2030,15 @@ export function enforceResponseSize<T>(
           };
         }
       }
+      return {
+        exceeded: true,
+        action: 'blocked',
+        byteLength,
+        payload,
+      };
+    }
+
+    if (!framedParts && preserveBoundaryTag && payload.startsWith(UNTRUSTED_ENVELOPE_HEADER)) {
       return {
         exceeded: true,
         action: 'blocked',

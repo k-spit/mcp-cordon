@@ -255,7 +255,8 @@ function parseCanonicalOpenTagAttrs(
 export function extractWrappedUntrustedBody(
   content: string,
   boundaryTag = 'untrusted_data',
-  injectionOptions?: PromptInjectionScanOptions
+  injectionOptions?: PromptInjectionScanOptions,
+  skipOpenTagInjectionScan = false
 ): WrappedUntrustedExtraction {
   if (!VALID_BOUNDARY_TAG_RE.test(boundaryTag)) {
     return { wrapped: false };
@@ -286,7 +287,10 @@ export function extractWrappedUntrustedBody(
   }
 
   // Reject opening tags containing prompt-injection strings (e.g. smuggled inside origin/meta_*).
-  if (scanPromptInjection(openTagLine, injectionOptions).flagged) {
+  if (
+    !skipOpenTagInjectionScan &&
+    scanPromptInjection(openTagLine, injectionOptions).flagged
+  ) {
     return { wrapped: false };
   }
 
