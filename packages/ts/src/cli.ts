@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
+import { parseCidr, type OutboundUrlPolicy } from './egress.js';
 import {
   checkLaneIsolation,
   MCP_CORDON_LANE_DENIED_EXIT_CODE,
@@ -11,6 +12,7 @@ import {
 import {
   createBlockedJsonRpcError,
   type GuardOptions,
+  type UntrustedGuardOptions,
 } from './policy.js';
 import {
   redactText,
@@ -47,6 +49,12 @@ Wrap options:
   --exclude-project <name>        Exclude exact project path segment (repeatable)
   --allow-tool <glob>             Allow tool name/glob (repeatable)
   --deny-tool <glob>              Deny tool name/glob (repeatable; overrides allow)
+  --allow-domain <domain>         Allow outbound URL domain/pattern (repeatable; enables egress policy)
+  --block-host <host>             Block outbound URL host/pattern (repeatable; enables egress policy)
+  --block-cidr <cidr>             Block outbound IPv4/IPv6 CIDR range (repeatable; enables egress policy)
+  --frame-untrusted               Wrap outbound tool/resource text in untrusted data envelopes
+  --trusted-tool <glob>           Exempt matching tool name/glob from untrusted framing (repeatable)
+  --block-high-injection          Block outbound responses with high-risk prompt injection (-32001)
   --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
   --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: ${DEFAULT_MAX_LINE_BYTES})
   --on-oversize <truncate|block>  Oversize response action (default: truncate)
@@ -222,6 +230,12 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
   const excludeProjects: string[] = [];
   const allowTools: string[] = [];
   const denyTools: string[] = [];
+  const allowDomains: string[] = [];
+  const blockHosts: string[] = [];
+  const blockCidrs: string[] = [];
+  let frameUntrusted = false;
+  const trustedTools: string[] = [];
+  let blockHighInjection = false;
   let maxResponseBytes: number | undefined;
   let maxLineBytes = DEFAULT_MAX_LINE_BYTES;
   let onOversize: 'truncate' | 'block' | undefined;
@@ -282,6 +296,45 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
         const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
         denyTools.push(res.value);
         i = res.nextIndex;
+        break;
+      }
+      case '--allow-domain': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        allowDomains.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--block-host': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        blockHosts.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--block-cidr': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        parseCidr(res.value);
+        blockCidrs.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--frame-untrusted': {
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        frameUntrusted = true;
+        break;
+      }
+      case '--trusted-tool': {
+        const res = consumeOptionValue(flagArgs, i, flag, inlineValue);
+        trustedTools.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--block-high-injection': {
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        blockHighInjection = true;
         break;
       }
       case '--max-response-bytes': {
@@ -485,6 +538,69 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
         }
       : undefined;
 
+  const hasCliEgress =
+    allowDomains.length > 0 || blockHosts.length > 0 || blockCidrs.length > 0;
+  const baseEgress =
+    baseConfig.egress && typeof baseConfig.egress === 'object'
+      ? baseConfig.egress
+      : undefined;
+
+  let mergedEgress: GuardOptions['egress'];
+  if (baseConfig.egress === false && !hasCliEgress) {
+    mergedEgress = false;
+  } else if (baseEgress || hasCliEgress) {
+    mergedEgress = {
+      ...(baseEgress ?? {}),
+      ...(allowDomains.length > 0
+        ? {
+            allowedDomains: [
+              ...(baseEgress?.allowedDomains ?? []),
+              ...allowDomains,
+            ],
+          }
+        : {}),
+      ...(blockHosts.length > 0
+        ? {
+            blockedHosts: [...(baseEgress?.blockedHosts ?? []), ...blockHosts],
+          }
+        : {}),
+      ...(blockCidrs.length > 0
+        ? {
+            blockedCidrs: [...(baseEgress?.blockedCidrs ?? []), ...blockCidrs],
+          }
+        : {}),
+    } as OutboundUrlPolicy;
+  }
+
+  const hasCliUntrustedEnable = frameUntrusted || blockHighInjection;
+  const baseUntrusted =
+    baseConfig.untrusted && typeof baseConfig.untrusted === 'object'
+      ? baseConfig.untrusted
+      : undefined;
+
+  let mergedUntrusted: GuardOptions['untrusted'];
+  if (baseConfig.untrusted === false && !hasCliUntrustedEnable) {
+    mergedUntrusted = false;
+  } else if (baseUntrusted || hasCliUntrustedEnable) {
+    const resolvedMode: UntrustedGuardOptions['mode'] = blockHighInjection
+      ? 'block-high'
+      : frameUntrusted
+        ? 'frame'
+        : (baseUntrusted?.mode ?? 'frame');
+    mergedUntrusted = {
+      ...(baseUntrusted ?? {}),
+      ...(hasCliUntrustedEnable ? { enabled: true, mode: resolvedMode } : {}),
+      ...(trustedTools.length > 0
+        ? {
+            trustedTools: [
+              ...(baseUntrusted?.trustedTools ?? []),
+              ...trustedTools,
+            ],
+          }
+        : {}),
+    };
+  }
+
   return {
     help: false,
     options: {
@@ -492,6 +608,8 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
       paths: mergedPaths,
       ...(topLevelExcludeProjects ? { excludeProjects: topLevelExcludeProjects } : {}),
       tools: mergedTools,
+      ...(mergedEgress !== undefined ? { egress: mergedEgress } : {}),
+      ...(mergedUntrusted !== undefined ? { untrusted: mergedUntrusted } : {}),
       ...(mergedLanes ? { lanes: mergedLanes } : {}),
     },
     maxLineBytes,

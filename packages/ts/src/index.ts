@@ -41,19 +41,33 @@ export {
 } from './paths.js';
 
 export {
+  applyUntrustedOutputPolicy,
+  checkAllowedArgKeys,
   checkToolPolicy,
   createBlockedJsonRpcError,
   createViolationEvent,
   emitViolation,
   enforceResponseSize,
+  isToolTrusted,
   MCP_CORDON_BLOCKED_CODE,
+  resolveEffectiveEgressOptions,
+  resolveEffectiveEgressOptionsForTool,
   resolveEffectivePathOptions,
+  resolveEffectivePathOptionsForTool,
   resolveEffectiveSecretOptions,
+  resolveEffectiveUntrustedOptions,
+  resolveEffectiveUntrustedOptionsForTool,
+  resolveToolContract,
   toolGlobToRegExp,
+  type AllowedArgKeysCheckResult,
   type GuardOptions,
   type OversizeCheckResult,
+  type ToolContract,
   type ToolPolicyCheckResult,
   type ToolPolicyOptions,
+  type UntrustedApplyResult,
+  type UntrustedGuardMode,
+  type UntrustedGuardOptions,
   type ViolationAction,
   type ViolationCategory,
   type ViolationDirection,
@@ -82,7 +96,11 @@ export {
   checkOutboundUrl,
   DEFAULT_ALLOWED_PROTOCOLS,
   DEFAULT_MAX_REDIRECTS,
+  DEFAULT_MAX_URL_INSPECT_DEPTH,
   DEFAULT_MAX_URL_LENGTH,
+  inspectValueUrls,
+  isHttpUrlString,
+  isUrlLikeKey,
   parseCidr,
   parseIpAddress,
   sanitizeRedirectHeaders,
@@ -104,6 +122,7 @@ export {
   type RedirectHopCheckOptions,
   type RedirectHopInput,
   type ResolvedAddressCheckOptions,
+  type UrlViolationFinding,
 } from './egress.js';
 
 export {
@@ -144,8 +163,10 @@ export {
 export {
   compilePromptInjectionRule,
   escapeBoundaryDelimiters,
+  extractWrappedUntrustedBody,
   loadBuiltinInjectionRulesSpec,
   scanPromptInjection,
+  UNTRUSTED_ENVELOPE_HEADER,
   validateInjectionRulesSpec,
   wrapUntrustedContent,
   type CompiledPromptInjectionRule,
@@ -160,6 +181,7 @@ export {
   type UntrustedContentEnvelope,
   type UntrustedEnvelopeOptions,
   type UntrustedSourceKind,
+  type WrappedUntrustedExtraction,
 } from './untrusted.js';
 
 export {

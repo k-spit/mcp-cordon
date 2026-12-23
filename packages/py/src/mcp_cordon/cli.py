@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 from . import __version__ as VERSION
+from .egress import parse_cidr
 from .guard import create_message_guard
 from .policy import create_blocked_jsonrpc_error
 from .secrets import SecretActionMode, SecretMatch, redact_text, scan_text
@@ -38,6 +39,12 @@ Wrap options:
   --exclude-project <name>        Exclude exact project path segment (repeatable)
   --allow-tool <glob>             Allow tool name/glob (repeatable)
   --deny-tool <glob>              Deny tool name/glob (repeatable; overrides allow)
+  --allow-domain <domain>         Allow outbound URL domain/pattern (repeatable; enables egress policy)
+  --block-host <host>             Block outbound URL host/pattern (repeatable; enables egress policy)
+  --block-cidr <cidr>             Block outbound IPv4/IPv6 CIDR range (repeatable; enables egress policy)
+  --frame-untrusted               Wrap outbound tool/resource text in untrusted data envelopes
+  --trusted-tool <glob>           Exempt matching tool name/glob from untrusted framing (repeatable)
+  --block-high-injection          Block outbound responses with high-risk prompt injection (-32001)
   --max-response-bytes <n>        Cap outbound result payload size in UTF-8 bytes
   --max-line-bytes <n>            Cap NDJSON line buffer in UTF-8 bytes (default: {DEFAULT_MAX_LINE_BYTES})
   --on-oversize <truncate|block>  Oversize response action (default: truncate)
@@ -146,6 +153,12 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
     exclude_projects: list[str] = []
     allow_tools: list[str] = []
     deny_tools: list[str] = []
+    allow_domains: list[str] = []
+    block_hosts: list[str] = []
+    block_cidrs: list[str] = []
+    frame_untrusted = False
+    trusted_tools: list[str] = []
+    block_high_injection = False
     max_response_bytes: int | None = None
     max_line_bytes = DEFAULT_MAX_LINE_BYTES
     on_oversize: str | None = None
@@ -179,6 +192,27 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
         elif flag == "--deny-tool":
             val, i = _consume_option_value(flag_args, i, flag, inline_val)
             deny_tools.append(val)
+        elif flag == "--allow-domain":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            allow_domains.append(val)
+        elif flag == "--block-host":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            block_hosts.append(val)
+        elif flag == "--block-cidr":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            parse_cidr(val)
+            block_cidrs.append(val)
+        elif flag == "--frame-untrusted":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            frame_untrusted = True
+        elif flag == "--trusted-tool":
+            val, i = _consume_option_value(flag_args, i, flag, inline_val)
+            trusted_tools.append(val)
+        elif flag == "--block-high-injection":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            block_high_injection = True
         elif flag == "--max-response-bytes":
             val, i = _consume_option_value(flag_args, i, flag, inline_val)
             max_response_bytes = _parse_strict_positive_int(val, "--max-response-bytes")
@@ -284,11 +318,72 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
         merged_tools["on_oversize"] = on_oversize
         merged_tools.pop("onOversize", None)
 
+    has_cli_egress = bool(allow_domains or block_hosts or block_cidrs)
+    raw_base_egress = base_config.get("egress")
+    base_egress = raw_base_egress if isinstance(raw_base_egress, dict) else None
+    merged_egress: Any = None
+    include_egress = False
+
+    if raw_base_egress is False and not has_cli_egress:
+        merged_egress = False
+        include_egress = True
+    elif base_egress is not None or has_cli_egress:
+        include_egress = True
+        merged_egress = dict(base_egress) if base_egress is not None else {}
+        if allow_domains:
+            existing_domains = merged_egress.get(
+                "allowed_domains", merged_egress.get("allowedDomains", [])
+            )
+            merged_egress["allowed_domains"] = [*existing_domains, *allow_domains]
+            merged_egress.pop("allowedDomains", None)
+        if block_hosts:
+            existing_hosts = merged_egress.get(
+                "blocked_hosts", merged_egress.get("blockedHosts", [])
+            )
+            merged_egress["blocked_hosts"] = [*existing_hosts, *block_hosts]
+            merged_egress.pop("blockedHosts", None)
+        if block_cidrs:
+            existing_cidrs = merged_egress.get(
+                "blocked_cidrs", merged_egress.get("blockedCidrs", [])
+            )
+            merged_egress["blocked_cidrs"] = [*existing_cidrs, *block_cidrs]
+            merged_egress.pop("blockedCidrs", None)
+
+    has_cli_untrusted_enable = frame_untrusted or block_high_injection
+    raw_base_untrusted = base_config.get("untrusted")
+    base_untrusted = (
+        raw_base_untrusted if isinstance(raw_base_untrusted, dict) else None
+    )
+    merged_untrusted: Any = None
+    include_untrusted = False
+
+    if raw_base_untrusted is False and not has_cli_untrusted_enable:
+        merged_untrusted = False
+        include_untrusted = True
+    elif base_untrusted is not None or has_cli_untrusted_enable:
+        include_untrusted = True
+        merged_untrusted = dict(base_untrusted) if base_untrusted is not None else {}
+        if has_cli_untrusted_enable:
+            merged_untrusted["enabled"] = True
+            merged_untrusted["mode"] = (
+                "block-high" if block_high_injection else "frame"
+            )
+        if trusted_tools:
+            existing_trusted = merged_untrusted.get(
+                "trusted_tools", merged_untrusted.get("trustedTools", [])
+            )
+            merged_untrusted["trusted_tools"] = [*existing_trusted, *trusted_tools]
+            merged_untrusted.pop("trustedTools", None)
+
     merged_options: dict[str, Any] = {
         "secrets": merged_secrets,
         "paths": merged_paths,
         "tools": merged_tools,
     }
+    if include_egress:
+        merged_options["egress"] = merged_egress
+    if include_untrusted:
+        merged_options["untrusted"] = merged_untrusted
     if top_level_exclude:
         merged_options["exclude_projects"] = top_level_exclude
 

@@ -157,9 +157,16 @@ export interface HttpHeaderValidationResult {
   headerName?: string;
 }
 
+export interface UrlViolationFinding {
+  fieldPath: string;
+  reason: OutboundUrlDenyReason | 'max_depth_exceeded';
+  ruleId: string;
+}
+
 export const DEFAULT_ALLOWED_PROTOCOLS: readonly string[] = ['https:'];
 export const DEFAULT_MAX_REDIRECTS = 5;
 export const DEFAULT_MAX_URL_LENGTH = 8192;
+export const DEFAULT_MAX_URL_INSPECT_DEPTH = 64;
 
 const PROTOCOL_DEFAULT_PORTS: Readonly<Record<string, number>> = {
   'https:': 443,
@@ -2248,4 +2255,115 @@ export function validateHttpHeaders(
   }
 
   return { valid: true };
+}
+
+const URL_LIKE_KEYS = new Set([
+  'url',
+  'urls',
+  'uri',
+  'uris',
+  'endpoint',
+  'endpoints',
+  'webhook',
+  'webhooks',
+  'callback',
+  'callbacks',
+  'targeturl',
+  'target_url',
+  'targeturi',
+  'target_uri',
+]);
+
+const URL_KEY_SUFFIX_RE =
+  /(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$/i;
+
+/**
+ * Returns `true` when an argument key name denotes a URL/URI/endpoint/webhook/callback field.
+ */
+export function isUrlLikeKey(key: string): boolean {
+  return URL_LIKE_KEYS.has(key.toLowerCase()) || URL_KEY_SUFFIX_RE.test(key);
+}
+
+/**
+ * Returns `true` when a string value is an `http://` or `https://` URL (including obfuscated
+ * leading/embedded ASCII whitespace or control characters).
+ */
+export function isHttpUrlString(value: string): boolean {
+  const stripped = value.replace(/[\x00-\x20]+/g, '');
+  return /^https?:\/\//i.test(stripped);
+}
+
+/**
+ * Recursively inspects a value (e.g. MCP tool or prompt arguments) for outbound URL violations.
+ * Validates any string under a URL-like key (`url`, `urls`, `uri`, `uris`, `endpoint`, `webhook`,
+ * `callback`, `targetUrl`, `*Url`, `*Uri`) as well as any `http(s)://` string value under any key.
+ * Fails closed if recursion depth exceeds `maxDepth`.
+ */
+export function inspectValueUrls(
+  value: unknown,
+  policy: OutboundUrlPolicy,
+  maxDepth: number = DEFAULT_MAX_URL_INSPECT_DEPTH
+): UrlViolationFinding[] {
+  const findings: UrlViolationFinding[] = [];
+  const seen = new WeakSet<object>();
+
+  function inspectCandidateString(str: string, fieldPath: string): void {
+    const res = checkOutboundUrl(str, policy);
+    if (!res.allowed) {
+      findings.push({
+        fieldPath,
+        reason: res.reason ?? 'invalid_url',
+        ruleId: res.ruleId ?? 'egress_denied',
+      });
+    }
+  }
+
+  function walk(
+    node: unknown,
+    fieldPath: string,
+    underUrlKey: boolean,
+    depth: number
+  ): void {
+    if (typeof node === 'string') {
+      if (underUrlKey || isHttpUrlString(node)) {
+        inspectCandidateString(node, fieldPath);
+      }
+      return;
+    }
+
+    if (node === null || typeof node !== 'object') {
+      return;
+    }
+
+    if (depth > maxDepth) {
+      findings.push({
+        fieldPath,
+        reason: 'max_depth_exceeded',
+        ruleId: 'egress_max_depth_exceeded',
+      });
+      return;
+    }
+
+    if (seen.has(node)) {
+      return;
+    }
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        const childPath = fieldPath ? `${fieldPath}[${i}]` : `[${i}]`;
+        walk(node[i], childPath, underUrlKey, depth + 1);
+      }
+      return;
+    }
+
+    for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
+      const childPath = fieldPath ? `${fieldPath}.${key}` : key;
+      const keyIsUrlLike = underUrlKey || isUrlLikeKey(key);
+      walk(val, childPath, keyIsUrlLike, depth + 1);
+    }
+  }
+
+  walk(value, '', false, 0);
+  return findings;
 }

@@ -1,4 +1,9 @@
 import {
+  checkOutboundUrl,
+  inspectValueUrls,
+  isHttpUrlString,
+} from './egress.js';
+import {
   buildLaneCheckInputFromMcp,
   checkLaneIsolation,
   resolveRequestSink,
@@ -9,12 +14,20 @@ import {
   inspectValuePaths,
 } from './paths.js';
 import {
+  applyUntrustedOutputPolicy,
+  checkAllowedArgKeys,
   checkToolPolicy,
   createBlockedJsonRpcError,
   emitViolation,
   enforceResponseSize,
+  resolveEffectiveEgressOptions,
+  resolveEffectiveEgressOptionsForTool,
   resolveEffectivePathOptions,
+  resolveEffectivePathOptionsForTool,
   resolveEffectiveSecretOptions,
+  resolveEffectiveUntrustedOptions,
+  resolveEffectiveUntrustedOptionsForTool,
+  resolveToolContract,
   type GuardOptions,
 } from './policy.js';
 import { scanValue, type ValueSecretFinding } from './secrets.js';
@@ -55,6 +68,7 @@ export interface McpTransportLike<TMessage = JsonRpcMessageLike> {
 interface PendingRequestInfo {
   method: string;
   toolName?: string;
+  resourceUri?: string;
 }
 
 export interface InboundDecision {
@@ -158,6 +172,11 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
   const pathOptions = resolveEffectivePathOptions(options);
   const pathPolicyActive = hasActivePathPolicy(pathOptions);
   const secretOptions = resolveEffectiveSecretOptions(options);
+  const egressOptions = resolveEffectiveEgressOptions(options);
+  const untrustedOptions = resolveEffectiveUntrustedOptions(options);
+  const hasToolContracts = Boolean(
+    options?.tools?.contracts && Object.keys(options.tools.contracts).length > 0
+  );
 
   function rememberPending(id: JsonRpcId, info: PendingRequestInfo): void {
     if (pendingRequests.size >= MAX_PENDING_REQUESTS) {
@@ -400,6 +419,42 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       }
 
       const args = params?.arguments;
+      const toolContract =
+        hasToolContracts && toolName !== undefined
+          ? resolveToolContract(toolName, options?.tools)
+          : undefined;
+
+      // 1a-0. Per-tool contract allowedArgKeys check (fail closed on unknown keys or non-object args)
+      if (toolContract?.allowedArgKeys !== undefined) {
+        const keyCheck = checkAllowedArgKeys(args, toolContract.allowedArgKeys);
+        if (!keyCheck.allowed) {
+          if (keyCheck.unknownKeys.length > 0) {
+            for (const unknownKey of keyCheck.unknownKeys) {
+              emitViolation(options, {
+                ruleId: 'unknown_arg_key',
+                category: 'tool',
+                direction: 'inbound',
+                action: 'blocked',
+                method,
+                toolName,
+                fieldPath: unknownKey,
+                matchCount: 1,
+              });
+            }
+          } else {
+            emitViolation(options, {
+              ruleId: 'unknown_arg_key',
+              category: 'tool',
+              direction: 'inbound',
+              action: 'blocked',
+              method,
+              toolName,
+              matchCount: 1,
+            });
+          }
+          return blockInbound(msg, 'unknown_arg_key');
+        }
+      }
 
       // 1a. Fail-closed repo-lane & sink isolation check (before forwarding / handler execution)
       laneChecked = true;
@@ -408,9 +463,38 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         return laneDecision;
       }
 
-      // 1b. Path confinement & excluded project checks on arguments
-      if (pathPolicyActive && args !== undefined) {
-        const pathFindings = inspectValuePaths(args, pathOptions);
+      // 1b. Opt-in outbound URL / SSRF egress checks on arguments (contract overrides global)
+      const effectiveToolEgress = toolContract
+        ? resolveEffectiveEgressOptionsForTool(toolContract, egressOptions)
+        : egressOptions;
+      if (effectiveToolEgress && args !== undefined) {
+        const urlFindings = inspectValueUrls(args, effectiveToolEgress);
+        if (urlFindings.length > 0) {
+          for (const f of urlFindings) {
+            emitViolation(options, {
+              ruleId: f.ruleId,
+              category: 'egress',
+              direction: 'inbound',
+              action: 'blocked',
+              method,
+              toolName,
+              fieldPath: f.fieldPath || undefined,
+              matchCount: 1,
+            });
+          }
+          return blockInbound(msg, urlFindings[0]!.ruleId);
+        }
+      }
+
+      // 1c. Path confinement & excluded project checks on arguments (contract overrides global)
+      const effectiveToolPaths = toolContract
+        ? resolveEffectivePathOptionsForTool(options, toolContract, pathOptions)
+        : pathOptions;
+      const effectiveToolPathActive = toolContract
+        ? hasActivePathPolicy(effectiveToolPaths)
+        : pathPolicyActive;
+      if (effectiveToolPathActive && args !== undefined) {
+        const pathFindings = inspectValuePaths(args, effectiveToolPaths);
         if (pathFindings.length > 0) {
           for (const f of pathFindings) {
             emitViolation(options, {
@@ -428,7 +512,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         }
       }
 
-      // 1c. Secret scanning on inbound tool arguments
+      // 1d. Secret scanning on inbound tool arguments
       if (secretOptions && args !== undefined) {
         const mode = secretOptions.mode ?? 'redact';
         const scanRes = scanValue(args, secretOptions);
@@ -482,8 +566,30 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         return laneDecision;
       }
 
+      const uriStr = params.uri;
+      const uriIsHttp = isHttpUrlString(uriStr);
+      const uriIsFile = /^file:/i.test(uriStr.replace(/[\x00-\x20]+/g, ''));
+
+      // Opt-in egress validation for http(s):// URIs (closes paths.ts https:// pass-through)
+      if (egressOptions && uriIsHttp) {
+        const urlCheck = checkOutboundUrl(uriStr, egressOptions);
+        if (!urlCheck.allowed) {
+          const ruleId = urlCheck.ruleId ?? 'egress_denied';
+          emitViolation(options, {
+            ruleId,
+            category: 'egress',
+            direction: 'inbound',
+            action: 'blocked',
+            method,
+            fieldPath: 'uri',
+            matchCount: 1,
+          });
+          return blockInbound(msg, ruleId);
+        }
+      }
+
       if (pathPolicyActive) {
-        const check = checkPath(params.uri, pathOptions);
+        const check = checkPath(uriStr, pathOptions);
         if (!check.allowed) {
           const ruleId = check.ruleId ?? 'path_denied';
           emitViolation(options, {
@@ -499,9 +605,27 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         }
       }
 
+      // Non-http(s) URIs also fail closed under egress unless handled as local file: by paths
+      if (egressOptions && !uriIsHttp && !(pathPolicyActive && uriIsFile)) {
+        const urlCheck = checkOutboundUrl(uriStr, egressOptions);
+        if (!urlCheck.allowed) {
+          const ruleId = urlCheck.ruleId ?? 'egress_denied';
+          emitViolation(options, {
+            ruleId,
+            category: 'egress',
+            direction: 'inbound',
+            action: 'blocked',
+            method,
+            fieldPath: 'uri',
+            matchCount: 1,
+          });
+          return blockInbound(msg, ruleId);
+        }
+      }
+
       if (secretOptions) {
         const mode = secretOptions.mode ?? 'redact';
-        const scanRes = scanValue(params.uri, secretOptions);
+        const scanRes = scanValue(uriStr, secretOptions);
         if (scanRes.matched) {
           if (mode === 'block') {
             emitSecretFindings(options, scanRes.findings, 'inbound', 'blocked', {
@@ -514,7 +638,10 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               method,
             });
             if (hasValidRequestId(msg.id)) {
-              rememberPending(msg.id, { method });
+              rememberPending(msg.id, {
+                method,
+                resourceUri: typeof scanRes.value === 'string' ? scanRes.value : uriStr,
+              });
             }
             return {
               action: 'forward',
@@ -543,6 +670,24 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       }
 
       const promptArgs = params.arguments;
+      if (egressOptions) {
+        const urlFindings = inspectValueUrls(promptArgs, egressOptions);
+        if (urlFindings.length > 0) {
+          for (const f of urlFindings) {
+            emitViolation(options, {
+              ruleId: f.ruleId,
+              category: 'egress',
+              direction: 'inbound',
+              action: 'blocked',
+              method,
+              fieldPath: f.fieldPath || undefined,
+              matchCount: 1,
+            });
+          }
+          return blockInbound(msg, urlFindings[0]!.ruleId);
+        }
+      }
+
       if (pathPolicyActive) {
         const pathFindings = inspectValuePaths(promptArgs, pathOptions);
         if (pathFindings.length > 0) {
@@ -605,9 +750,17 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       }
     }
 
-    // Track pending request ID so outbound response/error carries method & toolName context.
+    // Track pending request ID so outbound response/error carries method, toolName, & resourceUri context.
     if (hasValidRequestId(msg.id)) {
-      rememberPending(msg.id, { method, toolName });
+      const resourceUri =
+        method === 'resources/read' && params && typeof params.uri === 'string'
+          ? params.uri
+          : undefined;
+      rememberPending(msg.id, {
+        method,
+        toolName,
+        ...(resourceUri !== undefined ? { resourceUri } : {}),
+      });
     }
 
     return { action: 'forward', message: msg };
@@ -770,15 +923,71 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         }
       }
 
-      // 2b. Enforce maxResponseBytes on non-handshake/discovery result payloads
-      const maxBytes = options?.tools?.maxResponseBytes;
+      // Resolve per-tool contract only when contracts are configured and toolName is known (zero overhead otherwise).
+      const outboundContract =
+        hasToolContracts && pending?.toolName !== undefined
+          ? resolveToolContract(pending.toolName, options?.tools)
+          : undefined;
+
+      // 2a-untrusted. Opt-in outbound untrusted content framing / prompt-injection scanning / block-high
+      if (untrustedOptions || outboundContract?.untrustedOutput !== undefined) {
+        const effectiveUntrusted =
+          pending?.method === 'resources/read'
+            ? untrustedOptions
+            : resolveEffectiveUntrustedOptionsForTool(
+                context.toolName,
+                options,
+                outboundContract,
+                untrustedOptions
+              );
+
+        if (effectiveUntrusted) {
+          const untrustedRes = applyUntrustedOutputPolicy(
+            currentResult,
+            effectiveUntrusted,
+            options,
+            secretOptions,
+            {
+              method: pending?.method,
+              toolName: context.toolName,
+              resourceUri: pending?.resourceUri,
+            }
+          );
+          if (untrustedRes.blocked) {
+            const ruleId = untrustedRes.ruleId ?? 'pi_high_risk_injection';
+            if (hasValidRequestId(currentMsg.id)) {
+              return {
+                jsonrpc: '2.0',
+                id: currentMsg.id,
+                error: createBlockedJsonRpcError(ruleId),
+              };
+            }
+            currentResult = {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+                },
+              ],
+            };
+          } else if (untrustedRes.modified) {
+            currentResult = untrustedRes.payload;
+          }
+        }
+      }
+
+      // 2b. Enforce maxResponseBytes on non-handshake/discovery result payloads (contract overrides global)
+      const maxBytes =
+        outboundContract?.maxResponseBytes ?? options?.tools?.maxResponseBytes;
       const shouldCheckSize =
         maxBytes !== undefined &&
         maxBytes > 0 &&
         (!pending?.method || !PROTOCOL_EXEMPT_SIZE_METHODS.has(pending.method));
 
       if (shouldCheckSize) {
-        const onOversize = options?.tools?.onOversize ?? 'truncate';
+        const onOversize =
+          outboundContract?.onOversize ?? options?.tools?.onOversize ?? 'truncate';
         const sizeRes = enforceResponseSize(currentResult, maxBytes, onOversize);
         if (sizeRes.exceeded) {
           if (sizeRes.action === 'blocked') {

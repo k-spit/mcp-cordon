@@ -17,8 +17,17 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Generic, Literal, Mapping, Sequence, TypeVar
 
+from .egress import OutboundUrlPolicy, coerce_outbound_url_policy
 from .paths import PathPolicyOptions, coerce_path_policy_options
 from .secrets import SecretScanOptions, coerce_secret_scan_options, redact_text
+from .untrusted import (
+    PromptInjectionMatch,
+    PromptInjectionScanOptions,
+    UntrustedSourceKind,
+    extract_wrapped_untrusted_body,
+    scan_prompt_injection,
+    wrap_untrusted_content,
+)
 
 MCP_CORDON_BLOCKED_CODE = -32001
 
@@ -28,6 +37,7 @@ ViolationCategory = Literal[
 ViolationDirection = Literal["inbound", "outbound", "error"]
 ViolationAction = Literal["blocked", "redacted", "truncated", "audited"]
 OversizeAction = Literal["truncate", "block"]
+UntrustedGuardMode = Literal["frame", "block-high", "audit"]
 
 T = TypeVar("T")
 
@@ -123,11 +133,50 @@ class ViolationEvent:
 
 
 @dataclass(frozen=True)
+class UntrustedGuardOptions:
+    """Opt-in outbound untrusted content framing and prompt-injection policy."""
+
+    enabled: bool = True
+    source_kind: UntrustedSourceKind = "mcp_tool"
+    trusted_tools: Sequence[str] | None = None
+    mode: UntrustedGuardMode = "frame"
+    boundary_tag: str = "untrusted_data"
+    strip_invisible_chars: bool = True
+    redact_secrets: bool = False
+    injection_options: PromptInjectionScanOptions | Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ToolContract:
+    """Per-tool capability contract declared under `tools.contracts[pattern]`.
+
+    Precedence rules:
+    1. `tools.deny` > `tools.allow` > `tools.contracts` (allow/deny always runs first).
+    2. Within `tools.contracts`, exact tool-name matches take precedence over glob patterns.
+       Among matching globs, higher specificity wins: more literal (non-wildcard) characters,
+       then fewer wildcards, then longer pattern length, then lexicographically earlier pattern.
+       Matched contracts merge from least-specific to most-specific, and explicit `False` disables a field.
+    3. Contract fields override global `GuardOptions` defaults for the matched tool.
+       `untrusted_output` on a contract also overrides global `untrusted.trusted_tools`.
+    4. When `allowed_arg_keys` is declared (including `()`), unknown top-level argument keys or
+       non-mapping argument payloads fail closed with `rule_id="unknown_arg_key"`.
+    """
+
+    allowed_arg_keys: tuple[str, ...] | None = None
+    paths: PathPolicyOptions | Mapping[str, Any] | Literal[False] | None = None
+    egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None
+    untrusted_output: bool | UntrustedGuardOptions | Mapping[str, Any] | None = None
+    max_response_bytes: int | None = None
+    on_oversize: OversizeAction | None = None
+
+
+@dataclass(frozen=True)
 class ToolPolicyOptions:
     allow: Sequence[str] | None = None
     deny: Sequence[str] | None = None
     max_response_bytes: int | None = None
     on_oversize: OversizeAction = "truncate"
+    contracts: Mapping[str, ToolContract | Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -136,7 +185,24 @@ class GuardOptions:
     paths: PathPolicyOptions | Mapping[str, Any] | Literal[False] | None = None
     exclude_projects: Sequence[str] | None = None
     tools: ToolPolicyOptions | Mapping[str, Any] | None = None
+    egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None
+    untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None = None
     on_violation: Callable[[ViolationEvent], Any] | None = None
+
+
+@dataclass(frozen=True)
+class AllowedArgKeysCheckResult:
+    allowed: bool
+    unknown_keys: tuple[str, ...] = ()
+    invalid_shape: bool = False
+
+
+@dataclass(frozen=True)
+class UntrustedApplyResult(Generic[T]):
+    blocked: bool
+    payload: T
+    modified: bool = False
+    rule_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +217,78 @@ class OversizeCheckResult(Generic[T]):
     byte_length: int
     payload: T
     action: Literal["truncated", "blocked"] | None = None
+
+
+def coerce_untrusted_guard_options(
+    options: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None,
+) -> UntrustedGuardOptions | None:
+    if options is None or options is False:
+        return None
+    if isinstance(options, UntrustedGuardOptions):
+        return options
+    if not isinstance(options, Mapping):
+        raise TypeError(
+            "untrusted policy must be an UntrustedGuardOptions, mapping, False, or None."
+        )
+    raw_enabled = options.get("enabled", True)
+    raw_source = options.get("source_kind", options.get("sourceKind", "mcp_tool"))
+    raw_trusted = options.get("trusted_tools", options.get("trustedTools"))
+    raw_mode = options.get("mode", "frame")
+    if raw_mode not in ("frame", "block-high", "audit"):
+        raise ValueError(
+            f"Invalid untrusted mode {raw_mode!r}. Expected 'frame', 'block-high', or 'audit'."
+        )
+    raw_tag = options.get("boundary_tag", options.get("boundaryTag", "untrusted_data"))
+    raw_strip = options.get(
+        "strip_invisible_chars", options.get("stripInvisibleChars", True)
+    )
+    raw_redact = options.get("redact_secrets", options.get("redactSecrets", False))
+    raw_inj = options.get("injection_options", options.get("injectionOptions"))
+    return UntrustedGuardOptions(
+        enabled=bool(raw_enabled),
+        source_kind=raw_source,
+        trusted_tools=tuple(str(t) for t in raw_trusted)
+        if raw_trusted is not None
+        else None,
+        mode=raw_mode,
+        boundary_tag=str(raw_tag),
+        strip_invisible_chars=bool(raw_strip),
+        redact_secrets=bool(raw_redact),
+        injection_options=raw_inj,
+    )
+
+
+def coerce_tool_contract(
+    contract: ToolContract | Mapping[str, Any],
+) -> ToolContract:
+    if isinstance(contract, ToolContract):
+        return contract
+    if not isinstance(contract, Mapping):
+        raise TypeError("tool contract must be a ToolContract or mapping.")
+
+    raw_keys = contract.get("allowed_arg_keys", contract.get("allowedArgKeys"))
+    raw_paths = contract.get("paths", None)
+    raw_egress = contract.get("egress", None)
+    raw_untrusted = contract.get(
+        "untrusted_output", contract.get("untrustedOutput", None)
+    )
+    raw_max = contract.get("max_response_bytes", contract.get("maxResponseBytes"))
+    raw_oversize = contract.get("on_oversize", contract.get("onOversize"))
+    if raw_oversize is not None and raw_oversize not in ("truncate", "block"):
+        raise ValueError(
+            f"Invalid contract on_oversize {raw_oversize!r}. Expected 'truncate' or 'block'."
+        )
+
+    return ToolContract(
+        allowed_arg_keys=tuple(str(k) for k in raw_keys)
+        if raw_keys is not None
+        else None,
+        paths=raw_paths,
+        egress=raw_egress,
+        untrusted_output=raw_untrusted,
+        max_response_bytes=int(raw_max) if raw_max is not None else None,
+        on_oversize=raw_oversize,
+    )
 
 
 def coerce_tool_policy_options(
@@ -171,12 +309,21 @@ def coerce_tool_policy_options(
         raise ValueError(
             f"Invalid on_oversize {raw_oversize!r}. Expected 'truncate' or 'block'."
         )
+    raw_contracts = policy.get("contracts")
+    coerced_contracts: dict[str, ToolContract] | None = None
+    if raw_contracts is not None:
+        if not isinstance(raw_contracts, Mapping):
+            raise TypeError("tools.contracts must be a mapping of pattern -> ToolContract.")
+        coerced_contracts = {
+            str(pat): coerce_tool_contract(val) for pat, val in raw_contracts.items()
+        }
 
     return ToolPolicyOptions(
         allow=tuple(raw_allow) if raw_allow is not None else None,
         deny=tuple(raw_deny) if raw_deny is not None else None,
         max_response_bytes=int(raw_max) if raw_max is not None else None,
         on_oversize=raw_oversize,
+        contracts=coerced_contracts,
     )
 
 
@@ -194,6 +341,8 @@ def coerce_guard_options(
     raw_paths = options.get("paths", None)
     raw_excl = options.get("exclude_projects", options.get("excludeProjects"))
     raw_tools = options.get("tools", None)
+    raw_egress = options.get("egress", None)
+    raw_untrusted = options.get("untrusted", None)
     raw_on_violation = options.get("on_violation", options.get("onViolation"))
 
     return GuardOptions(
@@ -201,6 +350,8 @@ def coerce_guard_options(
         paths=raw_paths,
         exclude_projects=tuple(raw_excl) if raw_excl is not None else None,
         tools=coerce_tool_policy_options(raw_tools),
+        egress=raw_egress,
+        untrusted=raw_untrusted,
         on_violation=raw_on_violation,
     )
 
@@ -375,6 +526,536 @@ def resolve_effective_secret_options(
     if opts.secrets is None:
         return SecretScanOptions(mode="redact")
     return coerce_secret_scan_options(opts.secrets)
+
+
+def resolve_effective_egress_options(
+    options: GuardOptions | Mapping[str, Any] | None = None,
+) -> OutboundUrlPolicy | None:
+    opts = coerce_guard_options(options)
+    if opts.egress is None or opts.egress is False:
+        return None
+    return coerce_outbound_url_policy(opts.egress)
+
+
+def resolve_effective_untrusted_options(
+    options: GuardOptions | Mapping[str, Any] | None = None,
+) -> UntrustedGuardOptions | None:
+    opts = coerce_guard_options(options)
+    coerced = coerce_untrusted_guard_options(opts.untrusted)
+    if coerced is None or not coerced.enabled:
+        return None
+    return coerced
+
+
+def is_tool_trusted(
+    tool_name: str | None,
+    untrusted: UntrustedGuardOptions | None,
+) -> bool:
+    if not tool_name or untrusted is None or not untrusted.trusted_tools:
+        return False
+    return any(
+        tool_glob_to_regex(pattern).search(tool_name) is not None
+        for pattern in untrusted.trusted_tools
+    )
+
+
+def resolve_tool_contract(
+    tool_name: str,
+    policy: ToolPolicyOptions | Mapping[str, Any] | None = None,
+) -> ToolContract | None:
+    """Resolve the effective merged ToolContract for `tool_name` from `policy.contracts`.
+
+    Precedence: exact tool name > more-specific glob (more literal chars > fewer wildcards >
+    longer pattern > lexicographically earlier pattern).
+    """
+    eff_policy = coerce_tool_policy_options(policy)
+    if eff_policy is None or not eff_policy.contracts or not tool_name:
+        return None
+
+    matched: list[tuple[bool, int, int, str, ToolContract]] = []
+    for pattern, raw_contract in eff_policy.contracts.items():
+        if raw_contract is None:
+            continue
+        contract = coerce_tool_contract(raw_contract)
+        has_wildcard = "*" in pattern or "?" in pattern
+        if not has_wildcard:
+            if pattern == tool_name:
+                matched.append((True, len(pattern), 0, pattern, contract))
+        elif tool_glob_to_regex(pattern).search(tool_name) is not None:
+            wildcards = pattern.count("*") + pattern.count("?")
+            matched.append((False, len(pattern) - wildcards, wildcards, pattern, contract))
+
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return matched[0][4]
+
+    # Sort ascending by specificity so later entries override earlier entries;
+    # lexicographically earlier pattern wins tie-break (sorts later).
+    def _sort_key(
+        entry: tuple[bool, int, int, str, ToolContract],
+    ) -> tuple[int, int, int, int, tuple[int, ...]]:
+        is_exact, lit_count, wc_count, pat, _ = entry
+        inv_lex = tuple(-ord(ch) for ch in pat)
+        return (1 if is_exact else 0, lit_count, -wc_count, len(pat), inv_lex)
+
+    matched.sort(key=_sort_key)
+
+    allowed_arg_keys: tuple[str, ...] | None = None
+    paths_val: Any = None
+    egress_val: Any = None
+    untrusted_val: Any = None
+    max_bytes_val: int | None = None
+    on_oversize_val: OversizeAction | None = None
+
+    for _, _, _, _, c in matched:
+        if c.allowed_arg_keys is not None:
+            allowed_arg_keys = c.allowed_arg_keys
+        if c.paths is not None:
+            paths_val = c.paths
+        if c.egress is not None:
+            egress_val = c.egress
+        if c.untrusted_output is not None:
+            untrusted_val = c.untrusted_output
+        if c.max_response_bytes is not None:
+            max_bytes_val = c.max_response_bytes
+        if c.on_oversize is not None:
+            on_oversize_val = c.on_oversize
+
+    return ToolContract(
+        allowed_arg_keys=allowed_arg_keys,
+        paths=paths_val,
+        egress=egress_val,
+        untrusted_output=untrusted_val,
+        max_response_bytes=max_bytes_val,
+        on_oversize=on_oversize_val,
+    )
+
+
+def resolve_effective_path_options_for_tool(
+    options: GuardOptions | None,
+    contract: ToolContract | None,
+    global_path_options: PathPolicyOptions | None,
+) -> PathPolicyOptions | None:
+    if contract is None or contract.paths is None:
+        return global_path_options
+    if contract.paths is False:
+        return None
+    base = coerce_path_policy_options(contract.paths)
+    if options is not None and options.exclude_projects:
+        combined = tuple(base.exclude_projects or ()) + tuple(options.exclude_projects)
+        return PathPolicyOptions(
+            allow_roots=base.allow_roots,
+            deny_globs=base.deny_globs,
+            use_default_deny_globs=base.use_default_deny_globs,
+            case_sensitive_globs=base.case_sensitive_globs,
+            exclude_projects=combined,
+            base_dir=base.base_dir,
+            max_depth=base.max_depth,
+            max_path_length=base.max_path_length,
+        )
+    return base
+
+
+def resolve_effective_egress_options_for_tool(
+    contract: ToolContract | None,
+    global_egress_options: OutboundUrlPolicy | None,
+) -> OutboundUrlPolicy | None:
+    if contract is None or contract.egress is None:
+        return global_egress_options
+    if contract.egress is False:
+        return None
+    return coerce_outbound_url_policy(contract.egress)
+
+
+def resolve_effective_untrusted_options_for_tool(
+    tool_name: str | None,
+    options: GuardOptions | None,
+    contract: ToolContract | None,
+    global_untrusted_options: UntrustedGuardOptions | None,
+) -> UntrustedGuardOptions | None:
+    global_raw = (
+        coerce_untrusted_guard_options(options.untrusted)
+        if options is not None and options.untrusted not in (None, False)
+        else None
+    )
+
+    if contract is not None and contract.untrusted_output is not None:
+        uo = contract.untrusted_output
+        if uo is False:
+            return None
+        if uo is True:
+            if global_raw is not None:
+                return UntrustedGuardOptions(
+                    enabled=True,
+                    source_kind=global_raw.source_kind,
+                    trusted_tools=None,
+                    mode=global_raw.mode,
+                    boundary_tag=global_raw.boundary_tag,
+                    strip_invisible_chars=global_raw.strip_invisible_chars,
+                    redact_secrets=global_raw.redact_secrets,
+                    injection_options=global_raw.injection_options,
+                )
+            return UntrustedGuardOptions(enabled=True)
+
+        # Mapping or UntrustedGuardOptions
+        if isinstance(uo, Mapping):
+            merged_dict: dict[str, Any] = {}
+            if global_raw is not None:
+                merged_dict = {
+                    "source_kind": global_raw.source_kind,
+                    "mode": global_raw.mode,
+                    "boundary_tag": global_raw.boundary_tag,
+                    "strip_invisible_chars": global_raw.strip_invisible_chars,
+                    "redact_secrets": global_raw.redact_secrets,
+                    "injection_options": global_raw.injection_options,
+                }
+            merged_dict.update(dict(uo))
+            coerced = coerce_untrusted_guard_options(merged_dict)
+        else:
+            coerced = coerce_untrusted_guard_options(uo)
+        if coerced is None or not coerced.enabled:
+            return None
+        return coerced
+
+    if global_untrusted_options is None:
+        return None
+    if is_tool_trusted(tool_name, global_untrusted_options):
+        return None
+    return global_untrusted_options
+
+
+def check_allowed_arg_keys(
+    args: Any,
+    allowed_arg_keys: Sequence[str],
+) -> AllowedArgKeysCheckResult:
+    """Validate top-level argument keys against a tool contract's `allowed_arg_keys`.
+
+    Fails closed on unknown keys or non-mapping argument payloads.
+    """
+    if args is None:
+        return AllowedArgKeysCheckResult(allowed=True)
+    if not isinstance(args, Mapping):
+        return AllowedArgKeysCheckResult(allowed=False, invalid_shape=True)
+    allowed_set = set(allowed_arg_keys)
+    unknown = tuple(str(k) for k in args.keys() if str(k) not in allowed_set)
+    if unknown:
+        return AllowedArgKeysCheckResult(allowed=False, unknown_keys=unknown)
+    return AllowedArgKeysCheckResult(allowed=True)
+
+
+def _emit_injection_findings(
+    options: GuardOptions | None,
+    matches: Sequence[PromptInjectionMatch],
+    action: Literal["blocked", "audited"],
+    *,
+    method: str | None = None,
+    tool_name: str | None = None,
+    field_path: str | None = None,
+) -> None:
+    if not matches:
+        emit_violation(
+            options,
+            rule_id="pi_high_risk_injection",
+            category="injection",
+            direction="outbound",
+            action=action,
+            method=method,
+            tool_name=tool_name,
+            field_path=field_path or None,
+            match_count=1,
+        )
+        return
+    counts_by_rule: dict[str, int] = {}
+    for m in matches:
+        counts_by_rule[m.rule_id] = counts_by_rule.get(m.rule_id, 0) + 1
+    for rule_id, match_count in counts_by_rule.items():
+        emit_violation(
+            options,
+            rule_id=rule_id,
+            category="injection",
+            direction="outbound",
+            action=action,
+            method=method,
+            tool_name=tool_name,
+            field_path=field_path or None,
+            match_count=match_count,
+        )
+
+
+def _first_high_injection_rule_id(matches: Sequence[PromptInjectionMatch]) -> str:
+    for m in matches:
+        if m.severity == "high":
+            return m.rule_id
+    return matches[0].rule_id if matches else "pi_high_risk_injection"
+
+
+def apply_untrusted_output_policy(
+    payload: T,
+    untrusted_opts: UntrustedGuardOptions,
+    options: GuardOptions | None,
+    secret_options: SecretScanOptions | None,
+    *,
+    method: str | None = None,
+    tool_name: str | None = None,
+    resource_uri: str | None = None,
+    allow_plain_string: bool = False,
+) -> UntrustedApplyResult[T]:
+    """Apply opt-in untrusted framing, injection scanning, double-wrap avoidance,
+    and `block-high` enforcement to outbound `tools/call` and `resources/read` payloads.
+    """
+    mode = untrusted_opts.mode
+    boundary_tag = untrusted_opts.boundary_tag
+    source_kind = untrusted_opts.source_kind
+    strip_invisible = untrusted_opts.strip_invisible_chars
+    redact_secrets = untrusted_opts.redact_secrets
+    injection_options = untrusted_opts.injection_options
+
+    def _process_text(
+        text: str, origin: str, field_path: str
+    ) -> tuple[bool, str | None, str, bool]:
+        # Returns (blocked, block_rule_id, out_text, changed)
+        extracted = extract_wrapped_untrusted_body(text, boundary_tag)
+        if extracted.wrapped:
+            body_scan = scan_prompt_injection(extracted.body or "", injection_options)
+            is_high = (
+                body_scan.risk_level == "high" or extracted.declared_risk == "high"
+            )
+            if mode == "block-high" and is_high:
+                high_matches = [m for m in body_scan.matches if m.severity == "high"]
+                _emit_injection_findings(
+                    options,
+                    high_matches or body_scan.matches,
+                    "blocked",
+                    method=method,
+                    tool_name=tool_name,
+                    field_path=field_path,
+                )
+                return (
+                    True,
+                    _first_high_injection_rule_id(body_scan.matches),
+                    text,
+                    False,
+                )
+            if body_scan.flagged:
+                _emit_injection_findings(
+                    options,
+                    body_scan.matches,
+                    "audited",
+                    method=method,
+                    tool_name=tool_name,
+                    field_path=field_path,
+                )
+            return (False, None, text, False)
+
+        if mode == "audit":
+            scan = scan_prompt_injection(text, injection_options)
+            if scan.flagged:
+                _emit_injection_findings(
+                    options,
+                    scan.matches,
+                    "audited",
+                    method=method,
+                    tool_name=tool_name,
+                    field_path=field_path,
+                )
+            return (False, None, text, False)
+
+        env = wrap_untrusted_content(
+            text,
+            source_kind=source_kind,
+            origin=origin,
+            boundary_tag=boundary_tag,
+            scan_injection=True,
+            injection_options=injection_options,
+            strip_invisible_chars=strip_invisible,
+            redact_secrets=redact_secrets,
+            secret_options=secret_options,
+        )
+
+        if mode == "block-high" and env.injection_scan.risk_level == "high":
+            high_matches = [
+                m for m in env.injection_scan.matches if m.severity == "high"
+            ]
+            _emit_injection_findings(
+                options,
+                high_matches or env.injection_scan.matches,
+                "blocked",
+                method=method,
+                tool_name=tool_name,
+                field_path=field_path,
+            )
+            return (
+                True,
+                _first_high_injection_rule_id(env.injection_scan.matches),
+                text,
+                False,
+            )
+
+        if env.injection_scan.flagged:
+            _emit_injection_findings(
+                options,
+                env.injection_scan.matches,
+                "audited",
+                method=method,
+                tool_name=tool_name,
+                field_path=field_path,
+            )
+
+        return (False, None, env.framed_text, True)
+
+    # Case 1: Dict CallToolResult (`content: [...]`)
+    if (
+        isinstance(payload, dict)
+        and isinstance(payload.get("content"), list)
+        and (method is None or method == "tools/call")
+    ):
+        origin = f"mcp_tool:{tool_name}" if tool_name else "mcp_tool"
+        items: list[Any] = payload["content"]
+        modified = False
+        new_content = list(items)
+        for idx, item in enumerate(items):
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                blocked, rule_id, out_text, changed = _process_text(
+                    item["text"], origin, f"content[{idx}].text"
+                )
+                if blocked:
+                    return UntrustedApplyResult(
+                        blocked=True, payload=payload, modified=False, rule_id=rule_id
+                    )
+                if changed:
+                    modified = True
+                    new_content[idx] = {**item, "text": out_text}
+        if modified:
+            return UntrustedApplyResult(
+                blocked=False,
+                payload={**payload, "content": new_content},  # type: ignore[arg-type]
+                modified=True,
+            )
+        return UntrustedApplyResult(blocked=False, payload=payload, modified=False)
+
+    # Case 2: Dict ReadResourceResult (`contents: [...]`)
+    if (
+        isinstance(payload, dict)
+        and isinstance(payload.get("contents"), list)
+        and (method is None or method == "resources/read")
+    ):
+        items = payload["contents"]
+        modified = False
+        new_contents = list(items)
+        for idx, item in enumerate(items):
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                raw_uri = item.get("uri")
+                origin = (
+                    raw_uri
+                    if isinstance(raw_uri, str) and raw_uri
+                    else (resource_uri or "mcp_resource")
+                )
+                blocked, rule_id, out_text, changed = _process_text(
+                    item["text"], origin, f"contents[{idx}].text"
+                )
+                if blocked:
+                    return UntrustedApplyResult(
+                        blocked=True, payload=payload, modified=False, rule_id=rule_id
+                    )
+                if changed:
+                    modified = True
+                    new_contents[idx] = {**item, "text": out_text}
+        if modified:
+            return UntrustedApplyResult(
+                blocked=False,
+                payload={**payload, "contents": new_contents},  # type: ignore[arg-type]
+                modified=True,
+            )
+        return UntrustedApplyResult(blocked=False, payload=payload, modified=False)
+
+    # Case 3: Dataclass / SDK object with `.content` list (e.g. FastMCP / mcp SDK CallToolResult)
+    if (
+        not isinstance(payload, (str, bytes, dict, list, tuple))
+        and hasattr(payload, "content")
+        and isinstance(getattr(payload, "content", None), list)
+        and (method is None or method == "tools/call")
+    ):
+        origin = f"mcp_tool:{tool_name}" if tool_name else "mcp_tool"
+        items = list(getattr(payload, "content"))
+        modified = False
+        new_content = list(items)
+        for idx, item in enumerate(items):
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                blocked, rule_id, out_text, changed = _process_text(
+                    item["text"], origin, f"content[{idx}].text"
+                )
+                if blocked:
+                    return UntrustedApplyResult(
+                        blocked=True, payload=payload, modified=False, rule_id=rule_id
+                    )
+                if changed:
+                    modified = True
+                    new_content[idx] = {**item, "text": out_text}
+            elif (
+                getattr(item, "type", None) == "text"
+                and isinstance(getattr(item, "text", None), str)
+            ):
+                blocked, rule_id, out_text, changed = _process_text(
+                    getattr(item, "text"), origin, f"content[{idx}].text"
+                )
+                if blocked:
+                    return UntrustedApplyResult(
+                        blocked=True, payload=payload, modified=False, rule_id=rule_id
+                    )
+                if changed:
+                    modified = True
+                    if dataclasses.is_dataclass(item) and not isinstance(item, type):
+                        new_content[idx] = dataclasses.replace(item, text=out_text)
+                    else:
+                        try:
+                            setattr(item, "text", out_text)
+                            new_content[idx] = item
+                        except Exception:
+                            new_content[idx] = {"type": "text", "text": out_text}
+        if modified:
+            if dataclasses.is_dataclass(payload) and not isinstance(payload, type):
+                return UntrustedApplyResult(
+                    blocked=False,
+                    payload=dataclasses.replace(payload, content=new_content),  # type: ignore[arg-type]
+                    modified=True,
+                )
+            try:
+                setattr(payload, "content", new_content)
+                return UntrustedApplyResult(
+                    blocked=False, payload=payload, modified=True
+                )
+            except Exception:
+                return UntrustedApplyResult(
+                    blocked=False,
+                    payload={"content": new_content},  # type: ignore[arg-type]
+                    modified=True,
+                )
+        return UntrustedApplyResult(blocked=False, payload=payload, modified=False)
+
+    # Case 4: Plain string return value (for `guard_tool`)
+    if allow_plain_string and isinstance(payload, str):
+        origin = f"mcp_tool:{tool_name}" if tool_name else "mcp_tool"
+        blocked, rule_id, out_text, changed = _process_text(payload, origin, "")
+        if blocked:
+            return UntrustedApplyResult(
+                blocked=True, payload=payload, modified=False, rule_id=rule_id
+            )
+        return UntrustedApplyResult(
+            blocked=False,
+            payload=out_text,  # type: ignore[arg-type]
+            modified=changed,
+        )
+
+    return UntrustedApplyResult(blocked=False, payload=payload, modified=False)
 
 
 def _utf8_byte_len(text: str) -> int:

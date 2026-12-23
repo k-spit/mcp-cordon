@@ -83,8 +83,19 @@ server.tool(
 Use `mcp-cordon wrap` directly inside Claude Desktop, Cursor, or any MCP client config:
 
 ```bash
-npx mcp-cordon wrap --allow-root "$PWD" --exclude-project corp --deny-tool "delete_*" -- npx -y @modelcontextprotocol/server-filesystem "$PWD"
+npx mcp-cordon wrap \
+  --allow-root "$PWD" \
+  --exclude-project corp \
+  --deny-tool "delete_*" \
+  --allow-domain api.example.com \
+  --block-host internal.example.com \
+  --block-cidr 192.168.50.0/24 \
+  --frame-untrusted \
+  --trusted-tool "internal_*" \
+  -- npx -y @modelcontextprotocol/server-filesystem "$PWD"
 ```
+
+Add `--block-high-injection` to block outbound tool/resource responses containing high-risk prompt injections with JSON-RPC `-32001` (while framing benign/lower-risk outputs).
 
 Scan or redact files / stdin in CI or local hooks:
 
@@ -250,13 +261,53 @@ interface GuardOptions {
   /** Top-level shorthand merged into `paths.excludeProjects`. */
   excludeProjects?: string[];
 
-  /** Tool allow/deny globs and outbound payload caps. */
+  /** Tool allow/deny globs, per-tool capability contracts, and outbound payload caps. */
   tools?: {
     allow?: string[];                        // permitted tool name globs (e.g. ['read_*'])
     deny?: string[];                         // blocked tool name globs (always overrides allow)
     maxResponseBytes?: number;               // UTF-8 byte cap on outbound tool/resource results
     onOversize?: 'truncate' | 'block';       // default: 'truncate'
+    contracts?: Record<                      // per-tool capability contracts (exact tool name or glob)
+      string,
+      {
+        allowedArgKeys?: string[];           // fail-closed argument key allowlist (rejects with ruleId 'unknown_arg_key')
+        paths?: PathPolicyOptions | false;   // per-tool path policy override (`false` disables paths)
+        egress?: OutboundUrlPolicy | false;  // per-tool egress URL policy override (`false` disables egress)
+        untrustedOutput?: boolean | UntrustedGuardOptions; // per-tool untrusted framing/scanning override
+        maxResponseBytes?: number;           // per-tool UTF-8 byte cap override
+        onOversize?: 'truncate' | 'block';   // per-tool oversize action override
+      }
+    >;
   };
+
+  /**
+   * Opt-in inbound outbound-URL / SSRF validation policy.
+   * When active, validates URL-like keys (`url`, `urls`, `uri`, `uris`, `endpoint`, `webhook`,
+   * `callback`, `targetUrl`, `*Url`, `*Uri`) and `http(s)://` string values across `tools/call`,
+   * `resources/read`, and `prompts/get` via `checkOutboundUrl` before execution (closing the
+   * `paths` `https://` pass-through). Emits `ViolationEvent(category: 'egress', action: 'blocked')`
+   * and returns JSON-RPC `-32001` on denial. Unset or `false` disables egress checks.
+   */
+  egress?: OutboundUrlPolicy | false;
+
+  /**
+   * Opt-in outbound untrusted-content framing and prompt-injection protection.
+   * Wraps outbound `tools/call` and `resources/read` text via `wrapUntrustedContent`, skips
+   * `trustedTools` globs, avoids double-wrapping genuine envelopes, emits `ViolationEvent(category: 'injection')`
+   * when flagged, and blocks with `-32001` when `mode === 'block-high'` and `riskLevel === 'high'`.
+   */
+  untrusted?:
+    | false
+    | {
+        enabled?: boolean;                   // default: true when object is provided
+        sourceKind?: UntrustedSourceKind;    // default: 'mcp_tool'
+        trustedTools?: string[];             // tool name globs exempt from framing/scanning
+        mode?: 'frame' | 'block-high' | 'audit'; // default: 'frame'
+        boundaryTag?: string;                // default: 'untrusted_data'
+        stripInvisibleChars?: boolean;       // default: true
+        redactSecrets?: boolean;             // default: false
+        injectionOptions?: PromptInjectionScanOptions;
+      };
 
   /** Fail-closed repo-lane & sink isolation policy. */
   lanes?: LaneIsolationPolicyOptions;
@@ -265,6 +316,20 @@ interface GuardOptions {
   onViolation?: (event: ViolationEvent) => void;
 }
 ```
+
+### Per-Tool Capability Contracts (`tools.contracts`) Precedence
+
+`tools.contracts` lets you bind least-privilege boundaries per exact tool name or glob pattern (`*`, `?`). Evaluation follows strict, deterministic precedence:
+
+1. **Tool allow/deny always runs first**: `tools.deny` > `tools.allow` > `tools.contracts`. A tool blocked by `tools.deny` or excluded by `tools.allow` is always rejected before any contract is consulted.
+2. **Exact contract key wins over glob patterns**: Within `tools.contracts`, an exact tool-name entry (`fetch_doc`) has strictly higher precedence than any glob entry (`fetch_*`, `*`). Among multiple matching globs, specificity is ordered by:
+   - More literal (non-wildcard) characters first,
+   - Fewer wildcard characters (`*`, `?`) next,
+   - Longer pattern length next,
+   - Lexicographically earlier pattern as the final deterministic tie-breaker.
+   Matching contracts merge field-by-field from least-specific to most-specific so exact/narrower entries override broader globs (including explicit `false` to disable a field).
+3. **Contract fields override global `GuardOptions` defaults**: For the matched tool, contract `paths`, `egress`, `untrustedOutput`, `maxResponseBytes`, and `onOversize` override the corresponding global `GuardOptions` settings. Setting `untrustedOutput: true` or an object on a contract also overrides global `untrusted.trustedTools`.
+4. **Fail-closed `allowedArgKeys`**: Whenever `allowedArgKeys` is declared on the winning contract (including `[]`), any unknown top-level key in `params.arguments` (or non-object argument payload) is rejected before execution with `ruleId: 'unknown_arg_key'`, `category: 'tool'`, and JSON-RPC `-32001`.
 
 ### Blocked JSON-RPC Error Contract
 

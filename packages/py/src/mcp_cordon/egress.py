@@ -5,8 +5,10 @@ Strictly zero runtime dependencies and zero network I/O.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
+import types
 import unicodedata
 from dataclasses import dataclass, replace
 from typing import AbstractSet, Any, Literal, Mapping, Sequence
@@ -42,6 +44,7 @@ OutboundUrlDenyReason = Literal[
 DEFAULT_ALLOWED_PROTOCOLS: tuple[str, ...] = ("https:",)
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_MAX_URL_LENGTH = 8192
+DEFAULT_MAX_URL_INSPECT_DEPTH = 64
 
 _PROTOCOL_DEFAULT_PORTS: dict[str, int] = {
     "https:": 443,
@@ -203,6 +206,13 @@ class HttpHeaderValidationResult:
     reason: Literal["invalid_header_name", "invalid_header_value"] | None = None
     rule_id: str | None = None
     header_name: str | None = None
+
+
+@dataclass(frozen=True)
+class UrlViolationFinding:
+    field_path: str
+    reason: OutboundUrlDenyReason | Literal["max_depth_exceeded"]
+    rule_id: str
 
 
 def _coerce_ip_check_options(
@@ -2018,3 +2028,154 @@ def validate_http_headers(headers: Mapping[str, Any]) -> HttpHeaderValidationRes
                 )
 
     return HttpHeaderValidationResult(valid=True)
+
+
+def coerce_outbound_url_policy(
+    policy: OutboundUrlPolicy | Mapping[str, Any] | None,
+) -> OutboundUrlPolicy:
+    """Normalize an OutboundUrlPolicy from a dataclass, mapping (snake/camelCase), or None."""
+    return _coerce_outbound_url_policy(policy)
+
+
+_URL_LIKE_KEYS: frozenset[str] = frozenset(
+    {
+        "url",
+        "urls",
+        "uri",
+        "uris",
+        "endpoint",
+        "endpoints",
+        "webhook",
+        "webhooks",
+        "callback",
+        "callbacks",
+        "targeturl",
+        "target_url",
+        "targeturi",
+        "target_uri",
+    }
+)
+
+_URL_KEY_SUFFIX_RE = re.compile(
+    r"(?:url|urls|uri|uris|endpoint|endpoints|webhook|webhooks|callback|callbacks)$",
+    re.IGNORECASE,
+)
+
+_URL_WS_CONTROL_STRIP_RE = re.compile(r"[\x00-\x20]+")
+_HTTP_URL_PREFIX_RE = re.compile(r"\Ahttps?://", re.IGNORECASE)
+
+
+def is_url_like_key(key: str) -> bool:
+    """Return True when an argument key denotes a URL/URI/endpoint/webhook/callback field."""
+    return key.lower() in _URL_LIKE_KEYS or _URL_KEY_SUFFIX_RE.search(key) is not None
+
+
+def is_http_url_string(value: str) -> bool:
+    """Return True when a string value is an http:// or https:// URL (even with obfuscated whitespace/controls)."""
+    stripped = _URL_WS_CONTROL_STRIP_RE.sub("", value)
+    return _HTTP_URL_PREFIX_RE.match(stripped) is not None
+
+
+def inspect_value_urls(
+    value: Any,
+    policy: OutboundUrlPolicy | Mapping[str, Any],
+    max_depth: int = DEFAULT_MAX_URL_INSPECT_DEPTH,
+) -> list[UrlViolationFinding]:
+    """Recursively inspect a value for outbound URL policy violations.
+
+    Validates strings under URL-like keys (`url`, `urls`, `uri`, `uris`, `endpoint`,
+    `webhook`, `callback`, `targetUrl`, `*Url`, `*Uri`) as well as any `http(s)://`
+    string value under any key. Fails closed if recursion depth exceeds `max_depth`.
+    """
+    eff_policy = _coerce_outbound_url_policy(policy)
+    findings: list[UrlViolationFinding] = []
+    seen: set[int] = set()
+
+    def _inspect_str(text: str, field_path: str) -> None:
+        res = check_outbound_url(text, eff_policy)
+        if not res.allowed:
+            findings.append(
+                UrlViolationFinding(
+                    field_path=field_path,
+                    reason=res.reason or "invalid_url",
+                    rule_id=res.rule_id or "egress_denied",
+                )
+            )
+
+    def _walk(node: Any, field_path: str, under_url_key: bool, depth: int) -> None:
+        if isinstance(node, str):
+            if under_url_key or is_http_url_string(node):
+                _inspect_str(node, field_path)
+            return
+
+        if node is None or isinstance(node, (bool, int, float, bytes, bytearray)):
+            return
+
+        if isinstance(
+            node,
+            (
+                type,
+                types.ModuleType,
+                types.FunctionType,
+                types.MethodType,
+                types.BuiltinFunctionType,
+                types.BuiltinMethodType,
+            ),
+        ):
+            return
+
+        if depth > max_depth:
+            findings.append(
+                UrlViolationFinding(
+                    field_path=field_path,
+                    reason="max_depth_exceeded",
+                    rule_id="egress_max_depth_exceeded",
+                )
+            )
+            return
+
+        obj_id = id(node)
+        if obj_id in seen:
+            return
+        seen.add(obj_id)
+
+        if isinstance(node, Mapping):
+            for raw_k, val in node.items():
+                key = str(raw_k)
+                child_path = f"{field_path}.{key}" if field_path else key
+                key_is_url = under_url_key or is_url_like_key(key)
+                _walk(val, child_path, key_is_url, depth + 1)
+            return
+
+        if isinstance(node, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(node):
+                child_path = f"{field_path}[{idx}]" if field_path else f"[{idx}]"
+                _walk(item, child_path, under_url_key, depth + 1)
+            return
+
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for f in dataclasses.fields(node):
+                child_path = f"{field_path}.{f.name}" if field_path else f.name
+                key_is_url = under_url_key or is_url_like_key(f.name)
+                try:
+                    val = getattr(node, f.name)
+                except Exception:
+                    continue
+                _walk(val, child_path, key_is_url, depth + 1)
+            return
+
+        try:
+            raw_dict = object.__getattribute__(node, "__dict__")
+        except Exception:
+            raw_dict = None
+        if isinstance(raw_dict, dict):
+            for key, val in raw_dict.items():
+                if isinstance(key, str) and not (
+                    key.startswith("__") and key.endswith("__")
+                ):
+                    child_path = f"{field_path}.{key}" if field_path else key
+                    key_is_url = under_url_key or is_url_like_key(key)
+                    _walk(val, child_path, key_is_url, depth + 1)
+
+    _walk(value, "", False, 0)
+    return findings

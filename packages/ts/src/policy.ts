@@ -1,6 +1,15 @@
+import type { OutboundUrlPolicy } from './egress.js';
 import type { LaneIsolationPolicyOptions } from './lanes.js';
 import type { PathPolicyOptions } from './paths.js';
 import type { SecretScanOptions } from './secrets.js';
+import {
+  extractWrappedUntrustedBody,
+  scanPromptInjection,
+  wrapUntrustedContent,
+  type PromptInjectionMatch,
+  type PromptInjectionScanOptions,
+  type UntrustedSourceKind,
+} from './untrusted.js';
 
 export const MCP_CORDON_BLOCKED_CODE = -32001;
 
@@ -33,6 +42,70 @@ export interface ViolationEvent {
   timestamp: string;
 }
 
+export type UntrustedGuardMode = 'frame' | 'block-high' | 'audit';
+
+export interface UntrustedGuardOptions {
+  /**
+   * Enable outbound untrusted content framing/scanning.
+   * Defaults to `true` when an options object is supplied; set `false` to disable.
+   */
+  enabled?: boolean;
+  /** Provenance sourceKind passed to `wrapUntrustedContent`. Defaults to `'mcp_tool'`. */
+  sourceKind?: UntrustedSourceKind;
+  /** Glob patterns of tool names exempt from untrusted framing/scanning. */
+  trustedTools?: string[];
+  /**
+   * Enforcement mode:
+   * - `'frame'` (default): wrap untrusted text in provenance delimiters and emit `injection` telemetry if flagged.
+   * - `'block-high'`: block with JSON-RPC `-32001` when `riskLevel === 'high'`; otherwise frame.
+   * - `'audit'`: scan and emit `injection` telemetry without wrapping or blocking.
+   */
+  mode?: UntrustedGuardMode;
+  /** XML-like delimiter tag name. Defaults to `'untrusted_data'`. */
+  boundaryTag?: string;
+  /** Strip invisible bidi/zero-width/tag characters before framing. Defaults to `true`. */
+  stripInvisibleChars?: boolean;
+  /** Redact detected secrets inside wrapped untrusted text. Defaults to `false`. */
+  redactSecrets?: boolean;
+  /** Optional prompt-injection scan options forwarded to `wrapUntrustedContent` / `scanPromptInjection`. */
+  injectionOptions?: PromptInjectionScanOptions;
+}
+
+/**
+ * Per-tool capability contract declared under `tools.contracts[pattern]`.
+ *
+ * Precedence rules:
+ * 1. `tools.deny` > `tools.allow` > `tools.contracts` (allow/deny always runs first).
+ * 2. Within `tools.contracts`, exact tool-name matches take precedence over glob patterns (`*`, `?`).
+ *    Among matching globs, higher specificity wins: more literal (non-wildcard) characters,
+ *    then fewer wildcards, then longer pattern length, then lexicographically earlier pattern.
+ *    Fields merge from least-specific to most-specific match, and an explicit `false` disables that field.
+ * 3. Contract fields (`paths`, `egress`, `untrustedOutput`, `maxResponseBytes`, `onOversize`)
+ *    override global `GuardOptions` defaults for the matched tool. `untrustedOutput` on a contract
+ *    also overrides global `untrusted.trustedTools`.
+ * 4. When `allowedArgKeys` is declared (including `[]`), unknown top-level argument keys or
+ *    non-object argument payloads fail closed with `ruleId: 'unknown_arg_key'`.
+ */
+export interface ToolContract {
+  /** Explicit allowlist of permitted top-level argument keys (fail-closed when declared). */
+  allowedArgKeys?: string[];
+  /** Per-tool path confinement override (`false` disables path checks for this tool). */
+  paths?: PathPolicyOptions | false;
+  /** Per-tool outbound URL / SSRF policy override (`false` disables egress checks for this tool). */
+  egress?: OutboundUrlPolicy | false;
+  /**
+   * Per-tool untrusted-output override:
+   * - `true`: force-enable framing for this tool (inherits global untrusted settings/defaults, overrides `trustedTools`).
+   * - `false`: disable untrusted framing/scanning for this tool.
+   * - `UntrustedGuardOptions`: override settings for this tool (overrides `trustedTools`).
+   */
+  untrustedOutput?: boolean | UntrustedGuardOptions;
+  /** Per-tool outbound response byte cap override (overrides `tools.maxResponseBytes`). */
+  maxResponseBytes?: number;
+  /** Per-tool oversize action override (overrides `tools.onOversize`). */
+  onOversize?: 'truncate' | 'block';
+}
+
 export interface ToolPolicyOptions {
   /** Allowlist of permitted tool names or glob patterns (e.g. ['read_*', 'search']). */
   allow?: string[];
@@ -42,6 +115,8 @@ export interface ToolPolicyOptions {
   maxResponseBytes?: number;
   /** Action to take when a response exceeds maxResponseBytes. Defaults to 'truncate'. */
   onOversize?: 'truncate' | 'block';
+  /** Per-tool capability contracts keyed by exact tool name or glob pattern (`*`, `?`). */
+  contracts?: Record<string, ToolContract>;
 }
 
 export interface GuardOptions {
@@ -51,12 +126,22 @@ export interface GuardOptions {
   paths?: PathPolicyOptions | false;
   /** Shorthand for `paths.excludeProjects` (merged if both are provided). */
   excludeProjects?: string[];
-  /** Tool allow/deny and outbound response size caps. */
+  /** Tool allow/deny, capability contracts, and outbound response size caps. */
   tools?: ToolPolicyOptions;
+  /** Opt-in inbound outbound-URL / SSRF validation policy. Unset or `false` disables egress checks. */
+  egress?: OutboundUrlPolicy | false;
+  /** Opt-in outbound untrusted content framing & prompt-injection detection policy. Unset or `false` disables it. */
+  untrusted?: UntrustedGuardOptions | false;
   /** Fail-closed repo-lane & sink isolation policy. */
   lanes?: LaneIsolationPolicyOptions;
   /** Telemetry callback invoked on every security finding or enforcement action. */
   onViolation?: (event: ViolationEvent) => void;
+}
+
+export interface AllowedArgKeysCheckResult {
+  allowed: boolean;
+  unknownKeys: string[];
+  invalidShape?: boolean;
 }
 
 export interface ToolPolicyCheckResult {
@@ -213,6 +298,523 @@ export function resolveEffectiveSecretOptions(
     mode: 'redact',
     ...(options?.secrets ?? {}),
   };
+}
+
+export function resolveEffectiveEgressOptions(
+  options?: GuardOptions
+): OutboundUrlPolicy | undefined {
+  if (!options?.egress) {
+    return undefined;
+  }
+  return options.egress;
+}
+
+export function resolveEffectiveUntrustedOptions(
+  options?: GuardOptions
+): UntrustedGuardOptions | undefined {
+  if (!options?.untrusted) {
+    return undefined;
+  }
+  if (options.untrusted.enabled === false) {
+    return undefined;
+  }
+  return {
+    enabled: true,
+    sourceKind: 'mcp_tool',
+    mode: 'frame',
+    boundaryTag: 'untrusted_data',
+    stripInvisibleChars: true,
+    redactSecrets: false,
+    ...options.untrusted,
+  };
+}
+
+export function isToolTrusted(
+  toolName: string | undefined,
+  untrusted?: UntrustedGuardOptions
+): boolean {
+  if (!toolName || !untrusted?.trustedTools || untrusted.trustedTools.length === 0) {
+    return false;
+  }
+  return untrusted.trustedTools.some((pattern) =>
+    toolGlobToRegExp(pattern).test(toolName)
+  );
+}
+
+interface ContractMatchEntry {
+  pattern: string;
+  isExact: boolean;
+  literalCount: number;
+  wildcardCount: number;
+  contract: ToolContract;
+}
+
+function compareContractSpecificityAsc(
+  a: ContractMatchEntry,
+  b: ContractMatchEntry
+): number {
+  if (a.isExact !== b.isExact) {
+    return a.isExact ? 1 : -1;
+  }
+  if (a.literalCount !== b.literalCount) {
+    return a.literalCount - b.literalCount;
+  }
+  if (a.wildcardCount !== b.wildcardCount) {
+    return b.wildcardCount - a.wildcardCount;
+  }
+  if (a.pattern.length !== b.pattern.length) {
+    return a.pattern.length - b.pattern.length;
+  }
+  // Lexicographically earlier pattern has higher precedence -> comes later in ascending merge order.
+  return b.pattern.localeCompare(a.pattern);
+}
+
+/**
+ * Resolves the effective merged `ToolContract` for `toolName` from `policy.contracts`.
+ *
+ * Precedence: exact tool name > more-specific glob (more literal chars > fewer wildcards >
+ * longer pattern > lexicographically earlier pattern). Matched contracts merge from least-specific
+ * to most-specific so exact/more-specific fields override broader globs.
+ */
+export function resolveToolContract(
+  toolName: string,
+  policy?: ToolPolicyOptions
+): ToolContract | undefined {
+  const contracts = policy?.contracts;
+  if (!contracts || !toolName) {
+    return undefined;
+  }
+
+  const matched: ContractMatchEntry[] = [];
+  for (const [pattern, contract] of Object.entries(contracts)) {
+    if (!contract) continue;
+    const hasWildcard = pattern.includes('*') || pattern.includes('?');
+    if (!hasWildcard) {
+      if (pattern === toolName) {
+        matched.push({
+          pattern,
+          isExact: true,
+          literalCount: pattern.length,
+          wildcardCount: 0,
+          contract,
+        });
+      }
+    } else if (toolGlobToRegExp(pattern).test(toolName)) {
+      let wildcardCount = 0;
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i]!;
+        if (ch === '*' || ch === '?') {
+          wildcardCount++;
+        }
+      }
+      matched.push({
+        pattern,
+        isExact: false,
+        literalCount: pattern.length - wildcardCount,
+        wildcardCount,
+        contract,
+      });
+    }
+  }
+
+  if (matched.length === 0) {
+    return undefined;
+  }
+  if (matched.length === 1) {
+    return matched[0]!.contract;
+  }
+
+  matched.sort(compareContractSpecificityAsc);
+
+  const merged: ToolContract = {};
+  for (const entry of matched) {
+    const c = entry.contract;
+    if (c.allowedArgKeys !== undefined) {
+      merged.allowedArgKeys = c.allowedArgKeys;
+    }
+    if (c.paths !== undefined) {
+      merged.paths = c.paths;
+    }
+    if (c.egress !== undefined) {
+      merged.egress = c.egress;
+    }
+    if (c.untrustedOutput !== undefined) {
+      merged.untrustedOutput = c.untrustedOutput;
+    }
+    if (c.maxResponseBytes !== undefined) {
+      merged.maxResponseBytes = c.maxResponseBytes;
+    }
+    if (c.onOversize !== undefined) {
+      merged.onOversize = c.onOversize;
+    }
+  }
+  return merged;
+}
+
+export function resolveEffectivePathOptionsForTool(
+  options: GuardOptions | undefined,
+  contract: ToolContract | undefined,
+  globalPathOptions: PathPolicyOptions | undefined
+): PathPolicyOptions | undefined {
+  if (!contract || contract.paths === undefined) {
+    return globalPathOptions;
+  }
+  if (contract.paths === false) {
+    return undefined;
+  }
+  const base: PathPolicyOptions = {
+    useDefaultDenyGlobs: true,
+    ...contract.paths,
+  };
+  if (options?.excludeProjects && options.excludeProjects.length > 0) {
+    base.excludeProjects = [
+      ...(base.excludeProjects ?? []),
+      ...options.excludeProjects,
+    ];
+  }
+  return base;
+}
+
+export function resolveEffectiveEgressOptionsForTool(
+  contract: ToolContract | undefined,
+  globalEgressOptions: OutboundUrlPolicy | undefined
+): OutboundUrlPolicy | undefined {
+  if (!contract || contract.egress === undefined) {
+    return globalEgressOptions;
+  }
+  if (contract.egress === false) {
+    return undefined;
+  }
+  return contract.egress;
+}
+
+export function resolveEffectiveUntrustedOptionsForTool(
+  toolName: string | undefined,
+  options: GuardOptions | undefined,
+  contract: ToolContract | undefined,
+  globalUntrustedOptions: UntrustedGuardOptions | undefined
+): UntrustedGuardOptions | undefined {
+  const globalRaw =
+    options?.untrusted && typeof options.untrusted === 'object'
+      ? options.untrusted
+      : undefined;
+
+  if (contract && contract.untrustedOutput !== undefined) {
+    if (contract.untrustedOutput === false) {
+      return undefined;
+    }
+    if (contract.untrustedOutput === true) {
+      return {
+        sourceKind: 'mcp_tool',
+        mode: 'frame',
+        boundaryTag: 'untrusted_data',
+        stripInvisibleChars: true,
+        redactSecrets: false,
+        ...(globalRaw ?? {}),
+        enabled: true,
+        // Contract untrustedOutput: true explicitly overrides trustedTools.
+        trustedTools: undefined,
+      };
+    }
+    if (contract.untrustedOutput.enabled === false) {
+      return undefined;
+    }
+    return {
+      sourceKind: 'mcp_tool',
+      mode: 'frame',
+      boundaryTag: 'untrusted_data',
+      stripInvisibleChars: true,
+      redactSecrets: false,
+      ...(globalRaw ?? {}),
+      ...contract.untrustedOutput,
+      enabled: true,
+      // Explicit per-tool contract overrides global trustedTools unless contract specifies its own.
+      trustedTools: contract.untrustedOutput.trustedTools,
+    };
+  }
+
+  if (!globalUntrustedOptions) {
+    return undefined;
+  }
+  if (isToolTrusted(toolName, globalUntrustedOptions)) {
+    return undefined;
+  }
+  return globalUntrustedOptions;
+}
+
+/**
+ * Validates top-level argument keys against a tool contract's `allowedArgKeys` allowlist.
+ * Fails closed on unknown keys or non-object argument payloads.
+ */
+export function checkAllowedArgKeys(
+  args: unknown,
+  allowedArgKeys: readonly string[]
+): AllowedArgKeysCheckResult {
+  if (args === undefined) {
+    return { allowed: true, unknownKeys: [] };
+  }
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return { allowed: false, unknownKeys: [], invalidShape: true };
+  }
+  const allowedSet = new Set(allowedArgKeys);
+  const unknownKeys: string[] = [];
+  for (const key of Object.keys(args as Record<string, unknown>)) {
+    if (!allowedSet.has(key)) {
+      unknownKeys.push(key);
+    }
+  }
+  if (unknownKeys.length > 0) {
+    return { allowed: false, unknownKeys };
+  }
+  return { allowed: true, unknownKeys: [] };
+}
+
+export interface UntrustedApplyResult<T = unknown> {
+  blocked: boolean;
+  ruleId?: string;
+  payload: T;
+  modified: boolean;
+}
+
+function emitInjectionFindings(
+  options: GuardOptions | undefined,
+  matches: readonly PromptInjectionMatch[],
+  action: 'blocked' | 'audited',
+  context: { method?: string; toolName?: string; fieldPath?: string }
+): void {
+  if (matches.length === 0) {
+    emitViolation(options, {
+      ruleId: 'pi_high_risk_injection',
+      category: 'injection',
+      direction: 'outbound',
+      action,
+      method: context.method,
+      toolName: context.toolName,
+      fieldPath: context.fieldPath || undefined,
+      matchCount: 1,
+    });
+    return;
+  }
+  const countsByRule = new Map<string, number>();
+  for (const m of matches) {
+    countsByRule.set(m.ruleId, (countsByRule.get(m.ruleId) ?? 0) + 1);
+  }
+  for (const [ruleId, matchCount] of countsByRule.entries()) {
+    emitViolation(options, {
+      ruleId,
+      category: 'injection',
+      direction: 'outbound',
+      action,
+      method: context.method,
+      toolName: context.toolName,
+      fieldPath: context.fieldPath || undefined,
+      matchCount,
+    });
+  }
+}
+
+function firstHighInjectionRuleId(
+  matches: readonly PromptInjectionMatch[]
+): string {
+  for (const m of matches) {
+    if (m.severity === 'high') {
+      return m.ruleId;
+    }
+  }
+  return matches[0]?.ruleId ?? 'pi_high_risk_injection';
+}
+
+/**
+ * Applies opt-in untrusted content framing, prompt-injection scanning, double-wrap avoidance,
+ * and `block-high` enforcement to outbound MCP `tools/call` and `resources/read` payloads.
+ */
+export function applyUntrustedOutputPolicy<T>(
+  payload: T,
+  untrustedOpts: UntrustedGuardOptions,
+  options: GuardOptions | undefined,
+  secretOptions: SecretScanOptions | undefined,
+  context: {
+    method?: string;
+    toolName?: string;
+    resourceUri?: string;
+    allowPlainString?: boolean;
+  }
+): UntrustedApplyResult<T> {
+  const mode = untrustedOpts.mode ?? 'frame';
+  const boundaryTag = untrustedOpts.boundaryTag ?? 'untrusted_data';
+  const sourceKind = untrustedOpts.sourceKind ?? 'mcp_tool';
+  const stripInvisibleChars = untrustedOpts.stripInvisibleChars ?? true;
+  const redactSecrets = untrustedOpts.redactSecrets ?? false;
+  const injectionOptions = untrustedOpts.injectionOptions;
+
+  function processText(
+    text: string,
+    origin: string,
+    fieldPath: string
+  ): { blocked: true; ruleId: string } | { blocked: false; text: string; changed: boolean } {
+    const extracted = extractWrappedUntrustedBody(text, boundaryTag);
+    if (extracted.wrapped) {
+      const bodyScan = scanPromptInjection(extracted.body ?? '', injectionOptions);
+      const isHigh =
+        bodyScan.riskLevel === 'high' || extracted.declaredRisk === 'high';
+      if (mode === 'block-high' && isHigh) {
+        const highMatches = bodyScan.matches.filter((m) => m.severity === 'high');
+        emitInjectionFindings(
+          options,
+          highMatches.length > 0 ? highMatches : bodyScan.matches,
+          'blocked',
+          { method: context.method, toolName: context.toolName, fieldPath }
+        );
+        return { blocked: true, ruleId: firstHighInjectionRuleId(bodyScan.matches) };
+      }
+      if (bodyScan.flagged) {
+        emitInjectionFindings(options, bodyScan.matches, 'audited', {
+          method: context.method,
+          toolName: context.toolName,
+          fieldPath,
+        });
+      }
+      return { blocked: false, text, changed: false };
+    }
+
+    if (mode === 'audit') {
+      const scan = scanPromptInjection(text, injectionOptions);
+      if (scan.flagged) {
+        emitInjectionFindings(options, scan.matches, 'audited', {
+          method: context.method,
+          toolName: context.toolName,
+          fieldPath,
+        });
+      }
+      return { blocked: false, text, changed: false };
+    }
+
+    const env = wrapUntrustedContent(text, {
+      sourceKind,
+      origin,
+      boundaryTag,
+      scanInjection: true,
+      injectionOptions,
+      stripInvisibleChars,
+      redactSecrets,
+      secretOptions,
+    });
+
+    if (mode === 'block-high' && env.injectionScan.riskLevel === 'high') {
+      const highMatches = env.injectionScan.matches.filter(
+        (m) => m.severity === 'high'
+      );
+      emitInjectionFindings(
+        options,
+        highMatches.length > 0 ? highMatches : env.injectionScan.matches,
+        'blocked',
+        { method: context.method, toolName: context.toolName, fieldPath }
+      );
+      return {
+        blocked: true,
+        ruleId: firstHighInjectionRuleId(env.injectionScan.matches),
+      };
+    }
+
+    if (env.injectionScan.flagged) {
+      emitInjectionFindings(options, env.injectionScan.matches, 'audited', {
+        method: context.method,
+        toolName: context.toolName,
+        fieldPath,
+      });
+    }
+
+    return { blocked: false, text: env.framedText, changed: true };
+  }
+
+  // Case 1: MCP CallToolResult-shaped payload (`content: [...]`)
+  if (
+    isPlainRecord(payload) &&
+    Array.isArray(payload.content) &&
+    (!context.method || context.method === 'tools/call')
+  ) {
+    const origin = context.toolName ? `mcp_tool:${context.toolName}` : 'mcp_tool';
+    const items = payload.content as unknown[];
+    let modified = false;
+    const newContent = items.slice();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (isPlainRecord(item) && item.type === 'text' && typeof item.text === 'string') {
+        const res = processText(item.text, origin, `content[${i}].text`);
+        if (res.blocked) {
+          return { blocked: true, ruleId: res.ruleId, payload, modified: false };
+        }
+        if (res.changed) {
+          modified = true;
+          newContent[i] = { ...item, text: res.text };
+        }
+      }
+    }
+
+    if (modified) {
+      return {
+        blocked: false,
+        payload: { ...payload, content: newContent } as T,
+        modified: true,
+      };
+    }
+    return { blocked: false, payload, modified: false };
+  }
+
+  // Case 2: MCP ReadResourceResult-shaped payload (`contents: [...]`)
+  if (
+    isPlainRecord(payload) &&
+    Array.isArray(payload.contents) &&
+    (!context.method || context.method === 'resources/read')
+  ) {
+    const items = payload.contents as unknown[];
+    let modified = false;
+    const newContents = items.slice();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (isPlainRecord(item) && typeof item.text === 'string') {
+        const origin =
+          typeof item.uri === 'string' && item.uri.length > 0
+            ? item.uri
+            : (context.resourceUri ?? 'mcp_resource');
+        const res = processText(item.text, origin, `contents[${i}].text`);
+        if (res.blocked) {
+          return { blocked: true, ruleId: res.ruleId, payload, modified: false };
+        }
+        if (res.changed) {
+          modified = true;
+          newContents[i] = { ...item, text: res.text };
+        }
+      }
+    }
+
+    if (modified) {
+      return {
+        blocked: false,
+        payload: { ...payload, contents: newContents } as T,
+        modified: true,
+      };
+    }
+    return { blocked: false, payload, modified: false };
+  }
+
+  // Case 3: Plain string return value (for `guardTool`)
+  if (context.allowPlainString && typeof payload === 'string') {
+    const origin = context.toolName ? `mcp_tool:${context.toolName}` : 'mcp_tool';
+    const res = processText(payload, origin, '');
+    if (res.blocked) {
+      return { blocked: true, ruleId: res.ruleId, payload, modified: false };
+    }
+    return {
+      blocked: false,
+      payload: res.text as T,
+      modified: res.changed,
+    };
+  }
+
+  return { blocked: false, payload, modified: false };
 }
 
 function sliceSafeSurrogate(str: string, len: number): string {

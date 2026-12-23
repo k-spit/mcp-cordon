@@ -6,10 +6,17 @@ import functools
 import inspect
 import json
 import math
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
 
+from .egress import (
+    OutboundUrlPolicy,
+    check_outbound_url,
+    inspect_value_urls,
+    is_http_url_string,
+)
 from .paths import (
     PathPolicyOptions,
     check_path,
@@ -20,17 +27,26 @@ from .policy import (
     MCP_CORDON_BLOCKED_CODE,
     GuardOptions,
     ToolPolicyOptions,
+    UntrustedGuardOptions,
     ViolationCategory,
     ViolationDirection,
     ViolationEvent,
+    apply_untrusted_output_policy,
+    check_allowed_arg_keys,
     check_tool_policy,
     coerce_guard_options,
     coerce_tool_policy_options,
     create_blocked_jsonrpc_error,
     emit_violation,
     enforce_response_size,
+    resolve_effective_egress_options,
+    resolve_effective_egress_options_for_tool,
     resolve_effective_path_options,
+    resolve_effective_path_options_for_tool,
     resolve_effective_secret_options,
+    resolve_effective_untrusted_options,
+    resolve_effective_untrusted_options_for_tool,
+    resolve_tool_contract,
 )
 from .secrets import (
     SecretScanOptions,
@@ -108,6 +124,15 @@ class InboundDecision:
 class _PendingRequestInfo:
     method: str
     tool_name: str | None = None
+    resource_uri: str | None = None
+
+
+_FILE_SCHEME_STRIP_RE = re.compile(r"[\x00-\x20]+")
+_FILE_SCHEME_PREFIX_RE = re.compile(r"\Afile:", re.IGNORECASE)
+
+
+def _is_file_uri(uri: str) -> bool:
+    return _FILE_SCHEME_PREFIX_RE.match(_FILE_SCHEME_STRIP_RE.sub("", uri)) is not None
 
 
 def _has_valid_request_id(val: Any) -> bool:
@@ -179,7 +204,14 @@ class MessageGuardEngine:
         self._path_options = resolve_effective_path_options(self._options)
         self._path_policy_active = has_active_path_policy(self._path_options)
         self._secret_options = resolve_effective_secret_options(self._options)
+        self._egress_options = resolve_effective_egress_options(self._options)
+        self._untrusted_options = resolve_effective_untrusted_options(self._options)
         self._tools_policy = coerce_tool_policy_options(self._options.tools)
+        self._has_tool_contracts = bool(
+            self._tools_policy is not None
+            and self._tools_policy.contracts
+            and len(self._tools_policy.contracts) > 0
+        )
         self._pending_requests: OrderedDict[JsonRpcId, _PendingRequestInfo] = OrderedDict()
 
     def _remember_pending(self, req_id: JsonRpcId, info: _PendingRequestInfo) -> None:
@@ -307,9 +339,85 @@ class MessageGuardEngine:
                     return self._block_inbound(message, rule_id)
 
             args = params.get("arguments") if params is not None else None
+            tool_contract = (
+                resolve_tool_contract(tool_name, self._tools_policy)
+                if self._has_tool_contracts and tool_name is not None
+                else None
+            )
 
-            if self._path_policy_active and args is not None:
-                path_findings = inspect_value_paths(args, self._path_options)
+            # 1a. Per-tool contract allowed_arg_keys check (fail-closed)
+            if (
+                tool_contract is not None
+                and tool_contract.allowed_arg_keys is not None
+            ):
+                key_check = check_allowed_arg_keys(args, tool_contract.allowed_arg_keys)
+                if not key_check.allowed:
+                    if key_check.unknown_keys:
+                        for unknown_key in key_check.unknown_keys:
+                            emit_violation(
+                                self._options,
+                                rule_id="unknown_arg_key",
+                                category="tool",
+                                direction="inbound",
+                                action="blocked",
+                                method=method,
+                                tool_name=tool_name,
+                                field_path=unknown_key,
+                                match_count=1,
+                            )
+                    else:
+                        emit_violation(
+                            self._options,
+                            rule_id="unknown_arg_key",
+                            category="tool",
+                            direction="inbound",
+                            action="blocked",
+                            method=method,
+                            tool_name=tool_name,
+                            match_count=1,
+                        )
+                    return self._block_inbound(message, "unknown_arg_key")
+
+            # 1b. Opt-in outbound URL / SSRF egress checks on arguments (contract overrides global)
+            eff_tool_egress = (
+                resolve_effective_egress_options_for_tool(
+                    tool_contract, self._egress_options
+                )
+                if tool_contract is not None
+                else self._egress_options
+            )
+            if eff_tool_egress is not None and args is not None:
+                url_findings = inspect_value_urls(args, eff_tool_egress)
+                if url_findings:
+                    for f in url_findings:
+                        emit_violation(
+                            self._options,
+                            rule_id=f.rule_id,
+                            category="egress",
+                            direction="inbound",
+                            action="blocked",
+                            method=method,
+                            tool_name=tool_name,
+                            field_path=f.field_path or None,
+                            match_count=1,
+                        )
+                    return self._block_inbound(message, url_findings[0].rule_id)
+
+            # 1c. Path confinement & excluded project checks on arguments (contract overrides global)
+            eff_tool_paths = (
+                resolve_effective_path_options_for_tool(
+                    self._options, tool_contract, self._path_options
+                )
+                if tool_contract is not None
+                else self._path_options
+            )
+            eff_tool_path_active = (
+                has_active_path_policy(eff_tool_paths)
+                if tool_contract is not None
+                else self._path_policy_active
+            )
+            if eff_tool_path_active and args is not None:
+                path_findings = inspect_value_paths(args, eff_tool_paths)
                 if path_findings:
                     for f in path_findings:
                         emit_violation(
@@ -384,6 +492,26 @@ class MessageGuardEngine:
             and isinstance(params.get("uri"), str)
         ):
             uri: str = params["uri"]
+            uri_is_http = is_http_url_string(uri)
+            uri_is_file = _is_file_uri(uri)
+
+            # Opt-in egress validation for http(s):// URIs (closes paths.py https:// pass-through)
+            if self._egress_options is not None and uri_is_http:
+                url_check = check_outbound_url(uri, self._egress_options)
+                if not url_check.allowed:
+                    rule_id = url_check.rule_id or "egress_denied"
+                    emit_violation(
+                        self._options,
+                        rule_id=rule_id,
+                        category="egress",
+                        direction="inbound",
+                        action="blocked",
+                        method=method,
+                        field_path="uri",
+                        match_count=1,
+                    )
+                    return self._block_inbound(message, rule_id)
+
             if self._path_policy_active:
                 check = check_path(uri, self._path_options)
                 if not check.allowed:
@@ -394,6 +522,27 @@ class MessageGuardEngine:
                         category=(
                             "project" if check.reason == "excluded_project" else "path"
                         ),
+                        direction="inbound",
+                        action="blocked",
+                        method=method,
+                        field_path="uri",
+                        match_count=1,
+                    )
+                    return self._block_inbound(message, rule_id)
+
+            # Non-http(s) URIs fail closed under egress unless handled as local file: by paths
+            if (
+                self._egress_options is not None
+                and not uri_is_http
+                and not (self._path_policy_active and uri_is_file)
+            ):
+                url_check = check_outbound_url(uri, self._egress_options)
+                if not url_check.allowed:
+                    rule_id = url_check.rule_id or "egress_denied"
+                    emit_violation(
+                        self._options,
+                        rule_id=rule_id,
+                        category="egress",
                         direction="inbound",
                         action="blocked",
                         method=method,
@@ -427,8 +576,16 @@ class MessageGuardEngine:
                         )
                         req_id = message.get("id")
                         if _has_valid_request_id(req_id):
+                            redacted_uri = (
+                                scan_res.value
+                                if isinstance(scan_res.value, str)
+                                else uri
+                            )
                             self._remember_pending(
-                                req_id, _PendingRequestInfo(method=method)
+                                req_id,
+                                _PendingRequestInfo(
+                                    method=method, resource_uri=redacted_uri
+                                ),
                             )
                         return InboundDecision(
                             action="forward",
@@ -452,6 +609,22 @@ class MessageGuardEngine:
             and params.get("arguments") is not None
         ):
             prompt_args = params["arguments"]
+            if self._egress_options is not None:
+                url_findings = inspect_value_urls(prompt_args, self._egress_options)
+                if url_findings:
+                    for f in url_findings:
+                        emit_violation(
+                            self._options,
+                            rule_id=f.rule_id,
+                            category="egress",
+                            direction="inbound",
+                            action="blocked",
+                            method=method,
+                            field_path=f.field_path or None,
+                            match_count=1,
+                        )
+                    return self._block_inbound(message, url_findings[0].rule_id)
+
             if self._path_policy_active:
                 path_findings = inspect_value_paths(prompt_args, self._path_options)
                 if path_findings:
@@ -515,8 +688,18 @@ class MessageGuardEngine:
 
         req_id = message.get("id")
         if _has_valid_request_id(req_id):
+            res_uri = (
+                params.get("uri")
+                if method == "resources/read"
+                and params is not None
+                and isinstance(params.get("uri"), str)
+                else None
+            )
             self._remember_pending(
-                req_id, _PendingRequestInfo(method=method, tool_name=tool_name)
+                req_id,
+                _PendingRequestInfo(
+                    method=method, tool_name=tool_name, resource_uri=res_uri
+                ),
             )
 
         return InboundDecision(action="forward", message=message)
@@ -680,11 +863,72 @@ class MessageGuardEngine:
                             tool_name=ctx_tool,
                         )
 
-            # 2b. Enforce max_response_bytes on non-exempt methods
-            max_bytes = (
-                self._tools_policy.max_response_bytes
-                if self._tools_policy is not None
+            outbound_contract = (
+                resolve_tool_contract(ctx_tool, self._tools_policy)
+                if self._has_tool_contracts and ctx_tool is not None
                 else None
+            )
+
+            # 2a-untrusted. Opt-in outbound untrusted framing / injection scanning / block-high
+            if (
+                self._untrusted_options is not None
+                or (
+                    outbound_contract is not None
+                    and outbound_contract.untrusted_output is not None
+                )
+            ):
+                eff_untrusted = (
+                    self._untrusted_options
+                    if pending is not None and pending.method == "resources/read"
+                    else resolve_effective_untrusted_options_for_tool(
+                        ctx_tool,
+                        self._options,
+                        outbound_contract,
+                        self._untrusted_options,
+                    )
+                )
+                if eff_untrusted is not None:
+                    untrusted_res = apply_untrusted_output_policy(
+                        current_result,
+                        eff_untrusted,
+                        self._options,
+                        self._secret_options,
+                        method=pending.method if pending is not None else None,
+                        tool_name=ctx_tool,
+                        resource_uri=(
+                            pending.resource_uri if pending is not None else None
+                        ),
+                    )
+                    if untrusted_res.blocked:
+                        rule_id = untrusted_res.rule_id or "pi_high_risk_injection"
+                        if _has_valid_request_id(current_msg.get("id")):
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": current_msg["id"],
+                                "error": create_blocked_jsonrpc_error(rule_id),
+                            }
+                        current_result = {
+                            "isError": True,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"Blocked by mcp-cordon policy (rule: {rule_id})",
+                                }
+                            ],
+                        }
+                    elif untrusted_res.modified:
+                        current_result = untrusted_res.payload
+
+            # 2b. Enforce max_response_bytes on non-exempt methods (contract overrides global)
+            max_bytes = (
+                outbound_contract.max_response_bytes
+                if outbound_contract is not None
+                and outbound_contract.max_response_bytes is not None
+                else (
+                    self._tools_policy.max_response_bytes
+                    if self._tools_policy is not None
+                    else None
+                )
             )
             should_check_size = (
                 max_bytes is not None
@@ -696,9 +940,14 @@ class MessageGuardEngine:
             )
             if should_check_size:
                 on_oversize = (
-                    self._tools_policy.on_oversize
-                    if self._tools_policy is not None
-                    else "truncate"
+                    outbound_contract.on_oversize
+                    if outbound_contract is not None
+                    and outbound_contract.on_oversize is not None
+                    else (
+                        self._tools_policy.on_oversize
+                        if self._tools_policy is not None
+                        else "truncate"
+                    )
                 )
                 size_res = enforce_response_size(current_result, max_bytes, on_oversize)
                 if size_res.exceeded:
@@ -864,6 +1113,8 @@ def create_message_guard(
     paths: PathPolicyOptions | Mapping[str, Any] | Literal[False] | None = None,
     exclude_projects: Sequence[str] | None = None,
     tools: ToolPolicyOptions | Mapping[str, Any] | None = None,
+    egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None,
+    untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None = None,
     on_violation: Callable[[ViolationEvent], Any] | None = None,
 ) -> MessageGuardEngine:
     """Create a stateful JSON-RPC 2.0 message inspection engine."""
@@ -875,6 +1126,8 @@ def create_message_guard(
             exclude_projects if exclude_projects is not None else base.exclude_projects
         ),
         tools=tools if tools is not None else base.tools,
+        egress=egress if egress is not None else base.egress,
+        untrusted=untrusted if untrusted is not None else base.untrusted,
         on_violation=on_violation if on_violation is not None else base.on_violation,
     )
     return MessageGuardEngine(merged)
@@ -887,6 +1140,8 @@ def _resolve_guard_tool_options(
     paths: PathPolicyOptions | Mapping[str, Any] | Literal[False] | None,
     exclude_projects: Sequence[str] | None,
     tools: ToolPolicyOptions | Mapping[str, Any] | None,
+    egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None,
+    untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None,
     on_violation: Callable[[ViolationEvent], Any] | None,
     on_block: OnBlockMode | Literal["throw"] | None,
 ) -> GuardToolOptions:
@@ -913,6 +1168,8 @@ def _resolve_guard_tool_options(
             exclude_projects if exclude_projects is not None else base.exclude_projects
         ),
         tools=tools if tools is not None else base.tools,
+        egress=egress if egress is not None else base.egress,
+        untrusted=untrusted if untrusted is not None else base.untrusted,
         on_violation=on_violation if on_violation is not None else base.on_violation,
         on_block=raw_on_block,
     )
@@ -927,6 +1184,8 @@ def guard_tool(
     paths: PathPolicyOptions | Mapping[str, Any] | Literal[False] | None = None,
     exclude_projects: Sequence[str] | None = None,
     tools: ToolPolicyOptions | Mapping[str, Any] | None = None,
+    egress: OutboundUrlPolicy | Mapping[str, Any] | Literal[False] | None = None,
+    untrusted: UntrustedGuardOptions | Mapping[str, Any] | Literal[False] | None = None,
     on_violation: Callable[[ViolationEvent], Any] | None = None,
     on_block: OnBlockMode | Literal["throw"] | None = None,
 ) -> Any:
@@ -954,11 +1213,14 @@ def guard_tool(
         paths=paths,
         exclude_projects=exclude_projects,
         tools=tools,
+        egress=egress,
+        untrusted=untrusted,
         on_violation=on_violation,
         on_block=on_block,
     )
-    path_options = resolve_effective_path_options(resolved_opts)
-    path_policy_active = has_active_path_policy(path_options)
+    global_path_options = resolve_effective_path_options(resolved_opts)
+    global_egress_options = resolve_effective_egress_options(resolved_opts)
+    global_untrusted_options = resolve_effective_untrusted_options(resolved_opts)
     secret_options = resolve_effective_secret_options(resolved_opts)
     tools_policy = coerce_tool_policy_options(resolved_opts.tools)
     eff_on_block = resolved_opts.on_block
@@ -981,6 +1243,17 @@ def guard_tool(
             tool_name_opt
             if tool_name_opt is not None
             else (getattr(fn, "__name__", None) or type(fn).__name__)
+        )
+        tool_contract = resolve_tool_contract(eff_name, tools_policy)
+        path_options = resolve_effective_path_options_for_tool(
+            resolved_opts, tool_contract, global_path_options
+        )
+        path_policy_active = has_active_path_policy(path_options)
+        egress_options = resolve_effective_egress_options_for_tool(
+            tool_contract, global_egress_options
+        )
+        untrusted_options = resolve_effective_untrusted_options_for_tool(
+            eff_name, resolved_opts, tool_contract, global_untrusted_options
         )
         try:
             sig: inspect.Signature | None = inspect.signature(fn)
@@ -1020,7 +1293,104 @@ def guard_tool(
             )
             has_input = bool(call_args or call_kwargs)
 
-            # 2. Inbound path & excluded project checks
+            # 1b. Per-tool contract allowed_arg_keys check (fail-closed)
+            if (
+                tool_contract is not None
+                and tool_contract.allowed_arg_keys is not None
+                and has_input
+            ):
+                allowed_set = set(tool_contract.allowed_arg_keys)
+                arg_map: Any
+                if bound is not None and sig is not None:
+                    flat_args: dict[str, Any] = {}
+                    for param_name, param_val in bound.arguments.items():
+                        param_obj = sig.parameters.get(param_name)
+                        if (
+                            param_obj is not None
+                            and param_obj.kind == inspect.Parameter.VAR_KEYWORD
+                            and isinstance(param_val, Mapping)
+                        ):
+                            for kw_k, kw_v in param_val.items():
+                                flat_args[str(kw_k)] = kw_v
+                        else:
+                            flat_args[param_name] = param_val
+                    # Support single-dict handler style: def handler(args: dict) -> ...
+                    if (
+                        len(flat_args) == 1
+                        and not call_kwargs
+                        and len(call_args) == 1
+                        and isinstance(call_args[0], Mapping)
+                        and next(iter(flat_args.keys())) not in allowed_set
+                    ):
+                        arg_map = call_args[0]
+                    else:
+                        arg_map = flat_args
+                elif len(call_args) == 1 and not call_kwargs and isinstance(call_args[0], Mapping):
+                    arg_map = call_args[0]
+                elif not call_args:
+                    arg_map = call_kwargs
+                else:
+                    arg_map = call_args
+
+                key_check = check_allowed_arg_keys(
+                    arg_map, tool_contract.allowed_arg_keys
+                )
+                if not key_check.allowed:
+                    if key_check.unknown_keys:
+                        for unknown_key in key_check.unknown_keys:
+                            emit_violation(
+                                resolved_opts,
+                                rule_id="unknown_arg_key",
+                                category="tool",
+                                direction="inbound",
+                                action="blocked",
+                                method="tools/call",
+                                tool_name=eff_name or None,
+                                field_path=unknown_key,
+                                match_count=1,
+                            )
+                    else:
+                        emit_violation(
+                            resolved_opts,
+                            rule_id="unknown_arg_key",
+                            category="tool",
+                            direction="inbound",
+                            action="blocked",
+                            method="tools/call",
+                            tool_name=eff_name or None,
+                            match_count=1,
+                        )
+                    return (
+                        True,
+                        _handle_block("unknown_arg_key", "tool"),
+                        call_args,
+                        call_kwargs,
+                    )
+
+            # 2a. Inbound opt-in egress URL / SSRF checks
+            if egress_options is not None and has_input:
+                url_findings = inspect_value_urls(inspect_target, egress_options)
+                if url_findings:
+                    for f in url_findings:
+                        emit_violation(
+                            resolved_opts,
+                            rule_id=f.rule_id,
+                            category="egress",
+                            direction="inbound",
+                            action="blocked",
+                            method="tools/call",
+                            tool_name=eff_name or None,
+                            field_path=f.field_path or None,
+                            match_count=1,
+                        )
+                    return (
+                        True,
+                        _handle_block(url_findings[0].rule_id, "egress"),
+                        call_args,
+                        call_kwargs,
+                    )
+
+            # 2b. Inbound path & excluded project checks
             if path_policy_active and has_input:
                 path_findings = inspect_value_paths(inspect_target, path_options)
                 if path_findings:
@@ -1160,13 +1530,46 @@ def guard_tool(
                             tool_name=eff_name or None,
                         )
 
-            # 6. Outbound max_response_bytes enforcement
+            # 5b. Outbound opt-in untrusted framing / injection scanning / block-high
+            if untrusted_options is not None and result is not None:
+                untrusted_res = apply_untrusted_output_policy(
+                    result,
+                    untrusted_options,
+                    resolved_opts,
+                    secret_options,
+                    method="tools/call",
+                    tool_name=eff_name or None,
+                    allow_plain_string=True,
+                )
+                if untrusted_res.blocked:
+                    return _handle_block(
+                        untrusted_res.rule_id or "pi_high_risk_injection",
+                        "injection",
+                    )
+                if untrusted_res.modified:
+                    result = untrusted_res.payload
+
+            # 6. Outbound max_response_bytes enforcement (contract overrides global)
             max_bytes = (
-                tools_policy.max_response_bytes if tools_policy is not None else None
+                tool_contract.max_response_bytes
+                if tool_contract is not None
+                and tool_contract.max_response_bytes is not None
+                else (
+                    tools_policy.max_response_bytes
+                    if tools_policy is not None
+                    else None
+                )
             )
             if max_bytes is not None and max_bytes > 0 and result is not None:
                 on_oversize = (
-                    tools_policy.on_oversize if tools_policy is not None else "truncate"
+                    tool_contract.on_oversize
+                    if tool_contract is not None
+                    and tool_contract.on_oversize is not None
+                    else (
+                        tools_policy.on_oversize
+                        if tools_policy is not None
+                        else "truncate"
+                    )
                 )
                 size_res = enforce_response_size(result, max_bytes, on_oversize)
                 if size_res.exceeded:

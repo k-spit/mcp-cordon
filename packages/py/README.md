@@ -67,8 +67,21 @@ mcp-cordon wrap \
   --allow-root /srv/workspace \
   --exclude-project corp \
   --deny-tool 'delete_*' \
+  --allow-domain api.example.com \
+  --block-host internal.example.com \
+  --block-cidr 192.168.50.0/24 \
+  --frame-untrusted \
+  --trusted-tool 'internal_*' \
+  --block-high-injection \
   -- python my_mcp_server.py
 ```
+
+### Per-Tool Capability Contracts (`tools.contracts`)
+
+`GuardOptions` also supports opt-in `egress` (`OutboundUrlPolicy | False`), opt-in `untrusted` (`UntrustedGuardOptions | False`), and per-tool capability contracts under `tools.contracts` (keyed by exact tool name or glob pattern):
+
+- **Precedence**: `tools.deny` > `tools.allow` > `tools.contracts`. Within `tools.contracts`, exact tool-name matches override glob patterns (globs are ranked by literal character count, fewer wildcards, pattern length, then lexicographical order, merging least-specific to most-specific). Contract fields (`paths`, `egress`, `untrusted_output`, `max_response_bytes`, `on_oversize`) override global `GuardOptions` defaults (`untrusted_output` also overrides global `untrusted.trusted_tools`).
+- **Fail-closed `allowed_arg_keys`**: When declared on a matched contract (including `()`), any unknown top-level argument key or non-mapping argument payload is rejected before execution with `rule_id="unknown_arg_key"` and JSON-RPC `-32001`.
 
 ### 4. Scan or Redact Files & Stdin via CLI
 

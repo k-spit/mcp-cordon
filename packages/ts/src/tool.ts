@@ -1,3 +1,4 @@
+import { inspectValueUrls } from './egress.js';
 import {
   buildLaneCheckInputFromMcp,
   checkLaneIsolation,
@@ -5,12 +6,20 @@ import {
 } from './lanes.js';
 import { hasActivePathPolicy, inspectValuePaths } from './paths.js';
 import {
+  applyUntrustedOutputPolicy,
+  checkAllowedArgKeys,
   checkToolPolicy,
   emitViolation,
   enforceResponseSize,
   MCP_CORDON_BLOCKED_CODE,
+  resolveEffectiveEgressOptions,
+  resolveEffectiveEgressOptionsForTool,
   resolveEffectivePathOptions,
+  resolveEffectivePathOptionsForTool,
   resolveEffectiveSecretOptions,
+  resolveEffectiveUntrustedOptions,
+  resolveEffectiveUntrustedOptionsForTool,
+  resolveToolContract,
   type GuardOptions,
   type ViolationCategory,
 } from './policy.js';
@@ -107,8 +116,26 @@ export function guardTool<TArgs extends unknown[], TResult>(
   handler: (...args: TArgs) => Promise<TResult> | TResult,
   options?: GuardToolOptions
 ): (...args: TArgs) => Promise<TResult> {
-  const pathOptions = resolveEffectivePathOptions(options);
+  const toolContract = resolveToolContract(name, options?.tools);
+  const globalPathOptions = resolveEffectivePathOptions(options);
+  const pathOptions = resolveEffectivePathOptionsForTool(
+    options,
+    toolContract,
+    globalPathOptions
+  );
   const pathPolicyActive = hasActivePathPolicy(pathOptions);
+  const globalEgressOptions = resolveEffectiveEgressOptions(options);
+  const egressOptions = resolveEffectiveEgressOptionsForTool(
+    toolContract,
+    globalEgressOptions
+  );
+  const globalUntrustedOptions = resolveEffectiveUntrustedOptions(options);
+  const untrustedOptions = resolveEffectiveUntrustedOptionsForTool(
+    name,
+    options,
+    toolContract,
+    globalUntrustedOptions
+  );
   const secretOptions = resolveEffectiveSecretOptions(options);
   const onBlock = options?.onBlock ?? 'throw';
 
@@ -155,6 +182,38 @@ export function guardTool<TArgs extends unknown[], TResult>(
       callArgs.length === 1 && isRequestHandlerExtra(callArgs[0]);
     const hasToolInput =
       callArgs.length > 0 && callArgs[0] !== undefined && !isZeroSchemaExtra;
+
+    // 1a. Per-tool contract allowedArgKeys check (fail closed on unknown keys or non-object args)
+    if (toolContract?.allowedArgKeys !== undefined && hasToolInput) {
+      const keyCheck = checkAllowedArgKeys(callArgs[0], toolContract.allowedArgKeys);
+      if (!keyCheck.allowed) {
+        if (keyCheck.unknownKeys.length > 0) {
+          for (const unknownKey of keyCheck.unknownKeys) {
+            emitViolation(options, {
+              ruleId: 'unknown_arg_key',
+              category: 'tool',
+              direction: 'inbound',
+              action: 'blocked',
+              method: 'tools/call',
+              toolName: name,
+              fieldPath: unknownKey,
+              matchCount: 1,
+            });
+          }
+        } else {
+          emitViolation(options, {
+            ruleId: 'unknown_arg_key',
+            category: 'tool',
+            direction: 'inbound',
+            action: 'blocked',
+            method: 'tools/call',
+            toolName: name,
+            matchCount: 1,
+          });
+        }
+        return handleBlock('unknown_arg_key', 'tool');
+      }
+    }
 
     // 1b. Fail-closed repo-lane & sink isolation check (before handler execution)
     // NB5: Inspect ALL non-RequestHandlerExtra arguments (not only callArgs[0]).
@@ -226,7 +285,27 @@ export function guardTool<TArgs extends unknown[], TResult>(
       }
     }
 
-    // 2. Inbound path & excluded project checks on tool arguments
+    // 2a. Inbound opt-in egress URL / SSRF checks on tool arguments
+    if (egressOptions && hasToolInput) {
+      const urlFindings = inspectValueUrls(callArgs[0], egressOptions);
+      if (urlFindings.length > 0) {
+        for (const f of urlFindings) {
+          emitViolation(options, {
+            ruleId: f.ruleId,
+            category: 'egress',
+            direction: 'inbound',
+            action: 'blocked',
+            method: 'tools/call',
+            toolName: name,
+            fieldPath: f.fieldPath || undefined,
+            matchCount: 1,
+          });
+        }
+        return handleBlock(urlFindings[0]!.ruleId, 'egress');
+      }
+    }
+
+    // 2b. Inbound path & excluded project checks on tool arguments
     if (pathPolicyActive && hasToolInput) {
       const pathFindings = inspectValuePaths(callArgs[0], pathOptions);
       if (pathFindings.length > 0) {
@@ -313,10 +392,36 @@ export function guardTool<TArgs extends unknown[], TResult>(
       }
     }
 
-    // 6. Outbound maxResponseBytes enforcement
-    const maxBytes = options?.tools?.maxResponseBytes;
+    // 5b. Outbound opt-in untrusted framing / injection scanning / block-high
+    if (untrustedOptions && result !== undefined) {
+      const untrustedRes = applyUntrustedOutputPolicy(
+        result,
+        untrustedOptions,
+        options,
+        secretOptions,
+        {
+          method: 'tools/call',
+          toolName: name,
+          allowPlainString: true,
+        }
+      );
+      if (untrustedRes.blocked) {
+        return handleBlock(
+          untrustedRes.ruleId ?? 'pi_high_risk_injection',
+          'injection'
+        );
+      }
+      if (untrustedRes.modified) {
+        result = untrustedRes.payload;
+      }
+    }
+
+    // 6. Outbound maxResponseBytes enforcement (contract overrides global)
+    const maxBytes =
+      toolContract?.maxResponseBytes ?? options?.tools?.maxResponseBytes;
     if (maxBytes !== undefined && maxBytes > 0 && result !== undefined) {
-      const onOversize = options?.tools?.onOversize ?? 'truncate';
+      const onOversize =
+        toolContract?.onOversize ?? options?.tools?.onOversize ?? 'truncate';
       const sizeRes = enforceResponseSize(result, maxBytes, onOversize);
       if (sizeRes.exceeded) {
         if (sizeRes.action === 'blocked') {
