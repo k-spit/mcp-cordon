@@ -51,6 +51,7 @@ DEFAULT_MAX_URL_LENGTH = 8192
 DEFAULT_MAX_URL_INSPECT_DEPTH = 64
 SENSITIVE_TLDS: tuple[str, ...] = (".gov", ".mil", ".edu", ".int")
 
+_MAX_SAFE_POLICY_INT = 9_007_199_254_740_991
 _SENSITIVE_TLD_LABELS: frozenset[str] = frozenset({"gov", "mil", "edu", "int"})
 _PROTOCOL_PATTERN_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9+.-]*:?\Z")
 _STRICT_CIDR_PREFIX_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,2})\Z")
@@ -214,6 +215,11 @@ class NormalizedOutboundUrlPolicy:
     max_url_length: int
 
 
+OutboundUrlPolicyInput = (
+    OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None
+)
+
+
 @dataclass(frozen=True)
 class CompiledOutboundPolicyResult:
     ok: bool
@@ -305,7 +311,7 @@ def _coerce_ip_check_options(
 
 
 def _coerce_outbound_url_policy(
-    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None,
+    policy: OutboundUrlPolicyInput,
 ) -> OutboundUrlPolicy:
     if policy is None:
         return OutboundUrlPolicy()
@@ -666,6 +672,22 @@ _DEFAULT_BLOCKED_IPV6_CIDRS: tuple[tuple[ParsedCidr, IpBlockCategory], ...] = (
 _IPV6_GLOBAL_UNICAST_CIDR = parse_cidr("2000::/3")
 
 
+def _ip_matches_cidr_symmetric(parsed: ParsedIpAddress, cidr: ParsedCidr) -> bool:
+    if _ip_value_matches_cidr(parsed.value, parsed.version, cidr):
+        return True
+    if parsed.mapped_ipv4_value is not None and _ip_value_matches_cidr(
+        parsed.mapped_ipv4_value, 4, cidr
+    ):
+        return True
+    if (
+        parsed.version == 4
+        and cidr.version == 6
+        and _ip_value_matches_cidr(_IPV4_MAPPED_PREFIX | parsed.value, 6, cidr)
+    ):
+        return True
+    return False
+
+
 def check_ip_address(
     ip_input: str,
     options: IpCheckOptions | Mapping[str, Any] | None = None,
@@ -678,10 +700,7 @@ def check_ip_address(
 
     custom_cidrs = tuple(parse_cidr(c) for c in opts.blocked_cidrs)
     for cidr in custom_cidrs:
-        if _ip_value_matches_cidr(parsed.value, parsed.version, cidr) or (
-            parsed.mapped_ipv4_value is not None
-            and _ip_value_matches_cidr(parsed.mapped_ipv4_value, 4, cidr)
-        ):
+        if _ip_matches_cidr_symmetric(parsed, cidr):
             return IpCheckResult(
                 allowed=False,
                 parsed=parsed,
@@ -909,17 +928,29 @@ def _host_matches_pattern(normalized_host: str, raw_pattern: str) -> bool:
         host_ip = parse_ip_address(normalized_host)
         if host_ip is None or host_ip.zone_id is not None:
             return False
-        return _ip_value_matches_cidr(host_ip.value, host_ip.version, cidr) or (
-            host_ip.mapped_ipv4_value is not None
-            and _ip_value_matches_cidr(host_ip.mapped_ipv4_value, 4, cidr)
-        )
+        return _ip_matches_cidr_symmetric(host_ip, cidr)
     pattern = _normalize_host_pattern(raw_pattern)
     if pattern is None:
         return False
     if pattern.startswith("*."):
         suffix = pattern[1:]  # '.example.com'
         return normalized_host.endswith(suffix) and len(normalized_host) > len(suffix)
-    return normalized_host == pattern
+    if normalized_host == pattern:
+        return True
+    host_ip = parse_ip_address(normalized_host)
+    pattern_ip = parse_ip_address(pattern)
+    if (
+        host_ip is not None
+        and pattern_ip is not None
+        and host_ip.zone_id is None
+        and pattern_ip.zone_id is None
+    ):
+        return (
+            host_ip.canonical == pattern_ip.canonical
+            or host_ip.mapped_ipv4 == pattern_ip.canonical
+            or pattern_ip.mapped_ipv4 == host_ip.canonical
+        )
+    return False
 
 
 def _normalize_protocol_set(protocols: Sequence[str] | None) -> set[str]:
@@ -1240,7 +1271,7 @@ def _format_normalized_url(
 
 def check_outbound_url(
     raw_url: str,
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
 ) -> OutboundUrlCheckResult:
     """Evaluate an outbound URL against deny-by-default allowlist, protocol/port, hygiene, and SSRF checks."""
     pol = _coerce_outbound_url_policy(policy)
@@ -1737,10 +1768,15 @@ def _validate_cname_chain(
 
         puny_err = _validate_punycode_hostname(clean, pol)
         if puny_err is not None:
+            puny_suffix = (
+                puny_err[1][len("egress_") :]
+                if puny_err[1].startswith("egress_")
+                else puny_err[1]
+            )
             return OutboundUrlCheckResult(
                 allowed=False,
                 reason=puny_err[0],
-                rule_id=f"egress_cname_{puny_err[1]}",
+                rule_id=f"egress_cname_{puny_suffix}",
                 protocol=url_res.protocol,
                 hostname=url_res.hostname,
                 port=url_res.port,
@@ -1775,7 +1811,7 @@ def _validate_cname_chain(
 def validate_resolved_addresses(
     raw_url: str,
     resolved_ips: Sequence[str],
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
     *,
     cname_chain: Sequence[str] | None = None,
 ) -> OutboundUrlCheckResult:
@@ -1936,7 +1972,7 @@ def _resolve_location_header(current_normalized_url: str, location: str) -> str 
 def validate_redirect_hop(
     current_url: str,
     location_header: Any,
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
     *,
     hop_index: int = 0,
     resolved_ips: Sequence[str] | None = None,
@@ -2039,7 +2075,7 @@ def validate_redirect_hop(
 def validate_redirect_chain(
     initial_url: str,
     redirect_hops: Sequence[str | RedirectHopInput | Mapping[str, Any]],
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
     *,
     initial_resolved_ips: Sequence[str] | None = None,
     initial_cname_chain: Sequence[str] | None = None,
@@ -2280,7 +2316,7 @@ def validate_http_headers(headers: Mapping[str, Any]) -> HttpHeaderValidationRes
 
 
 def coerce_outbound_url_policy(
-    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None,
+    policy: OutboundUrlPolicyInput,
 ) -> OutboundUrlPolicy:
     """Normalize an OutboundUrlPolicy from a dataclass, normalized policy, mapping (snake/camelCase), or None."""
     return _coerce_outbound_url_policy(policy)
@@ -2853,7 +2889,8 @@ def _is_sequence_not_str(val: Any) -> bool:
 
 
 def _extract_raw_policy_fields(
-    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None,
+    policy: OutboundUrlPolicyInput,
+    errors: list[PolicyCompileError],
 ) -> dict[str, Any] | None:
     if policy is None:
         return {}
@@ -2887,15 +2924,29 @@ def _extract_raw_policy_fields(
     )
     out: dict[str, Any] = {}
     for snake, camel in field_aliases:
-        if snake in policy:
+        has_snake = snake in policy
+        has_camel = camel in policy
+        if has_snake and has_camel:
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_policy",
+                    field=camel,
+                    message=(
+                        f'Ambiguous policy mapping: both "{snake}" and "{camel}" '
+                        "were provided."
+                    ),
+                )
+            )
+            continue
+        if has_snake:
             out[camel] = policy[snake]
-        elif camel in policy:
+        elif has_camel:
             out[camel] = policy[camel]
     return out
 
 
 def compile_outbound_policy(
-    policy: OutboundUrlPolicy | NormalizedOutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
     *,
     strict: bool = False,
 ) -> CompiledOutboundPolicyResult:
@@ -2909,7 +2960,7 @@ def compile_outbound_policy(
     Computes a deterministic cross-language identical SHA-256 `canonical_policy_hash`.
     """
     errors: list[PolicyCompileError] = []
-    raw_fields = _extract_raw_policy_fields(policy)
+    raw_fields = _extract_raw_policy_fields(policy, errors)
     if raw_fields is None:
         errors.append(
             PolicyCompileError(
@@ -2923,7 +2974,7 @@ def compile_outbound_policy(
         return CompiledOutboundPolicyResult(ok=False, errors=tuple(errors))
 
     allow_private_networks = False
-    if "allowPrivateNetworks" in raw_fields and raw_fields["allowPrivateNetworks"] is not None:
+    if "allowPrivateNetworks" in raw_fields:
         val = raw_fields["allowPrivateNetworks"]
         if not isinstance(val, bool):
             errors.append(
@@ -2938,7 +2989,7 @@ def compile_outbound_policy(
             allow_private_networks = val
 
     block_sensitive_tlds = False
-    if "blockSensitiveTlds" in raw_fields and raw_fields["blockSensitiveTlds"] is not None:
+    if "blockSensitiveTlds" in raw_fields:
         val = raw_fields["blockSensitiveTlds"]
         if not isinstance(val, bool):
             errors.append(
@@ -2953,7 +3004,7 @@ def compile_outbound_policy(
             block_sensitive_tlds = val
 
     allow_https_downgrade = False
-    if "allowHttpsDowngrade" in raw_fields and raw_fields["allowHttpsDowngrade"] is not None:
+    if "allowHttpsDowngrade" in raw_fields:
         val = raw_fields["allowHttpsDowngrade"]
         if not isinstance(val, bool):
             errors.append(
@@ -2968,37 +3019,47 @@ def compile_outbound_policy(
             allow_https_downgrade = val
 
     max_redirects = DEFAULT_MAX_REDIRECTS
-    if "maxRedirects" in raw_fields and raw_fields["maxRedirects"] is not None:
+    if "maxRedirects" in raw_fields:
         val = raw_fields["maxRedirects"]
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, int)
+            or val < 0
+            or val > _MAX_SAFE_POLICY_INT
+        ):
             errors.append(
                 PolicyCompileError(
                     code="invalid_max_redirects",
                     field="maxRedirects",
                     value=str(val),
-                    message="maxRedirects must be a non-negative integer.",
+                    message="maxRedirects must be a non-negative safe integer (0..9007199254740991).",
                 )
             )
         else:
             max_redirects = val
 
     max_url_length = DEFAULT_MAX_URL_LENGTH
-    if "maxUrlLength" in raw_fields and raw_fields["maxUrlLength"] is not None:
+    if "maxUrlLength" in raw_fields:
         val = raw_fields["maxUrlLength"]
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, int)
+            or val < 0
+            or val > _MAX_SAFE_POLICY_INT
+        ):
             errors.append(
                 PolicyCompileError(
                     code="invalid_max_url_length",
                     field="maxUrlLength",
                     value=str(val),
-                    message="maxUrlLength must be a non-negative integer.",
+                    message="maxUrlLength must be a non-negative safe integer (0..9007199254740991).",
                 )
             )
         else:
             max_url_length = val
 
     parsed_protocols: list[str] = []
-    if "allowedProtocols" in raw_fields and raw_fields["allowedProtocols"] is not None:
+    if "allowedProtocols" in raw_fields:
         raw_protos = raw_fields["allowedProtocols"]
         if not _is_sequence_not_str(raw_protos):
             errors.append(
@@ -3065,7 +3126,7 @@ def compile_outbound_policy(
             normalized_ports = tuple(sorted(port_set))
 
     compiled_allowed: list[_CompiledHostPattern] = []
-    if "allowedDomains" in raw_fields and raw_fields["allowedDomains"] is not None:
+    if "allowedDomains" in raw_fields:
         raw_allowed = raw_fields["allowedDomains"]
         if not _is_sequence_not_str(raw_allowed):
             errors.append(
@@ -3091,7 +3152,7 @@ def compile_outbound_policy(
                     compiled_allowed.append(parsed)
 
     compiled_blocked_hosts: list[_CompiledHostPattern] = []
-    if "blockedHosts" in raw_fields and raw_fields["blockedHosts"] is not None:
+    if "blockedHosts" in raw_fields:
         raw_blocked = raw_fields["blockedHosts"]
         if not _is_sequence_not_str(raw_blocked):
             errors.append(
@@ -3117,7 +3178,7 @@ def compile_outbound_policy(
                     compiled_blocked_hosts.append(parsed)
 
     compiled_blocked_cidrs: list[ParsedCidr] = []
-    if "blockedCidrs" in raw_fields and raw_fields["blockedCidrs"] is not None:
+    if "blockedCidrs" in raw_fields:
         raw_cidrs = raw_fields["blockedCidrs"]
         if not _is_sequence_not_str(raw_cidrs):
             errors.append(

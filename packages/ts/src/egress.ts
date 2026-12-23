@@ -911,11 +911,7 @@ export function checkIpAddress(
 
   // Check custom blocked CIDRs first (applies even when allowPrivateNetworks is true).
   for (const cidr of customCidrs) {
-    if (
-      ipValueMatchesCidr(parsed.value, parsed.version, cidr) ||
-      (parsed.mappedIpv4Value !== undefined &&
-        ipValueMatchesCidr(parsed.mappedIpv4Value, 4, cidr))
-    ) {
+    if (ipMatchesCidrSymmetric(parsed, cidr)) {
       return {
         allowed: false,
         parsed,
@@ -1040,8 +1036,36 @@ function normalizeHostPattern(pattern: string): string | null {
   return trimmed;
 }
 
+function stripTrailingDots(input: string): string {
+  let end = input.length;
+  while (end > 0 && input.charCodeAt(end - 1) === 0x2e) {
+    end--;
+  }
+  return end === input.length ? input : input.slice(0, end);
+}
+
+function ipMatchesCidrSymmetric(parsed: ParsedIpAddress, cidr: ParsedCidr): boolean {
+  if (ipValueMatchesCidr(parsed.value, parsed.version, cidr)) {
+    return true;
+  }
+  if (
+    parsed.mappedIpv4Value !== undefined &&
+    ipValueMatchesCidr(parsed.mappedIpv4Value, 4, cidr)
+  ) {
+    return true;
+  }
+  if (
+    parsed.version === 4 &&
+    cidr.version === 6 &&
+    ipValueMatchesCidr(IPV4_MAPPED_PREFIX | parsed.value, 6, cidr)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function matchSensitiveTld(hostLower: string): string | undefined {
-  const stripped = hostLower.replace(/\.+$/, '');
+  const stripped = stripTrailingDots(hostLower);
   if (!stripped) return undefined;
   const lastDot = stripped.lastIndexOf('.');
   const tldLabel = lastDot === -1 ? stripped : stripped.slice(lastDot + 1);
@@ -1163,11 +1187,7 @@ function hostMatchesPattern(normalizedHost: string, rawPattern: string): boolean
     if (!cidr) return false;
     const hostIp = parseIpAddress(normalizedHost);
     if (!hostIp || hostIp.zoneId !== undefined) return false;
-    return (
-      ipValueMatchesCidr(hostIp.value, hostIp.version, cidr) ||
-      (hostIp.mappedIpv4Value !== undefined &&
-        ipValueMatchesCidr(hostIp.mappedIpv4Value, 4, cidr))
-    );
+    return ipMatchesCidrSymmetric(hostIp, cidr);
   }
   const pattern = normalizeHostPattern(rawPattern);
   if (!pattern) return false;
@@ -1179,7 +1199,24 @@ function hostMatchesPattern(normalizedHost: string, rawPattern: string): boolean
       normalizedHost.length > suffix.length
     );
   }
-  return normalizedHost === pattern;
+  if (normalizedHost === pattern) {
+    return true;
+  }
+  const hostIp = parseIpAddress(normalizedHost);
+  const patternIp = parseIpAddress(pattern);
+  if (
+    hostIp &&
+    patternIp &&
+    hostIp.zoneId === undefined &&
+    patternIp.zoneId === undefined
+  ) {
+    return (
+      hostIp.canonical === patternIp.canonical ||
+      hostIp.mappedIpv4 === patternIp.canonical ||
+      patternIp.mappedIpv4 === hostIp.canonical
+    );
+  }
+  return false;
 }
 
 function normalizeProtocolList(protocols?: readonly string[]): Set<string> {
@@ -1922,10 +1959,13 @@ function validateCnameChain(
 
     const punyCheck = validatePunycodeHostname(clean, policy);
     if (!punyCheck.ok) {
+      const punySuffix = punyCheck.ruleId.startsWith('egress_')
+        ? punyCheck.ruleId.slice('egress_'.length)
+        : punyCheck.ruleId;
       return {
         allowed: false,
         reason: punyCheck.reason,
-        ruleId: `egress_cname_${punyCheck.ruleId}`,
+        ruleId: `egress_cname_${punySuffix}`,
         protocol: urlResult.protocol,
         hostname: urlResult.hostname,
         port: urlResult.port,
@@ -3038,42 +3078,32 @@ export function compileOutboundPolicy(
     }
   }
 
-  // Validate maxRedirects
+  // Validate maxRedirects (IEEE-754 safe integer bounds [0, Number.MAX_SAFE_INTEGER])
   let maxRedirects = DEFAULT_MAX_REDIRECTS;
   if (rawRecord['maxRedirects'] !== undefined) {
     const val = rawRecord['maxRedirects'];
-    if (
-      typeof val !== 'number' ||
-      !Number.isFinite(val) ||
-      !Number.isInteger(val) ||
-      val < 0
-    ) {
+    if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
       errors.push({
         code: 'invalid_max_redirects',
         field: 'maxRedirects',
         value: String(val),
-        message: 'maxRedirects must be a non-negative integer.',
+        message: 'maxRedirects must be a non-negative safe integer (0..9007199254740991).',
       });
     } else {
       maxRedirects = val;
     }
   }
 
-  // Validate maxUrlLength
+  // Validate maxUrlLength (IEEE-754 safe integer bounds [0, Number.MAX_SAFE_INTEGER])
   let maxUrlLength = DEFAULT_MAX_URL_LENGTH;
   if (rawRecord['maxUrlLength'] !== undefined) {
     const val = rawRecord['maxUrlLength'];
-    if (
-      typeof val !== 'number' ||
-      !Number.isFinite(val) ||
-      !Number.isInteger(val) ||
-      val < 0
-    ) {
+    if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
       errors.push({
         code: 'invalid_max_url_length',
         field: 'maxUrlLength',
         value: String(val),
-        message: 'maxUrlLength must be a non-negative integer.',
+        message: 'maxUrlLength must be a non-negative safe integer (0..9007199254740991).',
       });
     } else {
       maxUrlLength = val;

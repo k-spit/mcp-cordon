@@ -648,7 +648,8 @@ export function resolveEffectiveEgressOptionsForTool(
     return contract.egress;
   }
 
-  // Never loosen global deny rules (blockedHosts, blockedCidrs) or SSRF private-network blocking.
+  // Never loosen global deny rules (blockedHosts, blockedCidrs, blockSensitiveTlds)
+  // or SSRF private-network blocking.
   const blockedHosts = dedupeStrings(
     globalEgressOptions.blockedHosts,
     contract.egress.blockedHosts
@@ -660,12 +661,16 @@ export function resolveEffectiveEgressOptionsForTool(
   const allowPrivateNetworks =
     Boolean(globalEgressOptions.allowPrivateNetworks) &&
     Boolean(contract.egress.allowPrivateNetworks);
+  const blockSensitiveTlds =
+    Boolean(globalEgressOptions.blockSensitiveTlds) ||
+    Boolean(contract.egress.blockSensitiveTlds);
 
   return {
     ...contract.egress,
     ...(blockedHosts.length > 0 ? { blockedHosts } : {}),
     ...(blockedCidrs.length > 0 ? { blockedCidrs } : {}),
     allowPrivateNetworks,
+    blockSensitiveTlds,
   };
 }
 

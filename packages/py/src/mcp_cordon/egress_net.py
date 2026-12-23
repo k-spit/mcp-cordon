@@ -16,6 +16,7 @@ from .downloads import DownloadSizeLimiter
 from .egress import (
     OutboundUrlCheckResult,
     OutboundUrlPolicy,
+    OutboundUrlPolicyInput,
     check_outbound_url,
     parse_ip_address,
     sanitize_redirect_headers,
@@ -120,7 +121,7 @@ def _resolve_cname_chain_safe(
 
 def resolve_and_validate_host(
     raw_url: str,
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
     *,
     resolver: DnsResolverFn | None = None,
     cname_resolver: CnameResolverFn | None = None,
@@ -332,7 +333,7 @@ def _matches_expected_host_header(
 
 def safe_request_with_pinned_dns(
     raw_url: str,
-    policy: OutboundUrlPolicy | Mapping[str, Any] | None = None,
+    policy: OutboundUrlPolicyInput = None,
     *,
     method: str = "GET",
     headers: Mapping[str, str] | None = None,

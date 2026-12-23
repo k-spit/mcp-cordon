@@ -818,7 +818,8 @@ def resolve_effective_egress_options_for_tool(
     if global_egress_options is None:
         return eff
 
-    # Never loosen global deny lists (blocked_hosts, blocked_cidrs) or SSRF private-network blocking.
+    # Never loosen global deny lists (blocked_hosts, blocked_cidrs, block_sensitive_tlds)
+    # or SSRF private-network blocking.
     blocked_hosts = _dedupe_strings(
         global_egress_options.blocked_hosts, eff.blocked_hosts
     )
@@ -828,6 +829,9 @@ def resolve_effective_egress_options_for_tool(
     allow_priv = bool(global_egress_options.allow_private_networks) and bool(
         eff.allow_private_networks
     )
+    block_sensitive = bool(global_egress_options.block_sensitive_tlds) or bool(
+        eff.block_sensitive_tlds
+    )
     return OutboundUrlPolicy(
         allowed_domains=eff.allowed_domains,
         allowed_protocols=eff.allowed_protocols,
@@ -835,6 +839,7 @@ def resolve_effective_egress_options_for_tool(
         blocked_hosts=blocked_hosts,
         blocked_cidrs=blocked_cidrs,
         allow_private_networks=allow_priv,
+        block_sensitive_tlds=block_sensitive,
         max_redirects=eff.max_redirects,
         allow_https_downgrade=eff.allow_https_downgrade,
         max_url_length=eff.max_url_length,

@@ -100,6 +100,24 @@
           "maxUrlLength": 8192
         }
       ]
+    },
+    {
+      "id": "golden_punycode_and_empty_ports",
+      "description": "Uppercase vs lowercase Punycode A-labels and empty/null/omitted allowedPorts hash identically across TS and Python.",
+      "expectedCanonicalPolicyHash": "e6a1fd2a56a8ba9d962f94cc5008e2c6abbd1969985e41ce169a4a67259cd1fa",
+      "policies": [
+        {
+          "allowedDomains": ["XN--BCHER-KVA.EXAMPLE.COM"],
+          "allowedPorts": []
+        },
+        {
+          "allowedDomains": ["xn--bcher-kva.example.com"],
+          "allowedPorts": null
+        },
+        {
+          "allowedDomains": ["xn--bcher-kva.example.com"]
+        }
+      ]
     }
   ],
   "policyCompileCases": [
@@ -378,6 +396,27 @@
         "allow_sensitive_tld_conflict",
         "allow_sensitive_tld_conflict",
         "allow_sensitive_tld_conflict"
+      ]
+    },
+    {
+      "id": "compile_conflict_fullwidth_punycode_sensitive_tld_gov",
+      "policy": {
+        "allowedDomains": ["api.xn--si7cqav"],
+        "blockSensitiveTlds": true
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": ["allow_sensitive_tld_conflict"]
+    },
+    {
+      "id": "compile_conflict_non_global_ipv6_outside_2000_slash_3",
+      "policy": {
+        "allowedDomains": ["0001::1", "fe00::1"],
+        "allowPrivateNetworks": false
+      },
+      "expectedOk": false,
+      "expectedErrorCodes": [
+        "allow_private_conflict",
+        "allow_private_conflict"
       ]
     }
   ],

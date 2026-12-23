@@ -5,11 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   assertCompiledOutboundPolicy,
+  checkIpAddress,
   checkOutboundUrl,
   checkPath,
   compileOutboundPolicy,
+  createMessageGuard,
   OutboundPolicyCompileError,
   resolveAndValidateHost,
+  resolveEffectiveEgressOptionsForTool,
   SENSITIVE_TLDS,
   validateRedirectChain,
   validateResolvedAddresses,
@@ -534,5 +537,203 @@ describe('Slice C2: compileOutboundPolicy & ScopeBench corpus parity', () => {
     );
     expect(badRoot.ok).toBe(false);
     expect(badRoot.errors[0]?.code).toBe('invalid_policy');
+  });
+
+  it('B1: preserves global blockSensitiveTlds=true across per-tool egress contracts (never loosens)', () => {
+    const globalPolicy: OutboundUrlPolicy = {
+      allowedDomains: ['api.example.com'],
+      blockSensitiveTlds: true,
+    };
+
+    // Tool contract attempting to loosen blockSensitiveTlds to false must stay true.
+    const loosenedAttempt = resolveEffectiveEgressOptionsForTool(
+      {
+        egress: {
+          allowedDomains: ['data.agency.gov', 'api.example.com'],
+          blockSensitiveTlds: false,
+        },
+      },
+      globalPolicy
+    );
+    expect(loosenedAttempt?.blockSensitiveTlds).toBe(true);
+
+    // Tool contract omitting blockSensitiveTlds must inherit global true.
+    const omittedFlag = resolveEffectiveEgressOptionsForTool(
+      {
+        egress: {
+          allowedDomains: ['api.example.com'],
+        },
+      },
+      globalPolicy
+    );
+    expect(omittedFlag?.blockSensitiveTlds).toBe(true);
+
+    // Tool contract can tighten global false -> true.
+    const tightened = resolveEffectiveEgressOptionsForTool(
+      {
+        egress: {
+          allowedDomains: ['api.example.com'],
+          blockSensitiveTlds: true,
+        },
+      },
+      { allowedDomains: ['api.example.com'], blockSensitiveTlds: false }
+    );
+    expect(tightened?.blockSensitiveTlds).toBe(true);
+
+    // End-to-end middleware guard blocks .gov even when tool contract sets blockSensitiveTlds: false.
+    const violations: Array<{ ruleId: string; category: string }> = [];
+    const guard = createMessageGuard({
+      egress: { allowedDomains: ['api.example.com'], blockSensitiveTlds: true },
+      tools: {
+        contracts: {
+          fetch_doc: {
+            egress: {
+              allowedDomains: ['data.agency.gov', 'api.example.com'],
+              blockSensitiveTlds: false,
+            },
+          },
+        },
+      },
+      onViolation: (v) => violations.push({ ruleId: v.ruleId, category: v.category }),
+    });
+    const decision = guard.inspectInbound({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'fetch_doc',
+        arguments: { url: 'https://data.agency.gov/v1/report' },
+      },
+    });
+    expect(decision.action).toBe('block');
+    expect(violations).toContainEqual({
+      ruleId: 'egress_sensitive_tld:.gov',
+      category: 'egress',
+    });
+  });
+
+  it('B2: enforces IPv4 <-> IPv4-mapped IPv6 symmetry across blockedHosts, blockedCidrs, and allowedDomains', () => {
+    // 1. blockedHosts IPv4 blocks [::ffff:...] even when CIDR is in allowedDomains.
+    const policy1: OutboundUrlPolicy = {
+      allowedDomains: ['93.184.216.0/24'],
+      blockedHosts: ['93.184.216.34'],
+    };
+    expect(checkOutboundUrl('https://93.184.216.34/', policy1)).toMatchObject({
+      allowed: false,
+      reason: 'host_blocked',
+      ruleId: 'egress_host_blocked:93.184.216.34',
+    });
+    expect(
+      checkOutboundUrl('https://[::ffff:93.184.216.34]/', policy1)
+    ).toMatchObject({
+      allowed: false,
+      reason: 'host_blocked',
+      ruleId: 'egress_host_blocked:93.184.216.34',
+    });
+
+    // 2. ::ffff: IPv6 CIDR in blockedCidrs and blockedHosts blocks bare IPv4 literals and resolved IPs.
+    const compiled = assertCompiledOutboundPolicy({
+      allowedDomains: ['api.example.com'],
+      blockedCidrs: ['::ffff:93.184.216.0/120'],
+    });
+    const resolvedCheck = validateResolvedAddresses(
+      'https://api.example.com/',
+      ['93.184.216.34'],
+      compiled.normalizedPolicy
+    );
+    expect(resolvedCheck.allowed).toBe(false);
+    expect(resolvedCheck.reason).toBe('ssrf_blocked');
+
+    const directIpCheck = checkIpAddress('93.184.216.34', {
+      blockedCidrs: ['::ffff:93.184.216.0/120'],
+    });
+    expect(directIpCheck.allowed).toBe(false);
+    expect(directIpCheck.category).toBe('custom_blocked_cidr');
+
+    expect(
+      checkOutboundUrl('https://93.184.216.34/', {
+        allowedDomains: ['93.184.216.34'],
+        blockedHosts: ['::ffff:93.184.216.0/120'],
+      })
+    ).toMatchObject({ allowed: false, reason: 'host_blocked' });
+
+    // 3. Consistent /32 vs bare IPv4 vs ::ffff: equivalence in allowedDomains.
+    expect(
+      checkOutboundUrl('https://[::ffff:93.184.216.34]/', {
+        allowedDomains: ['93.184.216.34/32'],
+      }).allowed
+    ).toBe(true);
+    expect(
+      checkOutboundUrl('https://[::ffff:93.184.216.34]/', {
+        allowedDomains: ['93.184.216.34'],
+      }).allowed
+    ).toBe(true);
+    expect(
+      checkOutboundUrl('https://93.184.216.34/', {
+        allowedDomains: ['::ffff:93.184.216.34'],
+      }).allowed
+    ).toBe(true);
+  });
+
+  it('B3 & B4 & NB4: fails closed on null policy fields, rejects unsafe ints > MAX_SAFE_INTEGER, and emits uniform Punycode CNAME sensitive-TLD ruleIds', () => {
+    const nullCases: Array<[Record<string, unknown>, string]> = [
+      [{ allowPrivateNetworks: null }, 'invalid_policy'],
+      [{ blockSensitiveTlds: null }, 'invalid_policy'],
+      [{ allowHttpsDowngrade: null }, 'invalid_policy'],
+      [{ maxRedirects: null }, 'invalid_max_redirects'],
+      [{ maxUrlLength: null }, 'invalid_max_url_length'],
+      [{ allowedProtocols: null }, 'invalid_protocol'],
+      [{ allowedDomains: null }, 'malformed_domain_pattern'],
+      [{ blockedHosts: null }, 'malformed_blocked_host'],
+      [{ blockedCidrs: null }, 'invalid_cidr'],
+    ];
+    for (const [rawPolicy, expectedCode] of nullCases) {
+      const res = compileOutboundPolicy(rawPolicy as unknown as OutboundUrlPolicy);
+      expect(res.ok, `Expected null case ${JSON.stringify(rawPolicy)} to fail`).toBe(
+        false
+      );
+      expect(res.errors[0]?.code).toBe(expectedCode);
+    }
+
+    // allowedPorts: null is permitted and matches omitted allowedPorts.
+    const nullPorts = compileOutboundPolicy({
+      allowedDomains: ['api.example.com'],
+      allowedPorts: null as unknown as number[],
+    });
+    expect(nullPorts.ok).toBe(true);
+
+    // B4: IEEE-754 safe integer bounds [0, Number.MAX_SAFE_INTEGER].
+    const unsafeRedirects = compileOutboundPolicy({
+      allowedDomains: ['api.example.com'],
+      maxRedirects: 1e21,
+    });
+    expect(unsafeRedirects.ok).toBe(false);
+    expect(unsafeRedirects.errors[0]?.code).toBe('invalid_max_redirects');
+
+    const unsafeUrlLen = compileOutboundPolicy({
+      allowedDomains: ['api.example.com'],
+      maxUrlLength: Number.MAX_SAFE_INTEGER + 1,
+    });
+    expect(unsafeUrlLen.ok).toBe(false);
+    expect(unsafeUrlLen.errors[0]?.code).toBe('invalid_max_url_length');
+
+    const maxSafe = compileOutboundPolicy({
+      allowedDomains: ['api.example.com'],
+      maxRedirects: Number.MAX_SAFE_INTEGER,
+      maxUrlLength: Number.MAX_SAFE_INTEGER,
+    });
+    expect(maxSafe.ok).toBe(true);
+    expect(maxSafe.canonicalPolicyHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // NB4: Punycode CNAME decoding to .gov emits uniform ruleId without double egress_ prefix.
+    const punyCnameGov = validateResolvedAddresses(
+      'https://proxy.example.com/v1',
+      ['93.184.216.34'],
+      { allowedDomains: ['proxy.example.com'], blockSensitiveTlds: true },
+      { cnameChain: ['backend.xn--si7cqav'] }
+    );
+    expect(punyCnameGov.allowed).toBe(false);
+    expect(punyCnameGov.reason).toBe('host_blocked');
+    expect(punyCnameGov.ruleId).toBe('egress_cname_sensitive_tld:.gov');
   });
 });

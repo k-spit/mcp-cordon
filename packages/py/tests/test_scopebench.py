@@ -12,11 +12,16 @@ import pytest
 from mcp_cordon import (
     SENSITIVE_TLDS,
     OutboundPolicyCompileError,
+    OutboundUrlPolicy,
+    ToolContract,
     assert_compiled_outbound_policy,
+    check_ip_address,
     check_outbound_url,
     check_path,
     compile_outbound_policy,
+    create_message_guard,
     resolve_and_validate_host,
+    resolve_effective_egress_options_for_tool,
     validate_redirect_chain,
     validate_resolved_addresses,
 )
@@ -387,3 +392,222 @@ def test_compile_rejects_non_global_ipv6_and_invalid_scalar_fields() -> None:
     bad_root = compile_outbound_policy("not-a-policy")  # type: ignore[arg-type]
     assert bad_root.ok is False
     assert bad_root.errors[0].code == "invalid_policy"
+
+
+def test_b1_per_tool_egress_preserves_global_block_sensitive_tlds() -> None:
+    global_pol = OutboundUrlPolicy(
+        allowed_domains=("api.example.com",),
+        block_sensitive_tlds=True,
+    )
+
+    # Tool contract trying to loosen block_sensitive_tlds=False must stay True.
+    loosened_attempt = resolve_effective_egress_options_for_tool(
+        ToolContract(
+            egress={
+                "allowed_domains": ["data.agency.gov", "api.example.com"],
+                "block_sensitive_tlds": False,
+            }
+        ),
+        global_pol,
+    )
+    assert loosened_attempt is not None
+    assert loosened_attempt.block_sensitive_tlds is True
+
+    # Tool contract omitting block_sensitive_tlds must inherit global True.
+    omitted_flag = resolve_effective_egress_options_for_tool(
+        ToolContract(egress={"allowed_domains": ["api.example.com"]}),
+        global_pol,
+    )
+    assert omitted_flag is not None
+    assert omitted_flag.block_sensitive_tlds is True
+
+    # Tool contract can tighten global False -> True.
+    tightened = resolve_effective_egress_options_for_tool(
+        ToolContract(
+            egress={"allowed_domains": ["api.example.com"], "block_sensitive_tlds": True}
+        ),
+        OutboundUrlPolicy(
+            allowed_domains=("api.example.com",), block_sensitive_tlds=False
+        ),
+    )
+    assert tightened is not None
+    assert tightened.block_sensitive_tlds is True
+
+    # End-to-end middleware guard blocks .gov even when tool contract sets blockSensitiveTlds=False.
+    violations: list[tuple[str, str]] = []
+    guard = create_message_guard(
+        {
+            "egress": {"allowedDomains": ["api.example.com"], "blockSensitiveTlds": True},
+            "tools": {
+                "contracts": {
+                    "fetch_doc": {
+                        "egress": {
+                            "allowedDomains": ["data.agency.gov", "api.example.com"],
+                            "blockSensitiveTlds": False,
+                        }
+                    }
+                }
+            },
+            "on_violation": lambda v: violations.append((v.rule_id, v.category)),
+        }
+    )
+    decision = guard.inspect_inbound(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch_doc",
+                "arguments": {"url": "https://data.agency.gov/v1/report"},
+            },
+        }
+    )
+    assert decision.action == "block"
+    assert ("egress_sensitive_tld:.gov", "egress") in violations
+
+
+def test_b2_ipv4_mapped_ipv6_runtime_symmetry() -> None:
+    # 1. blockedHosts IPv4 blocks [::ffff:...] even when IPv4 CIDR is in allowedDomains.
+    policy1 = {
+        "allowedDomains": ["93.184.216.0/24"],
+        "blockedHosts": ["93.184.216.34"],
+    }
+    res_v4 = check_outbound_url("https://93.184.216.34/", policy1)
+    assert res_v4.allowed is False
+    assert res_v4.reason == "host_blocked"
+    assert res_v4.rule_id == "egress_host_blocked:93.184.216.34"
+
+    res_mapped = check_outbound_url("https://[::ffff:93.184.216.34]/", policy1)
+    assert res_mapped.allowed is False
+    assert res_mapped.reason == "host_blocked"
+    assert res_mapped.rule_id == "egress_host_blocked:93.184.216.34"
+
+    # 2. ::ffff: IPv6 CIDR in blockedCidrs & blockedHosts blocks bare IPv4 literals & resolved IPs.
+    compiled = assert_compiled_outbound_policy(
+        {
+            "allowedDomains": ["api.example.com"],
+            "blockedCidrs": ["::ffff:93.184.216.0/120"],
+        }
+    )
+    resolved_check = validate_resolved_addresses(
+        "https://api.example.com/",
+        ["93.184.216.34"],
+        compiled.normalized_policy,
+    )
+    assert resolved_check.allowed is False
+    assert resolved_check.reason == "ssrf_blocked"
+
+    direct_ip = check_ip_address(
+        "93.184.216.34", {"blocked_cidrs": ["::ffff:93.184.216.0/120"]}
+    )
+    assert direct_ip.allowed is False
+    assert direct_ip.category == "custom_blocked_cidr"
+
+    host_cidr_block = check_outbound_url(
+        "https://93.184.216.34/",
+        {
+            "allowedDomains": ["93.184.216.34"],
+            "blockedHosts": ["::ffff:93.184.216.0/120"],
+        },
+    )
+    assert host_cidr_block.allowed is False
+    assert host_cidr_block.reason == "host_blocked"
+
+    # 3. Consistent /32 vs bare IPv4 vs ::ffff: equivalence in allowedDomains.
+    assert (
+        check_outbound_url(
+            "https://[::ffff:93.184.216.34]/",
+            {"allowedDomains": ["93.184.216.34/32"]},
+        ).allowed
+        is True
+    )
+    assert (
+        check_outbound_url(
+            "https://[::ffff:93.184.216.34]/",
+            {"allowedDomains": ["93.184.216.34"]},
+        ).allowed
+        is True
+    )
+    assert (
+        check_outbound_url(
+            "https://93.184.216.34/",
+            {"allowedDomains": ["::ffff:93.184.216.34"]},
+        ).allowed
+        is True
+    )
+
+
+def test_b3_b4_nb4_null_parity_mixed_aliases_safe_ints_and_punycode_cname() -> None:
+    # B3a: explicit None fails closed with exact TS error codes on all 9 non-nullable fields.
+    none_cases = [
+        ({"allowPrivateNetworks": None}, "invalid_policy"),
+        ({"blockSensitiveTlds": None}, "invalid_policy"),
+        ({"allowHttpsDowngrade": None}, "invalid_policy"),
+        ({"maxRedirects": None}, "invalid_max_redirects"),
+        ({"maxUrlLength": None}, "invalid_max_url_length"),
+        ({"allowedProtocols": None}, "invalid_protocol"),
+        ({"allowedDomains": None}, "malformed_domain_pattern"),
+        ({"blockedHosts": None}, "malformed_blocked_host"),
+        ({"blockedCidrs": None}, "invalid_cidr"),
+    ]
+    for raw_pol, expected_code in none_cases:
+        res = compile_outbound_policy(raw_pol)
+        assert res.ok is False, f"Expected None case {raw_pol!r} to fail"
+        assert res.errors[0].code == expected_code
+
+    # allowedPorts: None is permitted and matches omitted allowedPorts.
+    null_ports = compile_outbound_policy(
+        {"allowedDomains": ["api.example.com"], "allowedPorts": None}
+    )
+    assert null_ports.ok is True
+
+    # B3b: mixed snake_case and camelCase alias keys in the same mapping fail closed.
+    mixed_cases = [
+        {"block_sensitive_tlds": False, "blockSensitiveTlds": True},
+        {
+            "blocked_hosts": [],
+            "blockedHosts": ["prod.example.com"],
+            "allowed_domains": ["prod.example.com"],
+        },
+        {"allowed_domains": ["api.example.com"], "allowedDomains": ["*"]},
+    ]
+    for mixed in mixed_cases:
+        res = compile_outbound_policy(mixed)
+        assert res.ok is False, f"Expected mixed aliases {mixed!r} to fail"
+        assert any(e.code == "invalid_policy" for e in res.errors)
+
+    # B4: IEEE-754 safe integer bounds [0, 9007199254740991].
+    unsafe_redirects = compile_outbound_policy(
+        {"allowedDomains": ["api.example.com"], "maxRedirects": 10**21}
+    )
+    assert unsafe_redirects.ok is False
+    assert unsafe_redirects.errors[0].code == "invalid_max_redirects"
+
+    unsafe_url_len = compile_outbound_policy(
+        {"allowedDomains": ["api.example.com"], "maxUrlLength": 9_007_199_254_740_992}
+    )
+    assert unsafe_url_len.ok is False
+    assert unsafe_url_len.errors[0].code == "invalid_max_url_length"
+
+    max_safe = compile_outbound_policy(
+        {
+            "allowedDomains": ["api.example.com"],
+            "maxRedirects": 9_007_199_254_740_991,
+            "maxUrlLength": 9_007_199_254_740_991,
+        }
+    )
+    assert max_safe.ok is True
+    assert max_safe.canonical_policy_hash is not None
+    assert HEX64_RE.match(max_safe.canonical_policy_hash)
+
+    # NB4: Punycode CNAME decoding to .gov emits uniform rule_id without double egress_ prefix.
+    puny_cname_gov = validate_resolved_addresses(
+        "https://proxy.example.com/v1",
+        ["93.184.216.34"],
+        {"allowedDomains": ["proxy.example.com"], "blockSensitiveTlds": True},
+        cname_chain=["backend.xn--si7cqav"],
+    )
+    assert puny_cname_gov.allowed is False
+    assert puny_cname_gov.reason == "host_blocked"
+    assert puny_cname_gov.rule_id == "egress_cname_sensitive_tld:.gov"
+
