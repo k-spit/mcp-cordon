@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import hashlib
 import hmac as hmac_mod
+import json
 import os
 import re
 import stat
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 try:
     import fcntl as _fcntl
@@ -30,7 +34,10 @@ from .policy import (
     coerce_tool_policy_options,
     coerce_untrusted_guard_options,
 )
-from .secrets import coerce_secret_scan_options, redact_text
+from .secrets import (
+    coerce_secret_scan_options,
+    redact_text_with_underscore_boundaries,
+)
 
 AUDIT_LEDGER_SCHEMA_VERSION = 1
 AUDIT_GENESIS_PREV_HASH = "0" * 64
@@ -52,11 +59,30 @@ AuditVerifyFailureCode = Literal[
 
 _UNSET: Any = object()
 _HEX64_LOWER_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_ISO_8601_TIMESTAMP_RE = re.compile(
+    r"\A\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60)(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z"
+)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WIN_DRIVE_PREFIX_RE = re.compile(r"\A[A-Za-z]:[\\/]")
-_DOT_DOT_SEGMENT_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+_EMBEDDED_POSIX_PATH_RE = re.compile(
+    r"(?:^|[\s:=(\"'`\[{<,;|])/[^\s\"'`)\]>},;|]+"
+)
+_EMBEDDED_TILDE_PATH_RE = re.compile(r"(?:^|[\s:=(\"'`\[{<,;|])~(?:[\\/]|$)")
+_EMBEDDED_WIN_DRIVE_RE = re.compile(r"(?:^|[\s:=(\"'`\[{<,;|])[A-Za-z]:[\\/]")
+_EMBEDDED_UNC_PATH_RE = re.compile(r"(?:^|[\s:=(\"'`\[{<,;|])\\\\[^\\\s\"'`]+\\")
+_EMBEDDED_FILE_SCHEME_RE = re.compile(
+    r"(?:^|[\s:=(\"'`\[{<,;|])file:(?:/|\\)", re.IGNORECASE
+)
+_DOT_DOT_SEGMENT_RE = re.compile(
+    r"(?:^|[\s:=(\"'`\[{<,;|\\/])\.\.(?:[\\/\s\"'`)\]>},;|]|$)"
+)
 _ENCODED_SENSITIVE_PATH_RE = re.compile(r"%(?:25)*(?:2e|2f|5c|00)", re.IGNORECASE)
+_TOKEN_SPLIT_RE = re.compile(r"[\s:=(\"'`\[{<,;|)\]>}]+")
 _MAX_AUDIT_STRING_LENGTH = 256
+_MAX_AUDIT_SCAN_WINDOW = 16_896
+_AUDIT_LOCK_TIMEOUT_SEC = 15.0
+_AUDIT_LOCK_STALE_SEC = 30.0
+_AUDIT_LOCK_GRACE_SEC = 0.5
 
 _VALID_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -276,7 +302,16 @@ def resolve_audit_hmac_key_from_env(
 
 
 def _matches_default_sensitive_glob(candidate: str) -> bool:
+    lower = candidate.lower()
+    if (
+        "." not in lower
+        and "id_rsa" not in lower
+        and "id_ed25519" not in lower
+    ):
+        return False
     posix = candidate.replace("\\", "/")
+    if "/" not in posix and len(posix) > 512:
+        posix = f"{posix[:128]}{posix[-128:]}"
     with_slash = posix if posix.startswith("/") else f"/{posix}"
     for compiled in _COMPILED_DEFAULT_DENY_GLOBS:
         if (
@@ -299,6 +334,11 @@ def looks_like_raw_sensitive_path(value: str) -> bool:
         or trimmed.startswith("~/")
         or trimmed.startswith("~\\")
         or _WIN_DRIVE_PREFIX_RE.match(trimmed) is not None
+        or _EMBEDDED_POSIX_PATH_RE.search(trimmed) is not None
+        or _EMBEDDED_TILDE_PATH_RE.search(trimmed) is not None
+        or _EMBEDDED_WIN_DRIVE_RE.search(trimmed) is not None
+        or _EMBEDDED_UNC_PATH_RE.search(trimmed) is not None
+        or _EMBEDDED_FILE_SCHEME_RE.search(trimmed) is not None
     ):
         return True
     lower = trimmed.lower()
@@ -312,28 +352,25 @@ def looks_like_raw_sensitive_path(value: str) -> bool:
         return True
     if _matches_default_sensitive_glob(trimmed):
         return True
+    if len(trimmed) <= 4096:
+        for tok in _TOKEN_SPLIT_RE.split(trimmed):
+            if tok and _matches_default_sensitive_glob(tok):
+                return True
     return False
-
-
-def _redact_underscore_prefixed_secrets(text: str) -> str:
-    current = redact_text(text).text
-    search_from = 0
-    while search_from < len(current):
-        idx = current.find("_", search_from)
-        if idx == -1 or idx + 1 >= len(current):
-            break
-        tail = current[idx + 1 :]
-        tail_res = redact_text(tail)
-        if tail_res.matches and tail_res.matches[0].start == 0:
-            current = current[: idx + 1] + tail_res.text
-        search_from = idx + 1
-    return current
 
 
 def _clamp_and_redact_controls(raw: str) -> str:
     cleaned = _CONTROL_CHARS_RE.sub(" ", raw).strip()
-    redacted = _redact_underscore_prefixed_secrets(cleaned)
-    if len(redacted) > _MAX_AUDIT_STRING_LENGTH:
+    scan_slice = (
+        cleaned[:_MAX_AUDIT_SCAN_WINDOW]
+        if len(cleaned) > _MAX_AUDIT_SCAN_WINDOW
+        else cleaned
+    )
+    redacted = redact_text_with_underscore_boundaries(scan_slice).text
+    if (
+        len(redacted) > _MAX_AUDIT_STRING_LENGTH
+        or len(cleaned) > _MAX_AUDIT_SCAN_WINDOW
+    ):
         return f"{redacted[: _MAX_AUDIT_STRING_LENGTH - 3]}..."
     return redacted
 
@@ -354,6 +391,10 @@ def sanitize_audit_rule_id(raw_rule_id: str) -> str:
             glob_part.startswith("**/")
             and _DOT_DOT_SEGMENT_RE.search(glob_part) is None
             and _ENCODED_SENSITIVE_PATH_RE.search(glob_part) is None
+            and _EMBEDDED_POSIX_PATH_RE.search(glob_part) is None
+            and _EMBEDDED_TILDE_PATH_RE.search(glob_part) is None
+            and _EMBEDDED_WIN_DRIVE_RE.search(glob_part) is None
+            and _EMBEDDED_UNC_PATH_RE.search(glob_part) is None
             and "file:" not in glob_part.lower()
         ):
             return _clamp_and_redact_controls(f"denied_glob:{glob_part}")
@@ -715,20 +756,30 @@ def compute_guard_policy_hash(
             }
         )
 
+    def hash_single(value: str | None) -> str | None:
+        if isinstance(value, str) and value:
+            return hashlib.sha256(value.encode("utf-8")).hexdigest()
+        return None
+
     if opts.lanes is None:
         lanes_summary: Any = False
     else:
         l_opts = coerce_lane_isolation_policy_options(opts.lanes)
         lanes_summary = {
             "allowedLanes": _sort_strings_ascii(l_opts.allowed_lanes),
+            "allowedRemotes": _sort_strings_ascii(l_opts.allowed_remotes),
             "allowedRootsHash": hash_list(l_opts.allowed_lane_roots),
             "deniedLanes": _sort_strings_ascii(l_opts.denied_lanes),
+            "deniedRemotes": _sort_strings_ascii(l_opts.denied_remotes),
             "deniedRootsHash": hash_list(l_opts.denied_lane_roots),
+            "policyFilePathHash": hash_single(l_opts.policy_file_path),
             "requireContext": (
                 True if l_opts.require_context is None else l_opts.require_context
             ),
             "restrictedSinks": _sort_strings_ascii(l_opts.restricted_sinks),
             "sink": l_opts.sink,
+            "stackConfigPathHash": hash_single(l_opts.stack_config_path),
+            "useEnv": True if l_opts.use_env is None else bool(l_opts.use_env),
         }
 
     canonical = _serialize_canonical_unknown(
@@ -831,8 +882,14 @@ def build_audit_ledger_record(
         raise AuditLedgerError(
             "Audit record timestamp must be a non-empty string.", "AUDIT_INVALID_EVENT"
         )
+    trimmed_ts = eff_ts.strip()
+    if _ISO_8601_TIMESTAMP_RE.match(trimmed_ts) is None:
+        raise AuditLedgerError(
+            "Audit record timestamp must be a valid ISO-8601 timestamp.",
+            "AUDIT_INVALID_TIMESTAMP",
+        )
 
-    safe_timestamp = _clamp_and_redact_controls(eff_ts)
+    safe_timestamp = trimmed_ts
     safe_rule_id = sanitize_audit_rule_id(raw_rule_id)
     safe_tool_name = sanitize_audit_tool_name(raw_tool_name)
     eff_policy_hash = _normalize_policy_hash(
@@ -937,7 +994,7 @@ def verify_audit_ledger_bytes(
                 valid=True,
                 record_count=0,
                 head_hash=None,
-                hmac_verified=key_bytes is not None,
+                hmac_verified=False,
             )
         return AuditVerifyResult(
             valid=False,
@@ -976,25 +1033,20 @@ def verify_audit_ledger_bytes(
             failed_at_seq=1,
         )
 
-    if not text.endswith("\n"):
-        approx_line = len(text.split("\n"))
-        return AuditVerifyResult(
-            valid=False,
-            record_count=max(0, approx_line - 1),
-            head_hash=None,
-            hmac_verified=False,
-            code="TRUNCATED_OR_MALFORMED",
-            reason=f"Audit ledger is truncated (missing trailing newline at line {approx_line}).",
-            failed_at_line=approx_line,
-            failed_at_seq=approx_line,
-        )
+    has_trailing_newline = text.endswith("\n")
+    all_split_lines = text[:-1].split("\n") if has_trailing_newline else text.split("\n")
+    complete_line_count = (
+        len(all_split_lines)
+        if has_trailing_newline
+        else max(0, len(all_split_lines) - 1)
+    )
 
-    lines = text[:-1].split("\n")
     expected_seq = 1
     expected_prev_hash = AUDIT_GENESIS_PREV_HASH
     saw_signed_record: bool | None = None
 
-    for idx, orig_line in enumerate(lines):
+    for idx in range(complete_line_count):
+        orig_line = all_split_lines[idx]
         line_num = idx + 1
         raw_line = orig_line[:-1] if orig_line.endswith("\r") else orig_line
 
@@ -1013,13 +1065,24 @@ def verify_audit_ledger_bytes(
         try:
             parsed = parse_json_strict(raw_line)
         except Exception as err:
+            raw_msg = str(err)
+            if raw_msg.startswith("Duplicate JSON key"):
+                safe_reason = (
+                    f"Malformed JSON record at line {line_num}: duplicate object key."
+                )
+            elif raw_msg.startswith("Forbidden JSON key"):
+                safe_reason = (
+                    f"Malformed JSON record at line {line_num}: forbidden object key."
+                )
+            else:
+                safe_reason = f"Malformed or truncated JSON record at line {line_num}."
             return AuditVerifyResult(
                 valid=False,
                 record_count=idx,
                 head_hash=expected_prev_hash if idx > 0 else None,
                 hmac_verified=False,
                 code="TRUNCATED_OR_MALFORMED",
-                reason=f"Malformed or truncated JSON record at line {line_num}: {err}",
+                reason=safe_reason,
                 failed_at_line=line_num,
                 failed_at_seq=expected_seq,
             )
@@ -1049,7 +1112,11 @@ def verify_audit_ledger_bytes(
             )
 
         schema_ver = parsed["schemaVersion"]
-        if isinstance(schema_ver, bool) or schema_ver != AUDIT_LEDGER_SCHEMA_VERSION:
+        if (
+            isinstance(schema_ver, bool)
+            or not isinstance(schema_ver, int)
+            or schema_ver != AUDIT_LEDGER_SCHEMA_VERSION
+        ):
             return AuditVerifyResult(
                 valid=False,
                 record_count=idx,
@@ -1099,7 +1166,7 @@ def verify_audit_ledger_bytes(
 
         if (
             not isinstance(timestamp, str)
-            or not timestamp
+            or _ISO_8601_TIMESTAMP_RE.match(timestamp) is None
             or not isinstance(rule_id, str)
             or not rule_id
             or not isinstance(category, str)
@@ -1231,11 +1298,24 @@ def verify_audit_ledger_bytes(
         expected_seq = seq + 1
         expected_prev_hash = rec_hash
 
+    if not has_trailing_newline:
+        trunc_line = complete_line_count + 1
+        return AuditVerifyResult(
+            valid=False,
+            record_count=complete_line_count,
+            head_hash=expected_prev_hash if complete_line_count > 0 else None,
+            hmac_verified=False,
+            code="TRUNCATED_OR_MALFORMED",
+            reason=f"Audit ledger is truncated (missing trailing newline at line {trunc_line}).",
+            failed_at_line=trunc_line,
+            failed_at_seq=expected_seq,
+        )
+
     return AuditVerifyResult(
         valid=True,
-        record_count=len(lines),
+        record_count=complete_line_count,
         head_hash=expected_prev_hash,
-        hmac_verified=key_bytes is not None,
+        hmac_verified=(key_bytes is not None and complete_line_count > 0),
     )
 
 
@@ -1283,15 +1363,44 @@ def verify_audit_ledger(
     if opts.hmac_key is not None:
         _normalize_hmac_key_bytes(opts.hmac_key)
 
-    st = os.stat(path_str)
-    if not stat.S_ISREG(st.st_mode):
-        raise AuditLedgerError(
-            f'Audit ledger path "{path_str}" is not a regular file.',
-            "AUDIT_NOT_REGULAR_FILE",
-        )
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    binary_flag = getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path_str, os.O_RDONLY | no_follow | binary_flag)
+    except OSError as err:
+        if err.errno in (
+            errno.ELOOP,
+            getattr(errno, "EMLINK", -1),
+            getattr(errno, "EFTYPE", -1),
+        ):
+            try:
+                if stat.S_ISLNK(os.lstat(path_str).st_mode):
+                    raise AuditLedgerError(
+                        f'Refusing to open symbolic link "{path_str}" as audit ledger.',
+                        "AUDIT_SYMLINK_REJECTED",
+                    ) from err
+            except AuditLedgerError:
+                raise
+            except OSError:
+                pass
+        raise
 
-    with open(path_str, "rb") as fh:
-        raw_bytes = fh.read()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AuditLedgerError(
+                f'Audit ledger path "{path_str}" is not a regular file.',
+                "AUDIT_NOT_REGULAR_FILE",
+            )
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
 
     return verify_audit_ledger_bytes(raw_bytes, opts)
 
@@ -1320,6 +1429,179 @@ def _write_all_fd(fd: int, data: bytes) -> None:
                 "Short write while appending audit ledger record.", "AUDIT_IO_ERROR"
             )
         offset += written
+
+
+def _is_process_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError as err:
+        if err.errno == errno.EPERM:
+            return True
+        return False
+
+
+def _try_break_stale_audit_lock(
+    lock_path: str, expected_ino: int, expected_mtime_ns: int
+) -> None:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    break_path = f"{lock_path}.break"
+    try:
+        existing_break = os.lstat(break_path)
+        if (time.time() - existing_break.st_mtime) > _AUDIT_LOCK_STALE_SEC:
+            try:
+                os.unlink(break_path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    try:
+        break_fd = os.open(
+            break_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | no_follow,
+            0o600,
+        )
+    except OSError:
+        return
+
+    try:
+        cur_st = os.lstat(lock_path)
+        if (
+            not stat.S_ISLNK(cur_st.st_mode)
+            and cur_st.st_ino == expected_ino
+            and cur_st.st_mtime_ns == expected_mtime_ns
+        ):
+            os.unlink(lock_path)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(break_fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(break_path)
+        except OSError:
+            pass
+
+
+def _try_inspect_and_break_stale_lock(lock_path: str) -> None:
+    try:
+        st = os.lstat(lock_path)
+    except OSError:
+        return
+
+    if stat.S_ISLNK(st.st_mode):
+        raise AuditLedgerError(
+            f'Refusing to use symbolic link audit lockfile "{lock_path}".',
+            "AUDIT_SYMLINK_REJECTED",
+        )
+
+    age_sec = time.time() - st.st_mtime
+    if age_sec <= _AUDIT_LOCK_GRACE_SEC:
+        return
+
+    is_stale = age_sec >= _AUDIT_LOCK_STALE_SEC
+    if not is_stale and stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4096:
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        rfd: int | None = None
+        try:
+            rfd = os.open(lock_path, os.O_RDONLY | no_follow)
+            raw_meta = os.read(rfd, st.st_size).decode("utf-8", errors="replace").strip()
+            if raw_meta:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    pid = parsed.get("pid")
+                    if (
+                        isinstance(pid, int)
+                        and not isinstance(pid, bool)
+                        and pid > 0
+                        and not _is_process_alive(pid)
+                    ):
+                        is_stale = True
+        except Exception:
+            pass
+        finally:
+            if rfd is not None:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+
+    if is_stale:
+        _try_break_stale_audit_lock(lock_path, st.st_ino, st.st_mtime_ns)
+
+
+@contextmanager
+def _audit_file_lock(file_path: str) -> Iterator[None]:
+    """Cross-runtime atomic sidecar lockfile (`${file_path}.lock`) shared with TypeScript `AuditLedgerSink`."""
+    lock_path = f"{file_path}.lock"
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    binary_flag = getattr(os, "O_BINARY", 0)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | no_follow | binary_flag
+    deadline = time.monotonic() + _AUDIT_LOCK_TIMEOUT_SEC
+    attempt = 0
+    lock_fd: int | None = None
+    pid = os.getpid()
+
+    while True:
+        try:
+            lock_fd = os.open(lock_path, flags, 0o600)
+            break
+        except FileExistsError:
+            _try_inspect_and_break_stale_lock(lock_path)
+            if time.monotonic() >= deadline:
+                raise AuditLedgerError(
+                    f'Timed out waiting for exclusive audit ledger lock "{lock_path}".',
+                    "AUDIT_LOCK_TIMEOUT",
+                )
+            attempt += 1
+            base_ms = min(10, 1 + (attempt // 2))
+            jitter_ms = (pid % 3) if attempt > 2 else 0
+            time.sleep((base_ms + jitter_ms) / 1000.0)
+        except OSError as err:
+            if err.errno in (
+                errno.ELOOP,
+                getattr(errno, "EMLINK", -1),
+                getattr(errno, "EFTYPE", -1),
+            ):
+                try:
+                    if stat.S_ISLNK(os.lstat(lock_path).st_mode):
+                        raise AuditLedgerError(
+                            f'Refusing to use symbolic link audit lockfile "{lock_path}".',
+                            "AUDIT_SYMLINK_REJECTED",
+                        ) from err
+                except AuditLedgerError:
+                    raise
+                except OSError:
+                    pass
+            raise
+
+    try:
+        meta_bytes = (
+            json.dumps({"pid": pid, "ts": int(time.time() * 1000)}) + "\n"
+        ).encode("utf-8")
+        try:
+            _write_all_fd(lock_fd, meta_bytes)
+        finally:
+            os.close(lock_fd)
+            lock_fd = None
+        yield
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            pass
 
 
 def _lock_fd(fd: int) -> None:
@@ -1440,67 +1722,68 @@ class AuditLedgerSink:
         return self.head_hash
 
     def _open_and_initialize(self) -> None:
-        try:
-            existing_st = os.lstat(self.file_path)
-            if stat.S_ISLNK(existing_st.st_mode):
-                raise AuditLedgerError(
-                    f'Refusing to open symbolic link "{self.file_path}" as audit ledger.',
-                    "AUDIT_SYMLINK_REJECTED",
-                )
-            if not stat.S_ISREG(existing_st.st_mode):
-                raise AuditLedgerError(
-                    f'Audit ledger path "{self.file_path}" is not a regular file.',
-                    "AUDIT_NOT_REGULAR_FILE",
-                )
-        except FileNotFoundError:
-            pass
+        with _audit_file_lock(self.file_path):
+            try:
+                existing_st = os.lstat(self.file_path)
+                if stat.S_ISLNK(existing_st.st_mode):
+                    raise AuditLedgerError(
+                        f'Refusing to open symbolic link "{self.file_path}" as audit ledger.',
+                        "AUDIT_SYMLINK_REJECTED",
+                    )
+                if not stat.S_ISREG(existing_st.st_mode):
+                    raise AuditLedgerError(
+                        f'Audit ledger path "{self.file_path}" is not a regular file.',
+                        "AUDIT_NOT_REGULAR_FILE",
+                    )
+            except FileNotFoundError:
+                pass
 
-        no_follow = getattr(os, "O_NOFOLLOW", 0)
-        binary_flag = getattr(os, "O_BINARY", 0)
-        flags = os.O_CREAT | os.O_APPEND | os.O_RDWR | no_follow | binary_flag
+            no_follow = getattr(os, "O_NOFOLLOW", 0)
+            binary_flag = getattr(os, "O_BINARY", 0)
+            flags = os.O_CREAT | os.O_APPEND | os.O_RDWR | no_follow | binary_flag
 
-        fd = os.open(self.file_path, flags, 0o600)
-        locked = False
-        try:
-            _lock_fd(fd)
-            locked = True
-            opened_st = os.fstat(fd)
-            if not stat.S_ISREG(opened_st.st_mode):
-                raise AuditLedgerError(
-                    f'Audit ledger "{self.file_path}" is not a regular file.',
-                    "AUDIT_NOT_REGULAR_FILE",
-                )
-            if hasattr(os, "fchmod"):
+            fd = os.open(self.file_path, flags, 0o600)
+            locked = False
+            try:
+                _lock_fd(fd)
+                locked = True
+                opened_st = os.fstat(fd)
+                if not stat.S_ISREG(opened_st.st_mode):
+                    raise AuditLedgerError(
+                        f'Audit ledger "{self.file_path}" is not a regular file.',
+                        "AUDIT_NOT_REGULAR_FILE",
+                    )
+                if hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
+
+                if opened_st.st_size > 0:
+                    existing_bytes = _read_all_fd(fd, opened_st.st_size)
+                    verify_res = verify_audit_ledger_bytes(
+                        existing_bytes, hmac_key=self._hmac_key_bytes
+                    )
+                    if not verify_res.valid:
+                        raise AuditLedgerError(
+                            f'Existing audit ledger "{self.file_path}" failed integrity check ({verify_res.code}): {verify_res.reason}',
+                            "AUDIT_EXISTING_LEDGER_TAMPERED",
+                        )
+                    self._seq = verify_res.record_count
+                    self._last_hash = verify_res.head_hash or AUDIT_GENESIS_PREV_HASH
+                    self._synced_size = len(existing_bytes)
+
+                self._fd = fd
+            except Exception:
+                if locked:
+                    _unlock_fd(fd)
                 try:
-                    os.fchmod(fd, 0o600)
+                    os.close(fd)
                 except OSError:
                     pass
-
-            if opened_st.st_size > 0:
-                existing_bytes = _read_all_fd(fd, opened_st.st_size)
-                verify_res = verify_audit_ledger_bytes(
-                    existing_bytes, hmac_key=self._hmac_key_bytes
-                )
-                if not verify_res.valid:
-                    raise AuditLedgerError(
-                        f'Existing audit ledger "{self.file_path}" failed integrity check ({verify_res.code}): {verify_res.reason}',
-                        "AUDIT_EXISTING_LEDGER_TAMPERED",
-                    )
-                self._seq = verify_res.record_count
-                self._last_hash = verify_res.head_hash or AUDIT_GENESIS_PREV_HASH
-                self._synced_size = len(existing_bytes)
-
-            self._fd = fd
-        except Exception:
-            if locked:
+                raise
+            else:
                 _unlock_fd(fd)
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        else:
-            _unlock_fd(fd)
 
     def _sync_external_growth_locked(self, fd: int) -> None:
         st = os.fstat(fd)
@@ -1534,30 +1817,31 @@ class AuditLedgerSink:
                     "AuditLedgerSink is closed.", "AUDIT_SINK_CLOSED"
                 )
             fd = self._fd
-            _lock_fd(fd)
-            try:
-                self._sync_external_growth_locked(fd)
-                next_seq = self._seq + 1
-                record = build_audit_ledger_record(
-                    next_seq,
-                    self._last_hash,
-                    event,
-                    policy_hash=self.policy_hash,
-                    hmac_key=self._hmac_key_bytes,
-                )
-                line_bytes = (serialize_audit_ledger_record(record) + "\n").encode(
-                    "utf-8"
-                )
-                _write_all_fd(fd, line_bytes)
-                if self._fsync_enabled:
-                    os.fsync(fd)
+            with _audit_file_lock(self.file_path):
+                _lock_fd(fd)
+                try:
+                    self._sync_external_growth_locked(fd)
+                    next_seq = self._seq + 1
+                    record = build_audit_ledger_record(
+                        next_seq,
+                        self._last_hash,
+                        event,
+                        policy_hash=self.policy_hash,
+                        hmac_key=self._hmac_key_bytes,
+                    )
+                    line_bytes = (serialize_audit_ledger_record(record) + "\n").encode(
+                        "utf-8"
+                    )
+                    _write_all_fd(fd, line_bytes)
+                    if self._fsync_enabled:
+                        os.fsync(fd)
 
-                self._seq = next_seq
-                self._last_hash = record.hash
-                self._synced_size += len(line_bytes)
-                return record
-            finally:
-                _unlock_fd(fd)
+                    self._seq = next_seq
+                    self._last_hash = record.hash
+                    self._synced_size += len(line_bytes)
+                    return record
+                finally:
+                    _unlock_fd(fd)
 
     record_violation = append
     recordViolation = append

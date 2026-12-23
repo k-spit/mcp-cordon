@@ -341,6 +341,35 @@
         }
       },
       "expectedPolicyHash": "9047c383d9e2bc7c4ad39f103b5f7b2bca5ba3a34ebf583c5b295b4cb76003f1"
+    },
+    {
+      "id": "lane_isolation_remotes_and_configs_guard_options",
+      "options": {
+        "lanes": {
+          "sink": "restricted-sink",
+          "restrictedSinks": [
+            "restricted-sink",
+            "memory-vault"
+          ],
+          "allowedLanes": [
+            "personal"
+          ],
+          "deniedLanes": [
+            "work"
+          ],
+          "allowedRemotes": [
+            "github.com/personal/*"
+          ],
+          "deniedRemotes": [
+            "github.com/work/*"
+          ],
+          "policyFilePath": "/etc/mcp-cordon/lanes.yaml",
+          "stackConfigPath": "/etc/mcp-cordon/stack.yaml",
+          "requireContext": true,
+          "useEnv": false
+        }
+      },
+      "expectedPolicyHash": "e391d7909dff51fc1fa6a8ff2589964ead887e6ea1671c37dfed97894fe00187"
     }
   ]
 }

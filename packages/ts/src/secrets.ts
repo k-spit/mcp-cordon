@@ -61,6 +61,7 @@ interface CompiledRuleSet {
 }
 
 let defaultCompiled: CompiledRuleSet | undefined;
+let defaultUnderscoreCompiled: CompiledRuleSet | undefined;
 
 function getDefaultCompiled(): CompiledRuleSet {
   if (!defaultCompiled) {
@@ -72,6 +73,69 @@ function getDefaultCompiled(): CompiledRuleSet {
     };
   }
   return defaultCompiled;
+}
+
+function toUnderscoreBoundaryRule(rule: CompiledSecretRule): CompiledSecretRule | null {
+  let pat = rule.pattern;
+  let changed = false;
+  if (pat.startsWith('\\b')) {
+    pat = `(?<![A-Za-z0-9])${pat.slice(2)}`;
+    changed = true;
+  }
+  if (pat.endsWith('\\b')) {
+    pat = `${pat.slice(0, -2)}(?![A-Za-z0-9])`;
+    changed = true;
+  }
+  if (!changed) {
+    return null;
+  }
+  return compileSecretRule({
+    id: rule.id,
+    category: rule.category,
+    description: rule.description,
+    pattern: pat,
+    flags: rule.flags,
+    confidence: rule.confidence,
+    ...(rule.captureGroup !== undefined ? { captureGroup: rule.captureGroup } : {}),
+    ...(rule.minEntropy !== undefined ? { minEntropy: rule.minEntropy } : {}),
+    ...(rule.maskHint !== undefined ? { maskHint: rule.maskHint } : {}),
+  });
+}
+
+function buildUnderscoreRuleSet(
+  baseRuleSet: CompiledRuleSet,
+  isDefault: boolean
+): CompiledRuleSet {
+  if (isDefault) {
+    if (!defaultUnderscoreCompiled) {
+      const rules: CompiledSecretRule[] = [];
+      for (const r of baseRuleSet.rules) {
+        const converted = toUnderscoreBoundaryRule(r);
+        if (converted) {
+          rules.push(converted);
+        }
+      }
+      defaultUnderscoreCompiled = {
+        rules,
+        allowlist: baseRuleSet.allowlist,
+        extraAllow: baseRuleSet.extraAllow,
+      };
+    }
+    return defaultUnderscoreCompiled;
+  }
+
+  const rules: CompiledSecretRule[] = [];
+  for (const r of baseRuleSet.rules) {
+    const converted = toUnderscoreBoundaryRule(r);
+    if (converted) {
+      rules.push(converted);
+    }
+  }
+  return {
+    rules,
+    allowlist: baseRuleSet.allowlist,
+    extraAllow: baseRuleSet.extraAllow,
+  };
 }
 
 function buildRuleSet(options?: SecretScanOptions): CompiledRuleSet {
@@ -330,6 +394,58 @@ export function redactText(
     return { text, matched: false, matches: [] };
   }
   return redactTextWithRuleSet(text, buildRuleSet(options));
+}
+
+/**
+ * Linear-time O(N) two-pass secret redaction that also catches tokens immediately bounded
+ * by `_` (e.g. `tool_ghp_...` or `leak_ghp_..._v2.txt`) where `\b` does not trigger because
+ * `_` is a regex word character. Never runs per-`_` loops.
+ */
+export function redactTextWithUnderscoreBoundaries(
+  text: string,
+  options?: SecretScanOptions
+): RedactTextResult {
+  if (!text) {
+    return { text, matched: false, matches: [] };
+  }
+  const hasCustom =
+    Boolean(options?.extraRules?.length) ||
+    Boolean(options?.disableRules?.length) ||
+    Boolean(options?.allowPatterns?.length);
+  const baseRuleSet = buildRuleSet(options);
+  const pass1 = scanTextWithRuleSet(text, baseRuleSet);
+
+  let mergedMatches = pass1.matches;
+  if (text.includes('_')) {
+    const underscoreRuleSet = buildUnderscoreRuleSet(baseRuleSet, !hasCustom);
+    const pass2 = scanTextWithRuleSet(text, underscoreRuleSet);
+    if (pass2.matched) {
+      mergedMatches = resolveOverlaps([...pass1.matches, ...pass2.matches]);
+    }
+  }
+
+  if (mergedMatches.length === 0) {
+    return { text, matched: false, matches: [] };
+  }
+
+  let out = '';
+  let cursor = 0;
+  for (const match of mergedMatches) {
+    if (match.start > cursor) {
+      out += text.slice(cursor, match.start);
+    }
+    out += `[REDACTED:${match.ruleId}]`;
+    cursor = match.end;
+  }
+  if (cursor < text.length) {
+    out += text.slice(cursor);
+  }
+
+  return {
+    text: out,
+    matched: true,
+    matches: mergedMatches,
+  };
 }
 
 const DEFAULT_MAX_SCAN_DEPTH = 64;

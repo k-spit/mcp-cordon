@@ -7,9 +7,8 @@ import {
   fsyncSync,
   lstatSync,
   openSync,
-  readFileSync,
   readSync,
-  statSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
 import { compileOutboundPolicy } from './egress.js';
@@ -21,7 +20,7 @@ import type {
   ViolationDirection,
   ViolationEvent,
 } from './policy.js';
-import { redactText } from './secrets.js';
+import { redactTextWithUnderscoreBoundaries } from './secrets.js';
 import { parseJsonStrict } from './yaml.js';
 
 export const AUDIT_LEDGER_SCHEMA_VERSION = 1 as const;
@@ -111,12 +110,26 @@ export class AuditLedgerError extends Error {
 }
 
 const HEX64_LOWER_RE = /^[0-9a-f]{64}$/;
+const ISO_8601_TIMESTAMP_RE =
+  /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60)(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+const STRICT_JSON_INT_TOKEN_RE = /^-?(?:0|[1-9]\d*)$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/;
-const DOT_DOT_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+const EMBEDDED_POSIX_PATH_RE = /(?:^|[\s:=("'`\[{<,;|])\/[^\s"'`)\]>},;|]+/;
+const EMBEDDED_TILDE_PATH_RE = /(?:^|[\s:=("'`\[{<,;|])~(?:[\\/]|$)/;
+const EMBEDDED_WIN_DRIVE_RE = /(?:^|[\s:=("'`\[{<,;|])[A-Za-z]:[\\/]/;
+const EMBEDDED_UNC_PATH_RE = /(?:^|[\s:=("'`\[{<,;|])\\\\[^\\\s"'`]+\\/;
+const EMBEDDED_FILE_SCHEME_RE = /(?:^|[\s:=("'`\[{<,;|])file:(?:\/|\\)/i;
+const DOT_DOT_SEGMENT_RE = /(?:^|[\s:=("'`\[{<,;|\\/])\.\.(?:[\\/\s"'`)\]>},;|]|$)/;
 const ENCODED_SENSITIVE_PATH_RE = /%(?:25)*(?:2e|2f|5c|00)/i;
+const TOKEN_SPLIT_RE = /[\s:=("'`\[{<,;|)\]>}]+/;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 const MAX_AUDIT_STRING_LENGTH = 256;
+const MAX_AUDIT_SCAN_WINDOW = 16_896;
+const AUDIT_LOCK_TIMEOUT_MS = 15_000;
+const AUDIT_LOCK_STALE_MS = 30_000;
+const AUDIT_LOCK_GRACE_MS = 500;
+const SLEEP_SAB = new Int32Array(new SharedArrayBuffer(4));
 
 const VALID_CATEGORIES = new Set<string>([
   'secret',
@@ -214,7 +227,18 @@ export function resolveAuditHmacKeyFromEnv(
 }
 
 function matchesDefaultSensitiveGlob(candidate: string): boolean {
-  const posix = candidate.replace(/\\/g, '/');
+  const lower = candidate.toLowerCase();
+  if (
+    !lower.includes('.') &&
+    !lower.includes('id_rsa') &&
+    !lower.includes('id_ed25519')
+  ) {
+    return false;
+  }
+  let posix = candidate.replace(/\\/g, '/');
+  if (!posix.includes('/') && posix.length > 512) {
+    posix = `${posix.slice(0, 128)}${posix.slice(-128)}`;
+  }
   const withSlash = posix.startsWith('/') ? posix : `/${posix}`;
   for (const re of COMPILED_DEFAULT_DENY_GLOBS) {
     if (re.test(posix) || re.test(withSlash)) {
@@ -239,7 +263,12 @@ export function looksLikeRawSensitivePath(value: string): boolean {
     trimmed === '~' ||
     trimmed.startsWith('~/') ||
     trimmed.startsWith('~\\') ||
-    WIN_DRIVE_PREFIX_RE.test(trimmed)
+    WIN_DRIVE_PREFIX_RE.test(trimmed) ||
+    EMBEDDED_POSIX_PATH_RE.test(trimmed) ||
+    EMBEDDED_TILDE_PATH_RE.test(trimmed) ||
+    EMBEDDED_WIN_DRIVE_RE.test(trimmed) ||
+    EMBEDDED_UNC_PATH_RE.test(trimmed) ||
+    EMBEDDED_FILE_SCHEME_RE.test(trimmed)
   ) {
     return true;
   }
@@ -257,31 +286,24 @@ export function looksLikeRawSensitivePath(value: string): boolean {
   if (matchesDefaultSensitiveGlob(trimmed)) {
     return true;
   }
-  return false;
-}
-
-function redactUnderscorePrefixedSecrets(text: string): string {
-  let current = redactText(text).text;
-  let searchFrom = 0;
-  while (searchFrom < current.length) {
-    const idx = current.indexOf('_', searchFrom);
-    if (idx === -1 || idx + 1 >= current.length) {
-      break;
+  if (trimmed.length <= 4096) {
+    for (const token of trimmed.split(TOKEN_SPLIT_RE)) {
+      if (token && matchesDefaultSensitiveGlob(token)) {
+        return true;
+      }
     }
-    const tail = current.slice(idx + 1);
-    const tailRes = redactText(tail);
-    if (tailRes.matches.length > 0 && tailRes.matches[0]?.start === 0) {
-      current = current.slice(0, idx + 1) + tailRes.text;
-    }
-    searchFrom = idx + 1;
   }
-  return current;
+  return false;
 }
 
 function clampAndRedactControlChars(raw: string): string {
   const cleaned = raw.replace(CONTROL_CHARS_RE, ' ').trim();
-  const redacted = redactUnderscorePrefixedSecrets(cleaned);
-  if (redacted.length > MAX_AUDIT_STRING_LENGTH) {
+  const scanSlice =
+    cleaned.length > MAX_AUDIT_SCAN_WINDOW
+      ? cleaned.slice(0, MAX_AUDIT_SCAN_WINDOW)
+      : cleaned;
+  const redacted = redactTextWithUnderscoreBoundaries(scanSlice).text;
+  if (redacted.length > MAX_AUDIT_STRING_LENGTH || cleaned.length > MAX_AUDIT_SCAN_WINDOW) {
     return `${redacted.slice(0, MAX_AUDIT_STRING_LENGTH - 3)}...`;
   }
   return redacted;
@@ -306,6 +328,10 @@ export function sanitizeAuditRuleId(rawRuleId: string): string {
       globPart.startsWith('**/') &&
       !DOT_DOT_SEGMENT_RE.test(globPart) &&
       !ENCODED_SENSITIVE_PATH_RE.test(globPart) &&
+      !EMBEDDED_POSIX_PATH_RE.test(globPart) &&
+      !EMBEDDED_TILDE_PATH_RE.test(globPart) &&
+      !EMBEDDED_WIN_DRIVE_RE.test(globPart) &&
+      !EMBEDDED_UNC_PATH_RE.test(globPart) &&
       !globPart.toLowerCase().includes('file:')
     ) {
       return clampAndRedactControlChars(`denied_glob:${globPart}`);
@@ -650,16 +676,26 @@ export function computeGuardPolicyHash(options?: GuardOptions): string {
           trustedTools: sortStringsAscii(opts.untrusted.trustedTools),
         };
 
+  const hashSingle = (value: string | undefined | null): string | null =>
+    typeof value === 'string' && value.length > 0
+      ? createHash('sha256').update(value, 'utf8').digest('hex')
+      : null;
+
   const lanesSummary = !opts.lanes
     ? false
     : {
         allowedLanes: sortStringsAscii(opts.lanes.allowedLanes),
+        allowedRemotes: sortStringsAscii(opts.lanes.allowedRemotes),
         allowedRootsHash: hashList(opts.lanes.allowedLaneRoots),
         deniedLanes: sortStringsAscii(opts.lanes.deniedLanes),
+        deniedRemotes: sortStringsAscii(opts.lanes.deniedRemotes),
         deniedRootsHash: hashList(opts.lanes.deniedLaneRoots),
+        policyFilePathHash: hashSingle(opts.lanes.policyFilePath),
         requireContext: opts.lanes.requireContext ?? true,
         restrictedSinks: sortStringsAscii(opts.lanes.restrictedSinks),
         sink: opts.lanes.sink ?? null,
+        stackConfigPathHash: hashSingle(opts.lanes.stackConfigPath),
+        useEnv: opts.lanes.useEnv ?? true,
       };
 
   const canonical = serializeCanonicalUnknown({
@@ -719,7 +755,14 @@ export function buildAuditLedgerRecord(
   if (typeof rawTs !== 'string' || rawTs.trim().length === 0) {
     throw new AuditLedgerError('Audit record timestamp must be a non-empty string.', 'AUDIT_INVALID_EVENT');
   }
-  const safeTimestamp = clampAndRedactControlChars(rawTs);
+  const trimmedTs = rawTs.trim();
+  if (!ISO_8601_TIMESTAMP_RE.test(trimmedTs)) {
+    throw new AuditLedgerError(
+      'Audit record timestamp must be a valid ISO-8601 timestamp.',
+      'AUDIT_INVALID_TIMESTAMP'
+    );
+  }
+  const safeTimestamp = trimmedTs;
   const safeRuleId = sanitizeAuditRuleId(event.ruleId);
   const safeToolName = sanitizeAuditToolName(event.toolName);
   const effectivePolicyHash = normalizePolicyHash(
@@ -753,6 +796,94 @@ export function buildAuditLedgerRecord(
 }
 
 /**
+ * Single-pass O(N) lexical extractor for top-level JSON object scalar tokens on `schemaVersion`
+ * and `seq` so JS `JSON.parse` cannot silently coerce float literals (`1.0`, `1e0`) to integers.
+ */
+function extractTopLevelIntegerTokens(jsonLine: string): {
+  schemaVersionToken?: string;
+  seqToken?: string;
+} {
+  const out: { schemaVersionToken?: string; seqToken?: string } = {};
+  let depth = 0;
+  let i = 0;
+  const n = jsonLine.length;
+
+  const readJsonStringEnd = (startQuote: number): number => {
+    let idx = startQuote + 1;
+    while (idx < n) {
+      const ch = jsonLine[idx]!;
+      if (ch === '\\') {
+        idx += 2;
+        continue;
+      }
+      if (ch === '"') {
+        return idx;
+      }
+      idx++;
+    }
+    return n;
+  };
+
+  while (i < n) {
+    const ch = jsonLine[i]!;
+    if (ch === '"') {
+      const endQuote = readJsonStringEnd(i);
+      if (depth === 1 && endQuote < n) {
+        let j = endQuote + 1;
+        while (j < n && (jsonLine[j] === ' ' || jsonLine[j] === '\t')) {
+          j++;
+        }
+        if (j < n && jsonLine[j] === ':') {
+          let rawKey: string | null = null;
+          try {
+            rawKey = JSON.parse(jsonLine.slice(i, endQuote + 1)) as string;
+          } catch {
+            rawKey = null;
+          }
+          j++;
+          while (j < n && (jsonLine[j] === ' ' || jsonLine[j] === '\t')) {
+            j++;
+          }
+          if (rawKey === 'schemaVersion' || rawKey === 'seq') {
+            if (j < n && jsonLine[j] !== '"' && jsonLine[j] !== '{' && jsonLine[j] !== '[') {
+              let k = j;
+              while (
+                k < n &&
+                jsonLine[k] !== ',' &&
+                jsonLine[k] !== '}' &&
+                jsonLine[k] !== ' ' &&
+                jsonLine[k] !== '\t'
+              ) {
+                k++;
+              }
+              const token = jsonLine.slice(j, k);
+              if (rawKey === 'schemaVersion') {
+                out.schemaVersionToken = token;
+              } else {
+                out.seqToken = token;
+              }
+              i = k;
+              continue;
+            }
+          }
+          i = j;
+          continue;
+        }
+      }
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === '{' || ch === '[') {
+      depth++;
+    } else if (ch === '}' || ch === ']') {
+      depth--;
+    }
+    i++;
+  }
+  return out;
+}
+
+/**
  * Verifies raw UTF-8 bytes or string content of an audit JSONL ledger against SHA-256
  * hash-chaining, sequence monotonicity, schema integrity, truncation, and optional HMAC-SHA256.
  */
@@ -771,7 +902,7 @@ export function verifyAuditLedgerBytes(
         valid: true,
         recordCount: 0,
         headHash: null,
-        hmacVerified: hmacKeyBuf !== null,
+        hmacVerified: false,
       };
     }
     return {
@@ -815,28 +946,19 @@ export function verifyAuditLedgerBytes(
     };
   }
 
-  if (!text.endsWith('\n')) {
-    const approxLine = text.split('\n').length;
-    return {
-      valid: false,
-      recordCount: Math.max(0, approxLine - 1),
-      headHash: null,
-      hmacVerified: false,
-      code: 'TRUNCATED_OR_MALFORMED',
-      reason: `Audit ledger is truncated (missing trailing newline at line ${approxLine}).`,
-      failedAtLine: approxLine,
-      failedAtSeq: approxLine,
-    };
-  }
+  const hasTrailingNewline = text.endsWith('\n');
+  const allSplitLines = hasTrailingNewline ? text.slice(0, -1).split('\n') : text.split('\n');
+  const completeLineCount = hasTrailingNewline
+    ? allSplitLines.length
+    : Math.max(0, allSplitLines.length - 1);
 
-  const lines = text.slice(0, -1).split('\n');
   let expectedSeq = 1;
   let expectedPrevHash = AUDIT_GENESIS_PREV_HASH;
   let sawSignedRecord: boolean | null = null;
 
-  for (let idx = 0; idx < lines.length; idx++) {
+  for (let idx = 0; idx < completeLineCount; idx++) {
     const lineNum = idx + 1;
-    let rawLine = lines[idx]!;
+    let rawLine = allSplitLines[idx]!;
     if (rawLine.endsWith('\r')) {
       rawLine = rawLine.slice(0, -1);
     }
@@ -858,14 +980,20 @@ export function verifyAuditLedgerBytes(
     try {
       parsed = parseJsonStrict(rawLine);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : '';
+      let safeReason = `Malformed or truncated JSON record at line ${lineNum}.`;
+      if (rawMsg.startsWith('Duplicate JSON key')) {
+        safeReason = `Malformed JSON record at line ${lineNum}: duplicate object key.`;
+      } else if (rawMsg.startsWith('Forbidden JSON key')) {
+        safeReason = `Malformed JSON record at line ${lineNum}: forbidden object key.`;
+      }
       return {
         valid: false,
         recordCount: idx,
         headHash: idx > 0 ? expectedPrevHash : null,
         hmacVerified: false,
         code: 'TRUNCATED_OR_MALFORMED',
-        reason: `Malformed or truncated JSON record at line ${lineNum}: ${msg}`,
+        reason: safeReason,
         failedAtLine: lineNum,
         failedAtSeq: expectedSeq,
       };
@@ -902,7 +1030,12 @@ export function verifyAuditLedgerBytes(
       };
     }
 
-    if (rec.schemaVersion !== AUDIT_LEDGER_SCHEMA_VERSION) {
+    const intTokens = extractTopLevelIntegerTokens(rawLine);
+    if (
+      rec.schemaVersion !== AUDIT_LEDGER_SCHEMA_VERSION ||
+      intTokens.schemaVersionToken === undefined ||
+      !STRICT_JSON_INT_TOKEN_RE.test(intTokens.schemaVersionToken)
+    ) {
       return {
         valid: false,
         recordCount: idx,
@@ -916,7 +1049,13 @@ export function verifyAuditLedgerBytes(
     }
 
     const seq = rec.seq;
-    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) {
+    if (
+      typeof seq !== 'number' ||
+      !Number.isSafeInteger(seq) ||
+      seq < 1 ||
+      intTokens.seqToken === undefined ||
+      !STRICT_JSON_INT_TOKEN_RE.test(intTokens.seqToken)
+    ) {
       return {
         valid: false,
         recordCount: idx,
@@ -955,7 +1094,7 @@ export function verifyAuditLedgerBytes(
 
     if (
       typeof timestamp !== 'string' ||
-      timestamp.length === 0 ||
+      !ISO_8601_TIMESTAMP_RE.test(timestamp) ||
       typeof ruleId !== 'string' ||
       ruleId.length === 0 ||
       typeof category !== 'string' ||
@@ -1082,11 +1221,25 @@ export function verifyAuditLedgerBytes(
     expectedPrevHash = hash;
   }
 
+  if (!hasTrailingNewline) {
+    const truncLine = completeLineCount + 1;
+    return {
+      valid: false,
+      recordCount: completeLineCount,
+      headHash: completeLineCount > 0 ? expectedPrevHash : null,
+      hmacVerified: false,
+      code: 'TRUNCATED_OR_MALFORMED',
+      reason: `Audit ledger is truncated (missing trailing newline at line ${truncLine}).`,
+      failedAtLine: truncLine,
+      failedAtSeq: expectedSeq,
+    };
+  }
+
   return {
     valid: true,
-    recordCount: lines.length,
+    recordCount: completeLineCount,
     headHash: expectedPrevHash,
-    hmacVerified: hmacKeyBuf !== null,
+    hmacVerified: hmacKeyBuf !== null && completeLineCount > 0,
   };
 }
 
@@ -1116,16 +1269,52 @@ export function verifyAuditLedger(
     normalizeHmacKeyBytes(options.hmacKey);
   }
 
-  const st = statSync(filePath);
-  if (!st.isFile()) {
-    throw new AuditLedgerError(
-      `Audit ledger path "${filePath}" is not a regular file.`,
-      'AUDIT_NOT_REGULAR_FILE'
-    );
+  const noFollowFlag =
+    typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | noFollowFlag);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'EMLINK' || code === 'EFTYPE') {
+      try {
+        if (lstatSync(filePath).isSymbolicLink()) {
+          throw new AuditLedgerError(
+            `Refusing to open symbolic link "${filePath}" as audit ledger.`,
+            'AUDIT_SYMLINK_REJECTED'
+          );
+        }
+      } catch (inner) {
+        if (inner instanceof AuditLedgerError) {
+          throw inner;
+        }
+      }
+    }
+    throw err;
   }
 
-  const rawBytes = readFileSync(filePath);
-  return verifyAuditLedgerBytes(rawBytes, options);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new AuditLedgerError(
+        `Audit ledger path "${filePath}" is not a regular file.`,
+        'AUDIT_NOT_REGULAR_FILE'
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) {
+        break;
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return verifyAuditLedgerBytes(Buffer.concat(chunks), options);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function writeAllSync(fd: number, buf: Buffer): void {
@@ -1136,6 +1325,237 @@ function writeAllSync(fd: number, buf: Buffer): void {
       throw new AuditLedgerError('Short write while appending audit ledger record.', 'AUDIT_IO_ERROR');
     }
     offset += written;
+  }
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) {
+    return;
+  }
+  try {
+    Atomics.wait(SLEEP_SAB, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback spin-wait if Atomics.wait is unavailable in environment
+    }
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EPERM') {
+      return true;
+    }
+    return false;
+  }
+}
+
+function tryBreakStaleAuditLock(
+  lockPath: string,
+  expectedIno: number,
+  expectedMtimeMs: number
+): void {
+  const noFollowFlag =
+    typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const breakPath = `${lockPath}.break`;
+  try {
+    const existingBreak = lstatSync(breakPath);
+    if (Date.now() - existingBreak.mtimeMs > AUDIT_LOCK_STALE_MS) {
+      try {
+        unlinkSync(breakPath);
+      } catch {
+        // Ignore racing cleanup
+      }
+    }
+  } catch {
+    // breakPath does not exist
+  }
+
+  let breakFd: number;
+  try {
+    breakFd = openSync(
+      breakPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollowFlag,
+      0o600
+    );
+  } catch {
+    return;
+  }
+
+  try {
+    const currentStat = lstatSync(lockPath);
+    if (
+      !currentStat.isSymbolicLink() &&
+      currentStat.ino === expectedIno &&
+      Math.abs(currentStat.mtimeMs - expectedMtimeMs) < 1
+    ) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // Lock already released or rotated
+  } finally {
+    try {
+      closeSync(breakFd);
+    } catch {
+      // Ignore close error
+    }
+    try {
+      unlinkSync(breakPath);
+    } catch {
+      // Ignore unlink error
+    }
+  }
+}
+
+function tryInspectAndBreakStaleLock(lockPath: string): void {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(lockPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return;
+    }
+    return;
+  }
+
+  if (st.isSymbolicLink()) {
+    throw new AuditLedgerError(
+      `Refusing to use symbolic link audit lockfile "${lockPath}".`,
+      'AUDIT_SYMLINK_REJECTED'
+    );
+  }
+
+  const ageMs = Date.now() - st.mtimeMs;
+  if (ageMs <= AUDIT_LOCK_GRACE_MS) {
+    return;
+  }
+
+  let isStale = ageMs >= AUDIT_LOCK_STALE_MS;
+  if (!isStale && st.isFile() && st.size > 0 && st.size <= 4096) {
+    const noFollowFlag =
+      typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+    let rfd: number | null = null;
+    try {
+      rfd = openSync(lockPath, fsConstants.O_RDONLY | noFollowFlag);
+      const buf = Buffer.allocUnsafe(st.size);
+      const n = readSync(rfd, buf, 0, buf.length, 0);
+      const rawMeta = buf.subarray(0, n).toString('utf8').trim();
+      if (rawMeta) {
+        const parsed = JSON.parse(rawMeta) as { pid?: unknown };
+        if (
+          typeof parsed.pid === 'number' &&
+          Number.isInteger(parsed.pid) &&
+          parsed.pid > 0 &&
+          !isProcessAlive(parsed.pid)
+        ) {
+          isStale = true;
+        }
+      }
+    } catch {
+      // Ignore transient read/parse failure while holder finishes writing metadata
+    } finally {
+      if (rfd !== null) {
+        try {
+          closeSync(rfd);
+        } catch {
+          // Ignore close error
+        }
+      }
+    }
+  }
+
+  if (isStale) {
+    tryBreakStaleAuditLock(lockPath, st.ino, st.mtimeMs);
+  }
+}
+
+function withAuditFileLock<T>(filePath: string, fn: () => T): T {
+  const lockPath = `${filePath}.lock`;
+  const noFollowFlag =
+    typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const flags =
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    fsConstants.O_WRONLY |
+    noFollowFlag;
+  const deadline = Date.now() + AUDIT_LOCK_TIMEOUT_MS;
+  let attempt = 0;
+  let lockFd: number | null = null;
+
+  while (true) {
+    try {
+      lockFd = openSync(lockPath, flags, 0o600);
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        if (code === 'ELOOP' || code === 'EMLINK' || code === 'EFTYPE') {
+          try {
+            if (lstatSync(lockPath).isSymbolicLink()) {
+              throw new AuditLedgerError(
+                `Refusing to use symbolic link audit lockfile "${lockPath}".`,
+                'AUDIT_SYMLINK_REJECTED'
+              );
+            }
+          } catch (inner) {
+            if (inner instanceof AuditLedgerError) {
+              throw inner;
+            }
+          }
+        }
+        throw err;
+      }
+
+      tryInspectAndBreakStaleLock(lockPath);
+
+      if (Date.now() >= deadline) {
+        throw new AuditLedgerError(
+          `Timed out waiting for exclusive audit ledger lock "${lockPath}".`,
+          'AUDIT_LOCK_TIMEOUT'
+        );
+      }
+
+      attempt++;
+      const baseDelay = Math.min(10, 1 + Math.floor(attempt / 2));
+      const jitter = process.pid % 3;
+      sleepSyncMs(baseDelay + (attempt > 2 ? jitter : 0));
+    }
+  }
+
+  try {
+    const metaBytes = Buffer.from(
+      `${JSON.stringify({ pid: process.pid, ts: Date.now() })}\n`,
+      'utf8'
+    );
+    try {
+      writeAllSync(lockFd, metaBytes);
+    } finally {
+      closeSync(lockFd);
+      lockFd = null;
+    }
+    return fn();
+  } finally {
+    if (lockFd !== null) {
+      try {
+        closeSync(lockFd);
+      } catch {
+        // Ignore close error
+      }
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Ignore unlink error if cleaned up
+    }
   }
 }
 
@@ -1183,83 +1603,85 @@ export class AuditLedgerSink {
   }
 
   private openAndInitialize(): void {
-    try {
-      const existingStat = lstatSync(this.filePath);
-      if (existingStat.isSymbolicLink()) {
-        throw new AuditLedgerError(
-          `Refusing to open symbolic link "${this.filePath}" as audit ledger.`,
-          'AUDIT_SYMLINK_REJECTED'
-        );
-      }
-      if (!existingStat.isFile()) {
-        throw new AuditLedgerError(
-          `Audit ledger path "${this.filePath}" is not a regular file.`,
-          'AUDIT_NOT_REGULAR_FILE'
-        );
-      }
-    } catch (err) {
-      if (err instanceof AuditLedgerError) {
-        throw err;
-      }
-      const errnoCode = (err as NodeJS.ErrnoException)?.code;
-      if (errnoCode !== 'ENOENT') {
-        throw err;
-      }
-    }
-
-    const noFollowFlag =
-      typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-    const flags =
-      fsConstants.O_CREAT |
-      fsConstants.O_APPEND |
-      fsConstants.O_RDWR |
-      noFollowFlag;
-
-    const fd = openSync(this.filePath, flags, 0o600);
-    try {
-      const openedStat = fstatSync(fd);
-      if (!openedStat.isFile()) {
-        throw new AuditLedgerError(
-          `Audit ledger "${this.filePath}" is not a regular file.`,
-          'AUDIT_NOT_REGULAR_FILE'
-        );
-      }
+    withAuditFileLock(this.filePath, () => {
       try {
-        fchmodSync(fd, 0o600);
-      } catch {
-        // Non-POSIX platforms where fchmodSync is unsupported still honor 0o600 open mode.
-      }
-
-      if (openedStat.size > 0) {
-        const buf = Buffer.allocUnsafe(openedStat.size);
-        let readOffset = 0;
-        while (readOffset < openedStat.size) {
-          const n = readSync(fd, buf, readOffset, openedStat.size - readOffset, readOffset);
-          if (n <= 0) break;
-          readOffset += n;
-        }
-        const verifyRes = verifyAuditLedgerBytes(buf.subarray(0, readOffset), {
-          ...(this.hmacKeyBuf ? { hmacKey: this.hmacKeyBuf } : {}),
-        });
-        if (!verifyRes.valid) {
+        const existingStat = lstatSync(this.filePath);
+        if (existingStat.isSymbolicLink()) {
           throw new AuditLedgerError(
-            `Existing audit ledger "${this.filePath}" failed integrity check (${verifyRes.code}): ${verifyRes.reason}`,
-            'AUDIT_EXISTING_LEDGER_TAMPERED'
+            `Refusing to open symbolic link "${this.filePath}" as audit ledger.`,
+            'AUDIT_SYMLINK_REJECTED'
           );
         }
-        this.seq = verifyRes.recordCount;
-        this.lastHash = verifyRes.headHash ?? AUDIT_GENESIS_PREV_HASH;
-        this.syncedSize = readOffset;
+        if (!existingStat.isFile()) {
+          throw new AuditLedgerError(
+            `Audit ledger path "${this.filePath}" is not a regular file.`,
+            'AUDIT_NOT_REGULAR_FILE'
+          );
+        }
+      } catch (err) {
+        if (err instanceof AuditLedgerError) {
+          throw err;
+        }
+        const errnoCode = (err as NodeJS.ErrnoException)?.code;
+        if (errnoCode !== 'ENOENT') {
+          throw err;
+        }
       }
-      this.fd = fd;
-    } catch (err) {
+
+      const noFollowFlag =
+        typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+      const flags =
+        fsConstants.O_CREAT |
+        fsConstants.O_APPEND |
+        fsConstants.O_RDWR |
+        noFollowFlag;
+
+      const fd = openSync(this.filePath, flags, 0o600);
       try {
-        closeSync(fd);
-      } catch {
-        // Ignore close error on failed init
+        const openedStat = fstatSync(fd);
+        if (!openedStat.isFile()) {
+          throw new AuditLedgerError(
+            `Audit ledger "${this.filePath}" is not a regular file.`,
+            'AUDIT_NOT_REGULAR_FILE'
+          );
+        }
+        try {
+          fchmodSync(fd, 0o600);
+        } catch {
+          // Non-POSIX platforms where fchmodSync is unsupported still honor 0o600 open mode.
+        }
+
+        if (openedStat.size > 0) {
+          const buf = Buffer.allocUnsafe(openedStat.size);
+          let readOffset = 0;
+          while (readOffset < openedStat.size) {
+            const n = readSync(fd, buf, readOffset, openedStat.size - readOffset, readOffset);
+            if (n <= 0) break;
+            readOffset += n;
+          }
+          const verifyRes = verifyAuditLedgerBytes(buf.subarray(0, readOffset), {
+            ...(this.hmacKeyBuf ? { hmacKey: this.hmacKeyBuf } : {}),
+          });
+          if (!verifyRes.valid) {
+            throw new AuditLedgerError(
+              `Existing audit ledger "${this.filePath}" failed integrity check (${verifyRes.code}): ${verifyRes.reason}`,
+              'AUDIT_EXISTING_LEDGER_TAMPERED'
+            );
+          }
+          this.seq = verifyRes.recordCount;
+          this.lastHash = verifyRes.headHash ?? AUDIT_GENESIS_PREV_HASH;
+          this.syncedSize = readOffset;
+        }
+        this.fd = fd;
+      } catch (err) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error on failed init
+        }
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   private syncExternalGrowth(fd: number): void {
@@ -1310,41 +1732,48 @@ export class AuditLedgerSink {
       throw new AuditLedgerError('AuditLedgerSink is closed.', 'AUDIT_SINK_CLOSED');
     }
 
-    this.syncExternalGrowth(this.fd);
-
-    const nextSeq = this.seq + 1;
-    const record = buildAuditLedgerRecord(
-      nextSeq,
-      this.lastHash,
-      {
-        ruleId: event.ruleId,
-        category: event.category,
-        direction: event.direction,
-        action: event.action,
-        timestamp: event.timestamp,
-        toolName: event.toolName ?? null,
-        policyHash:
-          'policyHash' in event && event.policyHash !== undefined
-            ? event.policyHash
-            : this.policyHash,
-      },
-      {
-        policyHash: this.policyHash,
-        ...(this.hmacKeyBuf ? { hmacKey: this.hmacKeyBuf } : {}),
+    const fd = this.fd;
+    return withAuditFileLock(this.filePath, () => {
+      if (this.closed || this.fd === null) {
+        throw new AuditLedgerError('AuditLedgerSink is closed.', 'AUDIT_SINK_CLOSED');
       }
-    );
 
-    const lineBytes = Buffer.from(`${serializeAuditLedgerRecord(record)}\n`, 'utf8');
-    writeAllSync(this.fd, lineBytes);
-    if (this.fsyncEnabled) {
-      fsyncSync(this.fd);
-    }
+      this.syncExternalGrowth(fd);
 
-    this.seq = nextSeq;
-    this.lastHash = record.hash;
-    this.syncedSize += lineBytes.byteLength;
+      const nextSeq = this.seq + 1;
+      const record = buildAuditLedgerRecord(
+        nextSeq,
+        this.lastHash,
+        {
+          ruleId: event.ruleId,
+          category: event.category,
+          direction: event.direction,
+          action: event.action,
+          timestamp: event.timestamp,
+          toolName: event.toolName ?? null,
+          policyHash:
+            'policyHash' in event && event.policyHash !== undefined
+              ? event.policyHash
+              : this.policyHash,
+        },
+        {
+          policyHash: this.policyHash,
+          ...(this.hmacKeyBuf ? { hmacKey: this.hmacKeyBuf } : {}),
+        }
+      );
 
-    return record;
+      const lineBytes = Buffer.from(`${serializeAuditLedgerRecord(record)}\n`, 'utf8');
+      writeAllSync(fd, lineBytes);
+      if (this.fsyncEnabled) {
+        fsyncSync(fd);
+      }
+
+      this.seq = nextSeq;
+      this.lastHash = record.hash;
+      this.syncedSize += lineBytes.byteLength;
+
+      return record;
+    });
   }
 
   /** Alias for `append(event)`. */

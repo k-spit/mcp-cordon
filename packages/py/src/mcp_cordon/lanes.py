@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import collections.abc
+import dataclasses
+import datetime
+import decimal
 import errno
 import functools
 import inspect
@@ -10,13 +14,15 @@ import os
 import re
 import stat
 import sys
+import types
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
 from .paths import SymlinkLoopError, resolve_path_symlink_safe
 from .policy import MCP_CORDON_BLOCKED_CODE, tool_glob_to_regex
-from .secrets import redact_text
+from .secrets import redact_text_with_underscore_boundaries
 
 MCP_CORDON_LANE_DENIED_EXIT_CODE = 3
 
@@ -143,6 +149,156 @@ _SLASH_ONLY_RE = re.compile(r"\A/+\Z")
 _LEADING_DELIMITER_CHARS: frozenset[str] = frozenset("*+!#-$^%])}([{<>\"'`=,:;@|&?")
 _HARD_SPLIT_CHARS: frozenset[str] = frozenset(" \t\r\n\"'`()[]{}<>,;=@|&?")
 _URL_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\"'`<>)}],;")
+
+_SKIP_OBJECT_TYPES = (
+    type,
+    types.ModuleType,
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.CodeType,
+    types.FrameType,
+    types.TracebackType,
+    re.Pattern,
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    decimal.Decimal,
+    uuid.UUID,
+    range,
+)
+
+
+def _get_instance_dict(node: Any) -> dict[str, Any] | None:
+    try:
+        d = object.__getattribute__(node, "__dict__")
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _safe_get_model_dump(node: Any) -> Any:
+    if callable(getattr(type(node), "model_dump", None)):
+        try:
+            return getattr(node, "model_dump")
+        except Exception:
+            return None
+    d = _get_instance_dict(node)
+    if d is not None:
+        fn = d.get("model_dump")
+        if callable(fn):
+            return fn
+    return None
+
+
+def _iter_object_attributes(node: Any) -> list[tuple[str, Any]]:
+    """Safely collect inspectable attributes from dataclasses, Pydantic models, and custom objects."""
+    attrs: list[tuple[str, Any]] = []
+    seen_names: set[str] = set()
+
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            seen_names.add(f.name)
+            try:
+                attrs.append((f.name, getattr(node, f.name)))
+            except Exception:
+                continue
+
+    node_dict = _get_instance_dict(node)
+    if node_dict is not None:
+        for k, v in node_dict.items():
+            if not isinstance(k, str):
+                continue
+            if k.startswith("__") and k.endswith("__"):
+                continue
+            if k in seen_names:
+                continue
+            seen_names.add(k)
+            attrs.append((k, v))
+
+    for cls in type(node).__mro__:
+        raw_slots = cls.__dict__.get("__slots__", ())
+        slot_names: Sequence[str] = (
+            (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+        )
+        for slot in slot_names:
+            if not isinstance(slot, str) or slot in (
+                "__dict__",
+                "__weakref__",
+                "__pydantic_fields_set__",
+            ):
+                continue
+            if slot.startswith("__") and not slot.endswith("__"):
+                cls_name = cls.__name__.lstrip("_")
+                slot = f"_{cls_name}{slot}" if cls_name else slot
+            if slot in seen_names:
+                continue
+            seen_names.add(slot)
+            try:
+                attrs.append((slot, getattr(node, slot)))
+            except Exception:
+                continue
+
+        for name, desc in cls.__dict__.items():
+            if name.startswith("_") or name in seen_names:
+                continue
+            if isinstance(desc, property):
+                seen_names.add(name)
+                try:
+                    attrs.append((name, getattr(node, name)))
+                except Exception:
+                    continue
+
+    model_fields = getattr(type(node), "model_fields", None)
+    if isinstance(model_fields, Mapping):
+        for name in model_fields:
+            if not isinstance(name, str) or name in seen_names:
+                continue
+            seen_names.add(name)
+            try:
+                attrs.append((name, getattr(node, name)))
+            except Exception:
+                continue
+
+    model_dump_fn = _safe_get_model_dump(node)
+    if callable(model_dump_fn):
+        try:
+            dumped = model_dump_fn()
+        except Exception:
+            dumped = None
+        if isinstance(dumped, Mapping):
+            for k, v in dumped.items():
+                k_str = str(k)
+                if k_str in seen_names:
+                    continue
+                seen_names.add(k_str)
+                attrs.append((k_str, v))
+
+    return attrs
+
+
+def _coerce_optional_fspath(value: Any) -> str | None:
+    """Convert `str` or `os.PathLike` context fields into `str`, returning `'\\x00'` on undecodable bytes so callers fail closed."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, os.PathLike):
+        try:
+            raw = os.fspath(value)
+        except Exception:
+            return "\x00"
+        if isinstance(raw, str):
+            return raw
+        if isinstance(raw, bytes):
+            try:
+                return raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                return "\x00"
+        return "\x00"
+    return None
 
 
 class YamlParseError(ValueError):
@@ -1024,7 +1180,7 @@ def _is_lane_like_key(key: str) -> bool:
 
 def _sanitize_path_for_output(raw: str) -> str:
     no_controls = _CONTROL_CHARS_RE.sub(" ", raw).strip()
-    redacted = redact_text(no_controls).text
+    redacted = redact_text_with_underscore_boundaries(no_controls).text
     if len(redacted) > _MAX_SANITIZED_PATH_LENGTH:
         return f"{redacted[: _MAX_SANITIZED_PATH_LENGTH - 3]}..."
     return redacted
@@ -1599,14 +1755,14 @@ def _parse_repo_collection(raw: Any, field_name: str) -> list[_ParsedRepoEntry]:
             raise ValueError(f"Expected object entry at {label}")
         repo_path = _extract_root_path_from_repo_entry(item, label)
         lane: str | None = None
-        if "lane" in item and item["lane"] is not None:
+        if "lane" in item:
             raw_lane = item["lane"]
             if not isinstance(raw_lane, str) or not raw_lane.strip():
                 raise ValueError(f'Invalid "lane" in {label}')
             lane = raw_lane.strip().lower()
 
         remotes: list[str] = []
-        if "remote" in item and item["remote"] is not None:
+        if "remote" in item:
             raw_rem = item["remote"]
             if not isinstance(raw_rem, str) or not raw_rem.strip() or "\x00" in raw_rem:
                 raise ValueError(f'Invalid "remote" in {label}')
@@ -1621,7 +1777,7 @@ def _parse_repo_collection(raw: Any, field_name: str) -> list[_ParsedRepoEntry]:
             "allowed",
             "allowRestrictedSinks",
         ):
-            if bool_key in item and item[bool_key] is not None:
+            if bool_key in item:
                 if not isinstance(item[bool_key], bool):
                     raise ValueError(f'Expected boolean for "{label}.{bool_key}"')
 
@@ -1665,13 +1821,13 @@ def _parse_lane_config_document(
         )
 
     sink: str | None = None
-    if mode == "policy" and "sink" in doc and doc["sink"] is not None:
+    if mode == "policy" and "sink" in doc:
         if not isinstance(doc["sink"], str) or not doc["sink"].strip():
             raise ValueError('Expected "sink" to be a non-empty string')
         sink = doc["sink"].strip()
 
     restricted_sinks: tuple[str, ...] | None = None
-    if mode == "policy" and "restrictedSinks" in doc and doc["restrictedSinks"] is not None:
+    if mode == "policy" and "restrictedSinks" in doc:
         validated_sinks = _validate_string_array(
             doc["restrictedSinks"], "restrictedSinks"
         )
@@ -1686,7 +1842,7 @@ def _parse_lane_config_document(
     )
 
     allowed_lanes: tuple[str, ...] | None = None
-    if "allowedLanes" in doc and doc["allowedLanes"] is not None:
+    if "allowedLanes" in doc:
         allowed_lanes = tuple(
             l.lower()
             for l in _validate_string_array(doc["allowedLanes"], "allowedLanes")
@@ -1705,28 +1861,20 @@ def _parse_lane_config_document(
         _validate_string_array(doc.get("deniedRemotes"), "deniedRemotes")
     )
     allowed_remotes: tuple[str, ...] | None = None
-    if "allowedRemotes" in doc and doc["allowedRemotes"] is not None:
+    if "allowedRemotes" in doc:
         allowed_remotes = tuple(
             _validate_string_array(doc["allowedRemotes"], "allowedRemotes")
         )
 
     stack_config_path: str | None = None
-    if (
-        mode == "policy"
-        and "stackConfigPath" in doc
-        and doc["stackConfigPath"] is not None
-    ):
+    if mode == "policy" and "stackConfigPath" in doc:
         raw_stack = doc["stackConfigPath"]
         if not isinstance(raw_stack, str) or not raw_stack.strip():
             raise ValueError('Expected "stackConfigPath" to be a non-empty string')
         stack_config_path = raw_stack.strip()
 
     require_context: bool | None = None
-    if (
-        mode == "policy"
-        and "requireContext" in doc
-        and doc["requireContext"] is not None
-    ):
+    if mode == "policy" and "requireContext" in doc:
         if not isinstance(doc["requireContext"], bool):
             raise ValueError('Expected "requireContext" to be a boolean')
         require_context = doc["requireContext"]
@@ -1781,12 +1929,12 @@ def _parse_lane_config_document(
                 raise ValueError(f"Expected string, array, or object at {label}")
 
             roots: list[str] = []
-            if "root" in value and value["root"] is not None:
+            if "root" in value:
                 vr = value["root"]
                 if not isinstance(vr, str) or not vr.strip() or "\x00" in vr:
                     raise ValueError(f'Invalid "root" at {label}')
                 roots.append(vr.strip())
-            if "path" in value and value["path"] is not None:
+            if "path" in value:
                 vp = value["path"]
                 if not isinstance(vp, str) or not vp.strip() or "\x00" in vp:
                     raise ValueError(f'Invalid "path" at {label}')
@@ -1819,7 +1967,7 @@ def _parse_lane_config_document(
                         )
 
             remotes: list[str] = []
-            if "remote" in value and value["remote"] is not None:
+            if "remote" in value:
                 vrem = value["remote"]
                 if not isinstance(vrem, str) or not vrem.strip() or "\x00" in vrem:
                     raise ValueError(f'Invalid "remote" at {label}')
@@ -1836,7 +1984,7 @@ def _parse_lane_config_document(
                 "allowed",
                 "allowRestrictedSinks",
             ):
-                if bool_key in value and value[bool_key] is not None:
+                if bool_key in value:
                     if not isinstance(value[bool_key], bool):
                         raise ValueError(f'Expected boolean for "{label}.{bool_key}"')
 
@@ -1963,15 +2111,40 @@ def coerce_lane_check_input(
     if input_val is None:
         return LaneCheckInput()
     if isinstance(input_val, LaneCheckInput):
-        return input_val
+        raw_cwd = input_val.cwd
+        coerced_cwd = (
+            _coerce_optional_fspath(raw_cwd)
+            if isinstance(raw_cwd, os.PathLike)
+            else raw_cwd
+        )
+        raw_repo = input_val.repo_path
+        coerced_repo = (
+            _coerce_optional_fspath(raw_repo)
+            if isinstance(raw_repo, os.PathLike)
+            else raw_repo
+        )
+        return LaneCheckInput(
+            sink=input_val.sink,
+            cwd=coerced_cwd,
+            repo_path=coerced_repo,
+            lane=input_val.lane,
+            paths=input_val.paths,
+            payload=input_val.payload,
+        )
     if not isinstance(input_val, Mapping):
         raise TypeError("lane check input must be a LaneCheckInput, mapping, or None")
 
     has_payload = "payload" in input_val
+    raw_cwd = input_val.get("cwd")
+    raw_repo = _pick_field(input_val, "repo_path", "repoPath", None)
     return LaneCheckInput(
         sink=input_val.get("sink"),
-        cwd=input_val.get("cwd"),
-        repo_path=_pick_field(input_val, "repo_path", "repoPath", None),
+        cwd=_coerce_optional_fspath(raw_cwd) if isinstance(raw_cwd, os.PathLike) else raw_cwd,
+        repo_path=(
+            _coerce_optional_fspath(raw_repo)
+            if isinstance(raw_repo, os.PathLike)
+            else raw_repo
+        ),
         lane=input_val.get("lane"),
         paths=input_val.get("paths"),
         payload=input_val["payload"] if has_payload else _UNSET,
@@ -2126,9 +2299,9 @@ def _parse_git_config_remotes(config_path: str) -> tuple[bool, list[str], str | 
         )
 
     try:
-        with open(resolved_cfg, encoding="utf-8", errors="replace") as fh:
+        with open(resolved_cfg, encoding="utf-8", errors="strict") as fh:
             raw = fh.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return (False, [], "Unable to read .git/config safely (fail-closed)")
 
     if "\x00" in raw:
@@ -2168,6 +2341,22 @@ def _parse_git_config_remotes(config_path: str) -> tuple[bool, list[str], str | 
                     or header.startswith('remote"')
                     or header.startswith("remote.")
                 )
+                remainder = trimmed[close_idx + 1 :].strip()
+                if (
+                    in_remote_section
+                    and remainder
+                    and not remainder.startswith("#")
+                    and not remainder.startswith(";")
+                ):
+                    inline_eq = remainder.find("=")
+                    if inline_eq != -1:
+                        inline_key = remainder[:inline_eq].strip().lower()
+                        if inline_key in ("url", "pushurl"):
+                            inline_val = _strip_git_ini_value(
+                                remainder[inline_eq + 1 :]
+                            )
+                            if inline_val:
+                                remotes.append(inline_val)
             else:
                 in_remote_section = False
             continue
@@ -2185,6 +2374,25 @@ def _parse_git_config_remotes(config_path: str) -> tuple[bool, list[str], str | 
                 remotes.append(val)
 
     return (True, remotes, None)
+
+
+def _is_scp_git_remote(raw_remote: str) -> bool:
+    s = raw_remote.strip()
+    if (
+        not s
+        or _is_windows_drive_path(s)
+        or (len(s) == 2 and s[0].isalpha() and s[1] == ":")
+        or _is_unc_path(s)
+        or s.startswith("~")
+    ):
+        return False
+    colon_idx = s.find(":")
+    if colon_idx <= 0:
+        return False
+    host_part = s[:colon_idx]
+    if host_part in (".", "..") or "/" in host_part or "\\" in host_part:
+        return False
+    return True
 
 
 def _discover_repo_root_remotes(repo_root: str) -> list[str]:
@@ -2362,46 +2570,100 @@ def _inspect_single_git_directory_anchor(
 
     common_git_dir = git_dir
     common_dir_file = os.path.join(git_dir, "commondir")
+    common_lstat: os.stat_result | None = None
     try:
         common_lstat = os.lstat(common_dir_file)
-        if stat.S_ISLNK(common_lstat.st_mode) or stat.S_ISREG(common_lstat.st_mode):
-            resolved_common_file = resolve_path_symlink_safe(common_dir_file)
+    except OSError as err:
+        if err.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Unable to inspect .git/commondir safely (fail-closed)",
+            )
+
+    if common_lstat is not None:
+        try:
+            resolved_common_file = _strip_trailing_separators(
+                resolve_path_symlink_safe(common_dir_file)
+            )
+        except SymlinkLoopError:
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Symlink loop in .git/commondir (fail-closed)",
+            )
+        except Exception as err:
+            is_loop = getattr(err, "errno", None) == getattr(os, "ELOOP", 40)
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason=(
+                    "Symlink loop in .git/commondir (fail-closed)"
+                    if is_loop
+                    else "Unable to resolve .git/commondir target safely (fail-closed)"
+                ),
+            )
+        add_assoc(resolved_common_file)
+
+        try:
             st_common = os.lstat(resolved_common_file)
-            if (
-                not stat.S_ISREG(st_common.st_mode)
-                or st_common.st_size > _MAX_GIT_METADATA_BYTES
-            ):
-                return _GitDirInspection(
-                    has_git_anchor=True,
-                    associated_paths=tuple(associated_paths),
-                    remotes=(),
-                    verified_worktree_repo_roots=(),
-                    error_reason="Invalid .git/commondir metadata file (fail-closed)",
-                )
-            with open(resolved_common_file, encoding="utf-8") as fh:
+        except OSError:
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Dangling or unreadable .git/commondir target (fail-closed)",
+            )
+        if (
+            not stat.S_ISREG(st_common.st_mode)
+            or st_common.st_size > _MAX_GIT_METADATA_BYTES
+        ):
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Invalid .git/commondir metadata file (fail-closed)",
+            )
+        try:
+            with open(resolved_common_file, encoding="utf-8", errors="strict") as fh:
                 raw_common = fh.read()
-            if "\x00" in raw_common or not raw_common.strip():
-                return _GitDirInspection(
-                    has_git_anchor=True,
-                    associated_paths=tuple(associated_paths),
-                    remotes=(),
-                    verified_worktree_repo_roots=(),
-                    error_reason="Malformed .git/commondir metadata file (fail-closed)",
-                )
+        except Exception:
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Unable to read .git/commondir metadata file (fail-closed)",
+            )
+        if "\x00" in raw_common or not raw_common.strip():
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Malformed .git/commondir metadata file (fail-closed)",
+            )
+        try:
             common_git_dir = _strip_trailing_separators(
                 resolve_path_symlink_safe(raw_common.strip(), git_dir)
             )
-            add_assoc(common_git_dir)
-    except SymlinkLoopError:
-        return _GitDirInspection(
-            has_git_anchor=True,
-            associated_paths=tuple(associated_paths),
-            remotes=(),
-            verified_worktree_repo_roots=(),
-            error_reason="Symlink loop in .git/commondir (fail-closed)",
-        )
-    except OSError:
-        pass
+        except Exception:
+            return _GitDirInspection(
+                has_git_anchor=True,
+                associated_paths=tuple(associated_paths),
+                remotes=(),
+                verified_worktree_repo_roots=(),
+                error_reason="Symlink loop or invalid path in .git/commondir (fail-closed)",
+            )
+        add_assoc(common_git_dir)
 
     common_repo_root: str | None = None
     if os.path.basename(common_git_dir).lower() == ".git":
@@ -2421,73 +2683,64 @@ def _inspect_single_git_directory_anchor(
             probe = parent
 
     if is_git_file and common_repo_root is not None:
+        worktrees_dir = _strip_trailing_separators(
+            os.path.join(common_git_dir, "worktrees")
+        )
         back_gitdir_file = os.path.join(git_dir, "gitdir")
         try:
-            if os.path.exists(back_gitdir_file):
-                resolved_back = resolve_path_symlink_safe(back_gitdir_file)
-                back_st = os.lstat(resolved_back)
+            common_git_st = os.lstat(common_git_dir)
+            worktrees_st = os.lstat(worktrees_dir)
+            if (
+                stat.S_ISDIR(common_git_st.st_mode)
+                and stat.S_ISDIR(worktrees_st.st_mode)
+                and _is_inside_root(git_dir, worktrees_dir, False)
+                and git_dir != worktrees_dir
+                and os.path.exists(back_gitdir_file)
+            ):
+                resolved_back = _strip_trailing_separators(
+                    resolve_path_symlink_safe(back_gitdir_file)
+                )
                 if (
-                    stat.S_ISREG(back_st.st_mode)
-                    and back_st.st_size <= _MAX_GIT_METADATA_BYTES
+                    _is_inside_root(resolved_back, common_git_dir, False)
+                    and resolved_back != common_git_dir
                 ):
-                    with open(resolved_back, encoding="utf-8") as fh:
-                        raw_back = fh.read()
-                    if "\x00" not in raw_back and raw_back.strip():
-                        back_target = _strip_trailing_separators(
-                            resolve_path_symlink_safe(raw_back.strip(), git_dir)
-                        )
-                        if back_target == resolved_dot_git:
-                            verified_wt_roots.append(common_repo_root)
+                    back_st = os.lstat(resolved_back)
+                    if (
+                        stat.S_ISREG(back_st.st_mode)
+                        and back_st.st_size <= _MAX_GIT_METADATA_BYTES
+                    ):
+                        with open(resolved_back, encoding="utf-8", errors="strict") as fh:
+                            raw_back = fh.read()
+                        if "\x00" not in raw_back and raw_back.strip():
+                            back_target = _strip_trailing_separators(
+                                resolve_path_symlink_safe(raw_back.strip(), git_dir)
+                            )
+                            if back_target == resolved_dot_git:
+                                verified_wt_roots.append(common_repo_root)
         except Exception:
             pass
 
     for g_dir in dict.fromkeys((git_dir, common_git_dir)):
         alt_file = os.path.join(g_dir, "objects", "info", "alternates")
+        alt_lstat: os.stat_result | None = None
         try:
             alt_lstat = os.lstat(alt_file)
-            if stat.S_ISLNK(alt_lstat.st_mode) or stat.S_ISREG(alt_lstat.st_mode):
-                resolved_alt = resolve_path_symlink_safe(alt_file)
-                alt_stat = os.lstat(resolved_alt)
-                if (
-                    not stat.S_ISREG(alt_stat.st_mode)
-                    or alt_stat.st_size > _MAX_GIT_METADATA_BYTES
-                ):
-                    return _GitDirInspection(
-                        has_git_anchor=True,
-                        associated_paths=tuple(associated_paths),
-                        remotes=(),
-                        verified_worktree_repo_roots=(),
-                        error_reason="Invalid .git/objects/info/alternates file (fail-closed)",
-                    )
-                with open(resolved_alt, encoding="utf-8") as fh:
-                    alt_raw = fh.read()
-                if "\x00" in alt_raw:
-                    return _GitDirInspection(
-                        has_git_anchor=True,
-                        associated_paths=tuple(associated_paths),
-                        remotes=(),
-                        verified_worktree_repo_roots=(),
-                        error_reason="Null byte in .git/objects/info/alternates (fail-closed)",
-                    )
-                objects_base = os.path.join(g_dir, "objects")
-                for line in alt_raw.splitlines():
-                    trimmed_line = line.strip()
-                    if not trimmed_line or trimmed_line.startswith("#"):
-                        continue
-                    resolved_obj = _strip_trailing_separators(
-                        resolve_path_symlink_safe(trimmed_line, objects_base)
-                    )
-                    add_assoc(resolved_obj)
-        except SymlinkLoopError:
-            return _GitDirInspection(
-                has_git_anchor=True,
-                associated_paths=tuple(associated_paths),
-                remotes=(),
-                verified_worktree_repo_roots=(),
-                error_reason="Symlink loop in .git/objects/info/alternates (fail-closed)",
-            )
         except OSError as err:
-            if getattr(err, "errno", None) == getattr(os, "ELOOP", 40):
+            if err.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                return _GitDirInspection(
+                    has_git_anchor=True,
+                    associated_paths=tuple(associated_paths),
+                    remotes=(),
+                    verified_worktree_repo_roots=(),
+                    error_reason="Unable to inspect .git/objects/info/alternates safely (fail-closed)",
+                )
+
+        if alt_lstat is not None:
+            try:
+                resolved_alt = _strip_trailing_separators(
+                    resolve_path_symlink_safe(alt_file)
+                )
+            except SymlinkLoopError:
                 return _GitDirInspection(
                     has_git_anchor=True,
                     associated_paths=tuple(associated_paths),
@@ -2495,6 +2748,79 @@ def _inspect_single_git_directory_anchor(
                     verified_worktree_repo_roots=(),
                     error_reason="Symlink loop in .git/objects/info/alternates (fail-closed)",
                 )
+            except Exception as err:
+                is_loop = getattr(err, "errno", None) == getattr(os, "ELOOP", 40)
+                return _GitDirInspection(
+                    has_git_anchor=True,
+                    associated_paths=tuple(associated_paths),
+                    remotes=(),
+                    verified_worktree_repo_roots=(),
+                    error_reason=(
+                        "Symlink loop in .git/objects/info/alternates (fail-closed)"
+                        if is_loop
+                        else "Unable to resolve .git/objects/info/alternates target safely (fail-closed)"
+                    ),
+                )
+            add_assoc(resolved_alt)
+
+            try:
+                alt_stat = os.lstat(resolved_alt)
+            except OSError:
+                return _GitDirInspection(
+                    has_git_anchor=True,
+                    associated_paths=tuple(associated_paths),
+                    remotes=(),
+                    verified_worktree_repo_roots=(),
+                    error_reason="Dangling or unreadable .git/objects/info/alternates target (fail-closed)",
+                )
+            if (
+                not stat.S_ISREG(alt_stat.st_mode)
+                or alt_stat.st_size > _MAX_GIT_METADATA_BYTES
+            ):
+                return _GitDirInspection(
+                    has_git_anchor=True,
+                    associated_paths=tuple(associated_paths),
+                    remotes=(),
+                    verified_worktree_repo_roots=(),
+                    error_reason="Invalid .git/objects/info/alternates file (fail-closed)",
+                )
+            try:
+                with open(resolved_alt, encoding="utf-8", errors="strict") as fh:
+                    alt_raw = fh.read()
+            except Exception:
+                return _GitDirInspection(
+                    has_git_anchor=True,
+                    associated_paths=tuple(associated_paths),
+                    remotes=(),
+                    verified_worktree_repo_roots=(),
+                    error_reason="Unable to read .git/objects/info/alternates file (fail-closed)",
+                )
+            if "\x00" in alt_raw:
+                return _GitDirInspection(
+                    has_git_anchor=True,
+                    associated_paths=tuple(associated_paths),
+                    remotes=(),
+                    verified_worktree_repo_roots=(),
+                    error_reason="Null byte in .git/objects/info/alternates (fail-closed)",
+                )
+            objects_base = os.path.join(g_dir, "objects")
+            for line in alt_raw.splitlines():
+                trimmed_line = line.strip()
+                if not trimmed_line or trimmed_line.startswith("#"):
+                    continue
+                try:
+                    resolved_obj = _strip_trailing_separators(
+                        resolve_path_symlink_safe(trimmed_line, objects_base)
+                    )
+                    add_assoc(resolved_obj)
+                except Exception:
+                    return _GitDirInspection(
+                        has_git_anchor=True,
+                        associated_paths=tuple(associated_paths),
+                        remotes=(),
+                        verified_worktree_repo_roots=(),
+                        error_reason="Symlink loop or invalid path in .git/objects/info/alternates (fail-closed)",
+                    )
 
     remotes: list[str] = []
     remotes_seen: set[str] = set()
@@ -2526,6 +2852,11 @@ def _inspect_single_git_directory_anchor(
             if uri_kind == "ok":
                 try:
                     add_assoc(
+                        _strip_trailing_separators(
+                            _normalize_single_leading_slash_posix(uri_val)
+                        )
+                    )
+                    add_assoc(
                         _strip_trailing_separators(resolve_path_symlink_safe(uri_val))
                     )
                 except Exception:
@@ -2537,37 +2868,52 @@ def _inspect_single_git_directory_anchor(
                         error_reason="Symlink loop in local file:// git remote (fail-closed)",
                     )
             elif (
-                rem.startswith("/")
-                or rem.startswith("./")
-                or rem.startswith("../")
-                or rem.startswith("~/")
-                or rem.startswith("~\\")
-                or rem == ".."
+                not _starts_with_non_file_uri_scheme(rem)
+                and not _is_scp_git_remote(rem)
+                and (
+                    "/" in rem
+                    or "\\" in rem
+                    or rem.startswith("~")
+                    or rem in ("..", ".")
+                    or _is_windows_drive_path(rem)
+                    or _is_unc_path(rem)
+                )
             ):
-                ok_exp, exp_val = _expand_tilde(rem, home_dir)
-                if not ok_exp:
-                    return _GitDirInspection(
-                        has_git_anchor=True,
-                        associated_paths=tuple(associated_paths),
-                        remotes=tuple(remotes),
-                        verified_worktree_repo_roots=(),
-                        error_reason=exp_val,
+                if os.sep == "/" and (
+                    _is_windows_drive_path(rem) or _is_unc_path(rem)
+                ):
+                    raw_shadow = (
+                        rem[2:].replace("\\", "/")
+                        if _is_windows_drive_path(rem)
+                        else rem.replace("\\", "/")
                     )
-                try:
-                    anchor_base = common_repo_root or dir_path
                     add_assoc(
                         _strip_trailing_separators(
-                            resolve_path_symlink_safe(exp_val, anchor_base)
+                            _normalize_single_leading_slash_posix(raw_shadow)
                         )
                     )
-                except Exception:
                     return _GitDirInspection(
                         has_git_anchor=True,
                         associated_paths=tuple(associated_paths),
                         remotes=tuple(remotes),
                         verified_worktree_repo_roots=(),
-                        error_reason="Symlink loop in local git remote path (fail-closed)",
+                        error_reason="Cross-platform Windows/UNC path in local git remote (fail-closed)",
                     )
+                anchor_base = common_repo_root or dir_path
+                canon_rem = _canonicalize_lane_path_variants(
+                    rem, base_dir=anchor_base, home_dir=home_dir
+                )
+                if not canon_rem.ok:
+                    return _GitDirInspection(
+                        has_git_anchor=True,
+                        associated_paths=tuple(associated_paths),
+                        remotes=tuple(remotes),
+                        verified_worktree_repo_roots=(),
+                        error_reason=canon_rem.reason,
+                    )
+                for variant in canon_rem.values:
+                    add_assoc(variant.lexical_path)
+                    add_assoc(variant.resolved_path)
 
     return _GitDirInspection(
         has_git_anchor=True,
@@ -4000,17 +4346,27 @@ def check_lane_isolation(
                 restricted_sink=True,
             )
         for idx, p in enumerate(inp.paths):
+            coerced_p = (
+                _coerce_optional_fspath(p) if isinstance(p, os.PathLike) else p
+            )
             candidates.append(
                 _ExtractedCandidate(
-                    raw=p,
+                    raw=coerced_p,  # type: ignore[arg-type]
                     source="paths",
                     strict=True,
                     field_path=f"paths[{idx}]",
+                    fail_closed_reason=(
+                        "Undecodable bytes path in os.PathLike (fail-closed)"
+                        if isinstance(p, os.PathLike) and coerced_p == "\x00"
+                        else None
+                    ),
                 )
             )
 
     if inp.payload is not _UNSET and inp.payload is not None:
-        seen_ids: set[int] = set()
+        seen_plain: set[int] = set()
+        seen_under_path_key: set[int] = set()
+        keepalive: list[Any] = []
 
         def walk(
             node: Any, field_path: str, under_path_key: bool, depth: int
@@ -4027,10 +4383,95 @@ def check_lane_isolation(
                 )
                 return
 
-            if node is None or isinstance(node, (bool, int, float, bytes)):
+            if isinstance(node, os.PathLike):
+                try:
+                    fsp = os.fspath(node)
+                except Exception:
+                    candidates.append(
+                        _ExtractedCandidate(
+                            raw="<invalid-pathlike>",
+                            source="pathlike_error",
+                            strict=True,
+                            field_path=field_path or "payload",
+                            fail_closed_reason="Invalid os.PathLike object in payload (fail-closed)",
+                        )
+                    )
+                    return
+                if isinstance(fsp, bytes):
+                    try:
+                        fsp_str = fsp.decode("utf-8", errors="strict")
+                    except UnicodeDecodeError:
+                        candidates.append(
+                            _ExtractedCandidate(
+                                raw="<undecodable-bytes-path>",
+                                source="pathlike_bytes_error",
+                                strict=True,
+                                field_path=field_path or "payload",
+                                fail_closed_reason="Undecodable bytes path in os.PathLike (fail-closed)",
+                            )
+                        )
+                        return
+                elif isinstance(fsp, str):
+                    fsp_str = fsp
+                else:
+                    candidates.append(
+                        _ExtractedCandidate(
+                            raw="<invalid-fspath>",
+                            source="pathlike_type_error",
+                            strict=True,
+                            field_path=field_path or "payload",
+                            fail_closed_reason="Invalid os.fspath return type (fail-closed)",
+                        )
+                    )
+                    return
+
+                if not fsp_str.strip():
+                    candidates.append(
+                        _ExtractedCandidate(
+                            raw=fsp_str,
+                            source="pathlike_empty",
+                            strict=True,
+                            field_path=field_path or "payload",
+                        )
+                    )
+                else:
+                    candidates.extend(
+                        _extract_paths_from_string(
+                            fsp_str, field_path or "payload", True
+                        )
+                    )
                 return
 
-            if not isinstance(node, (Mapping, Sequence, set, frozenset)):
+            if node is None or isinstance(
+                node, (bool, int, float, complex, bytes, bytearray, memoryview)
+            ):
+                return
+            if isinstance(node, _SKIP_OBJECT_TYPES):
+                return
+
+            is_mapping = isinstance(node, collections.abc.Mapping)
+            is_seq = isinstance(
+                node, (list, tuple, set, frozenset, collections.abc.Sequence)
+            )
+            is_custom_obj = (
+                not is_mapping
+                and not is_seq
+                and (
+                    (dataclasses.is_dataclass(node) and not isinstance(node, type))
+                    or _get_instance_dict(node) is not None
+                    or _safe_get_model_dump(node) is not None
+                    or isinstance(getattr(type(node), "model_fields", None), Mapping)
+                    or any(
+                        "__slots__" in cls.__dict__
+                        or any(
+                            isinstance(v, property) and not k.startswith("_")
+                            for k, v in cls.__dict__.items()
+                        )
+                        for cls in type(node).__mro__
+                    )
+                )
+            )
+            if not (is_mapping or is_seq or is_custom_obj):
                 return
 
             if depth > policy.max_depth:
@@ -4038,11 +4479,17 @@ def check_lane_isolation(
                 return
 
             obj_id = id(node)
-            if obj_id in seen_ids:
-                return
-            seen_ids.add(obj_id)
+            if under_path_key:
+                if obj_id in seen_under_path_key:
+                    return
+                seen_under_path_key.add(obj_id)
+            else:
+                if obj_id in seen_plain or obj_id in seen_under_path_key:
+                    return
+                seen_plain.add(obj_id)
+            keepalive.append(node)
 
-            if isinstance(node, Mapping):
+            if is_mapping:
                 for raw_k, val in node.items():
                     key = str(raw_k)
                     child_path = f"{field_path}.{key}" if field_path else key
@@ -4058,10 +4505,60 @@ def check_lane_isolation(
                         lane_labels_found.append((raw_l.lower(), raw_l, child_path))
                     child_path_like = under_path_key or _is_path_like_key(key)
                     walk(val, child_path, child_path_like, depth + 1)
-            else:
+                return
+
+            if is_seq:
+                nt_fields = (
+                    getattr(type(node), "_fields", None)
+                    if isinstance(node, tuple)
+                    else None
+                )
+                if (
+                    isinstance(nt_fields, tuple)
+                    and len(nt_fields) == len(node)
+                    and all(isinstance(f, str) for f in nt_fields)
+                ):
+                    for fname, item in zip(nt_fields, node):
+                        child_path = f"{field_path}.{fname}" if field_path else fname
+                        candidates.extend(
+                            _extract_paths_from_string(
+                                fname, f"{child_path}[key]", False
+                            )
+                        )
+                        if (
+                            _is_lane_like_key(fname)
+                            and isinstance(item, str)
+                            and item.strip()
+                        ):
+                            raw_l = item.strip()
+                            lane_labels_found.append(
+                                (raw_l.lower(), raw_l, child_path)
+                            )
+                        child_path_like = under_path_key or _is_path_like_key(fname)
+                        walk(item, child_path, child_path_like, depth + 1)
+                    return
+
                 for idx, item in enumerate(node):
                     child_path = f"{field_path}[{idx}]" if field_path else f"[{idx}]"
                     walk(item, child_path, under_path_key, depth + 1)
+                return
+
+            for attr_name, attr_val in _iter_object_attributes(node):
+                child_path = f"{field_path}.{attr_name}" if field_path else attr_name
+                candidates.extend(
+                    _extract_paths_from_string(
+                        attr_name, f"{child_path}[key]", False
+                    )
+                )
+                if (
+                    _is_lane_like_key(attr_name)
+                    and isinstance(attr_val, str)
+                    and attr_val.strip()
+                ):
+                    raw_l = attr_val.strip()
+                    lane_labels_found.append((raw_l.lower(), raw_l, child_path))
+                child_path_like = under_path_key or _is_path_like_key(attr_name)
+                walk(attr_val, child_path, child_path_like, depth + 1)
 
         walk(inp.payload, "", False, 0)
 
@@ -4285,7 +4782,7 @@ def check_lane_isolation(
             if (
                 policy.allowed_remotes is not None
                 and git_ancestry.remotes
-                and not any(
+                and not all(
                     _matches_remote_pattern(rem, policy.allowed_remotes)
                     for rem in git_ancestry.remotes
                 )
@@ -4446,8 +4943,27 @@ def build_lane_check_input_from_mcp(
             if isinstance(source, Mapping):
                 for k in keys:
                     val = source.get(k)
-                    if isinstance(val, str):
-                        return val
+                    coerced = _coerce_optional_fspath(val)
+                    if coerced is not None:
+                        return coerced
+            elif (
+                source is not None
+                and source is not _UNSET
+                and not isinstance(
+                    source,
+                    (str, bytes, bytearray, memoryview, Sequence, set, frozenset),
+                )
+                and not isinstance(source, _SKIP_OBJECT_TYPES)
+            ):
+                for k in keys:
+                    if hasattr(source, k):
+                        try:
+                            val = getattr(source, k)
+                        except Exception:
+                            continue
+                        coerced = _coerce_optional_fspath(val)
+                        if coerced is not None:
+                            return coerced
         return None
 
     cwd = extract_field(("cwd", "workdir", "workingDir", "working_dir"))

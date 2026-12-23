@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -2558,6 +2559,241 @@ rl.on('line', (line) => {
       const forgedRes = checkLaneIsolation({ cwd: forgedWt }, policy);
       expect(forgedRes.allowed).toBe(false);
       expect(forgedRes.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+    });
+
+    it('B1 & B7: blocks forged self-referential external gitdir/commondir worktrees, single-line git config remotes, bare relative local remotes, and unreadable/dangling metadata', () => {
+      const suiteRoot = join(rootTmp, 'b1-b7-git-hardening');
+      const bWorkRoot = join(suiteRoot, 'work');
+      const bWorkRepo = join(bWorkRoot, 'corp-secret');
+      const bPersonalRoot = join(suiteRoot, 'personal');
+      const bPersonalRepo = join(bPersonalRoot, 'oss-clean');
+      const bUnclassified = join(suiteRoot, 'unclassified');
+
+      mkdirSync(join(bWorkRepo, '.git', 'objects'), { recursive: true });
+      mkdirSync(join(bPersonalRepo, '.git', 'worktrees', 'legit'), { recursive: true });
+      mkdirSync(bUnclassified, { recursive: true });
+
+      const policy: LaneIsolationPolicyOptions = {
+        sink: 'restricted-sink',
+        restrictedSinks: RESTRICTED_SINKS,
+        deniedLaneRoots: [bWorkRoot],
+        allowedLaneRoots: [bPersonalRoot],
+        deniedRemotes: ['github.com/work-org/*'],
+        homeDir: fakeHome,
+        useEnv: false,
+      };
+
+      // B1.a: Forged self-referential evil-wt <-> evil-gitdir outside <commonGitDir>/worktrees
+      const evilWt = join(bUnclassified, 'evil-wt');
+      const evilGitDir = join(bUnclassified, 'evil-gitdir');
+      mkdirSync(evilWt, { recursive: true });
+      mkdirSync(evilGitDir, { recursive: true });
+      writeFileSync(join(evilWt, '.git'), `gitdir: ${evilGitDir}\n`);
+      writeFileSync(join(evilGitDir, 'gitdir'), `${join(evilWt, '.git')}\n`);
+      writeFileSync(join(evilGitDir, 'commondir'), `${join(bPersonalRepo, '.git')}\n`);
+
+      const b1ForgedRes = checkLaneIsolation({ cwd: evilWt }, policy);
+      expect(b1ForgedRes.allowed).toBe(false);
+      expect(b1ForgedRes.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      // B1.b: Nonexistent commonGitDir inside allowed root fails closed
+      const ghostGitDir = join(bUnclassified, 'ghost-gitdir');
+      const ghostWt = join(bUnclassified, 'ghost-wt');
+      mkdirSync(ghostGitDir, { recursive: true });
+      mkdirSync(ghostWt, { recursive: true });
+      writeFileSync(join(ghostWt, '.git'), `gitdir: ${ghostGitDir}\n`);
+      writeFileSync(join(ghostGitDir, 'gitdir'), `${join(ghostWt, '.git')}\n`);
+      writeFileSync(
+        join(ghostGitDir, 'commondir'),
+        `${join(bPersonalRoot, 'nonexistent-repo', '.git')}\n`
+      );
+      const b1GhostRes = checkLaneIsolation({ cwd: ghostWt }, policy);
+      expect(b1GhostRes.allowed).toBe(false);
+      expect(b1GhostRes.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      // B1.c: Symlinked <commonGitDir>/worktrees/<name>/gitdir escaping commonGitDir fails closed
+      const escapeBackWt = join(bUnclassified, 'escape-back-wt');
+      const externalBackFile = join(bUnclassified, 'external-back-gitdir');
+      const escapeWtSlot = join(bPersonalRepo, '.git', 'worktrees', 'escape-back');
+      mkdirSync(escapeBackWt, { recursive: true });
+      mkdirSync(escapeWtSlot, { recursive: true });
+      writeFileSync(externalBackFile, `${join(escapeBackWt, '.git')}\n`);
+      writeFileSync(join(escapeWtSlot, 'commondir'), '../..\n');
+      symlinkSync(externalBackFile, join(escapeWtSlot, 'gitdir'));
+      writeFileSync(join(escapeBackWt, '.git'), `gitdir: ${escapeWtSlot}\n`);
+
+      const b1SymlinkBackRes = checkLaneIsolation({ cwd: escapeBackWt }, policy);
+      expect(b1SymlinkBackRes.allowed).toBe(false);
+      expect(b1SymlinkBackRes.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      // B7.1: Single-line Git config remote syntax `[remote "origin"] url = ...`
+      const inlineRemoteRepo = join(bPersonalRoot, 'inline-remote-repo');
+      mkdirSync(join(inlineRemoteRepo, '.git'), { recursive: true });
+      writeFileSync(
+        join(inlineRemoteRepo, '.git', 'config'),
+        '[remote "origin"] url = https://github.com/work-org/secret.git\n'
+      );
+      const b7InlineRes = checkLaneIsolation({ cwd: inlineRemoteRepo }, policy);
+      expect(b7InlineRes.allowed).toBe(false);
+      expect(b7InlineRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      // B7.2: Local relative Git remote without leading ./ or ../
+      const bareRelRemoteRepo = join(bPersonalRoot, 'bare-rel-remote');
+      mkdirSync(join(bareRelRemoteRepo, '.git'), { recursive: true });
+      writeFileSync(
+        join(bareRelRemoteRepo, '.git', 'config'),
+        '[remote "origin"]\n\turl = sub/../../../work/corp-secret\n'
+      );
+      const b7BareRelRes = checkLaneIsolation({ cwd: bareRelRemoteRepo }, policy);
+      expect(b7BareRelRes.allowed).toBe(false);
+      expect(b7BareRelRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      // B7.3: Dangling symlink commondir / alternates pointing into denied root fails closed
+      const danglingAltRepo = join(bPersonalRoot, 'dangling-alt-repo');
+      mkdirSync(join(danglingAltRepo, '.git', 'objects', 'info'), { recursive: true });
+      symlinkSync(
+        join(bWorkRepo, 'missing-target-alternates'),
+        join(danglingAltRepo, '.git', 'objects', 'info', 'alternates')
+      );
+      const b7DanglingAltRes = checkLaneIsolation({ cwd: danglingAltRepo }, policy);
+      expect(b7DanglingAltRes.allowed).toBe(false);
+      expect(b7DanglingAltRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      const danglingCommonRepo = join(bPersonalRoot, 'dangling-common-repo');
+      mkdirSync(join(danglingCommonRepo, '.git'), { recursive: true });
+      symlinkSync(
+        join(bWorkRepo, 'missing-commondir'),
+        join(danglingCommonRepo, '.git', 'commondir')
+      );
+      const b7DanglingCommonRes = checkLaneIsolation({ cwd: danglingCommonRepo }, policy);
+      expect(b7DanglingCommonRes.allowed).toBe(false);
+      expect(b7DanglingCommonRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      // B7.4: Unreadable (chmod 000) commondir / alternates fails closed on non-root POSIX
+      if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+        const unreadAltRepo = join(bPersonalRoot, 'unreadable-alt-repo');
+        const unreadAltFile = join(unreadAltRepo, '.git', 'objects', 'info', 'alternates');
+        mkdirSync(dirname(unreadAltFile), { recursive: true });
+        writeFileSync(unreadAltFile, '/tmp\n');
+        chmodSync(unreadAltFile, 0o000);
+        try {
+          const unreadAltRes = checkLaneIsolation({ cwd: unreadAltRepo }, policy);
+          expect(unreadAltRes.allowed).toBe(false);
+          expect(unreadAltRes.code).toBe('LANE_ISOLATION_DENIED');
+        } finally {
+          chmodSync(unreadAltFile, 0o644);
+        }
+
+        const unreadCommonRepo = join(bPersonalRoot, 'unreadable-common-repo');
+        const unreadCommonFile = join(unreadCommonRepo, '.git', 'commondir');
+        mkdirSync(dirname(unreadCommonFile), { recursive: true });
+        writeFileSync(unreadCommonFile, '..\n');
+        chmodSync(unreadCommonFile, 0o000);
+        try {
+          const unreadCommonRes = checkLaneIsolation({ cwd: unreadCommonRepo }, policy);
+          expect(unreadCommonRes.allowed).toBe(false);
+          expect(unreadCommonRes.code).toBe('LANE_ISOLATION_DENIED');
+        } finally {
+          chmodSync(unreadCommonFile, 0o644);
+        }
+      }
+    });
+
+    it('B4, NB3, NB4 & NB6: fails closed on null config fields, scrubs underscore-prefixed secrets in matchedPath, preserves .. in file:// URIs before symlink resolution, re-walks shared objects under path keys, and checks all remotes against allowedRemotes', () => {
+      const nbRoot = join(rootTmp, 'nb-parity-suite');
+      const nbWork = join(nbRoot, 'work');
+      const nbPersonal = join(nbRoot, 'personal');
+      mkdirSync(join(nbWork, 'sub'), { recursive: true });
+      mkdirSync(nbPersonal, { recursive: true });
+
+      const basePolicy: LaneIsolationPolicyOptions = {
+        sink: 'restricted-sink',
+        restrictedSinks: RESTRICTED_SINKS,
+        deniedLaneRoots: [nbWork],
+        allowedLaneRoots: [nbPersonal],
+        homeDir: fakeHome,
+        useEnv: false,
+      };
+
+      // B4: Explicit null on lane.remote / repos[].remote fails closed
+      const nullRemotePolicyFile = join(nbRoot, 'null-remote-policy.json');
+      writeFileSync(
+        nullRemotePolicyFile,
+        JSON.stringify({
+          sink: 'restricted-sink',
+          restrictedSinks: ['restricted-sink'],
+          lanes: {
+            personal: { root: nbPersonal, remote: null },
+          },
+        })
+      );
+      const nullRemRes = checkLaneIsolation(
+        { cwd: nbPersonal },
+        { policyFilePath: nullRemotePolicyFile, useEnv: false }
+      );
+      expect(nullRemRes.allowed).toBe(false);
+      expect(nullRemRes.code).toBe('LANE_POLICY_INVALID_FAIL_CLOSED');
+
+      // NB3: Underscore-prefixed secret in matchedPath is redacted
+      const fakeTok = ['gh', 'p_TESTONLYTsLaneUnderscore0123456789ab'].join('');
+      const secretFilePath = join(nbWork, `leak_${fakeTok}_v2.txt`);
+      const nb3Res = checkLaneIsolation({ paths: [secretFilePath] }, basePolicy);
+      expect(nb3Res.allowed).toBe(false);
+      expect(nb3Res.matchedPath).toBeDefined();
+      expect(nb3Res.matchedPath).not.toContain(fakeTok);
+      expect(nb3Res.matchedPath).toContain('leak_[REDACTED:github_token]_v2.txt');
+
+      // NB4: file://<personal>/deep-link/../secret.txt must NOT collapse deep-link/.. before symlink resolution
+      const deepLink = join(nbPersonal, 'deep-link');
+      symlinkSync(join(nbWork, 'sub'), deepLink);
+      writeFileSync(join(nbWork, 'secret-via-uri.txt'), 'corp');
+      const trickyFileUri = `file://${nbPersonal}/deep-link/../secret-via-uri.txt`;
+      const nb4Res = checkLaneIsolation({ cwd: nbPersonal, paths: [trickyFileUri] }, basePolicy);
+      expect(nb4Res.allowed).toBe(false);
+      expect(nb4Res.code).toBe('LANE_ISOLATION_DENIED');
+
+      // NB6.a: Shared object reference visited first under non-path key and then under path-like key
+      const escapeLink = join(nbPersonal, 'escape-shared-link');
+      symlinkSync(nbWork, escapeLink);
+      const sharedObj = { inner: 'escape-shared-link' };
+      const nb6SharedRes = checkLaneIsolation(
+        {
+          cwd: nbPersonal,
+          payload: { benignMeta: sharedObj, targetPath: sharedObj },
+        },
+        basePolicy
+      );
+      expect(nb6SharedRes.allowed).toBe(false);
+      expect(nb6SharedRes.code).toBe('LANE_ISOLATION_DENIED');
+
+      // NB6.b: Multi-remote repo must satisfy allowedRemotes on EVERY remote (.every())
+      const multiRemoteRepo = join(nbPersonal, 'multi-remote-repo');
+      mkdirSync(join(multiRemoteRepo, '.git'), { recursive: true });
+      writeFileSync(
+        join(multiRemoteRepo, '.git', 'config'),
+        [
+          '[remote "origin"]',
+          '\turl = https://github.com/my-personal/oss.git',
+          '[remote "secondary"]',
+          '\turl = https://github.com/unapproved-client/private.git',
+          '',
+        ].join('\n')
+      );
+      const multiRemoteDeny = checkLaneIsolation(
+        { cwd: multiRemoteRepo },
+        { ...basePolicy, allowedRemotes: ['github.com/my-personal/*'] }
+      );
+      expect(multiRemoteDeny.allowed).toBe(false);
+      expect(multiRemoteDeny.code).toBe('LANE_UNRESOLVED_FAIL_CLOSED');
+
+      const multiRemoteAllow = checkLaneIsolation(
+        { cwd: multiRemoteRepo },
+        {
+          ...basePolicy,
+          allowedRemotes: ['github.com/my-personal/*', 'github.com/unapproved-client/*'],
+        }
+      );
+      expect(multiRemoteAllow.allowed).toBe(true);
     });
   });
 });

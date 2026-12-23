@@ -87,6 +87,7 @@ class _CompiledRuleSet:
 
 
 _default_compiled: _CompiledRuleSet | None = None
+_default_underscore_compiled: _CompiledRuleSet | None = None
 
 _BASE_EXCEPTION_GROUP: type[BaseException] | None = getattr(
     builtins, "BaseExceptionGroup", None
@@ -511,6 +512,66 @@ def scan_text(
     return _scan_text_with_ruleset(text, _build_ruleset(opts))
 
 
+def _to_underscore_boundary_rule(
+    rule: CompiledSecretRule,
+) -> CompiledSecretRule | None:
+    pat = rule.pattern
+    changed = False
+    if pat.startswith(r"\b"):
+        pat = r"(?<![A-Za-z0-9])" + pat[2:]
+        changed = True
+    if pat.endswith(r"\b"):
+        pat = pat[:-2] + r"(?![A-Za-z0-9])"
+        changed = True
+    if not changed:
+        return None
+    return compile_secret_rule(
+        SecretRuleSpec(
+            id=rule.id,
+            category=rule.category,
+            description=rule.description,
+            pattern=pat,
+            flags=rule.flags,
+            confidence=rule.confidence,
+            capture_group=rule.capture_group,
+            min_entropy=rule.min_entropy,
+            mask_hint=rule.mask_hint,
+        )
+    )
+
+
+def _build_underscore_ruleset(
+    base_ruleset: _CompiledRuleSet, is_default: bool
+) -> _CompiledRuleSet:
+    global _default_underscore_compiled
+    if is_default:
+        if _default_underscore_compiled is None:
+            converted_rules = tuple(
+                conv
+                for r in base_ruleset.rules
+                for conv in (_to_underscore_boundary_rule(r),)
+                if conv is not None
+            )
+            _default_underscore_compiled = _CompiledRuleSet(
+                rules=converted_rules,
+                allowlist=base_ruleset.allowlist,
+                extra_allow=base_ruleset.extra_allow,
+            )
+        return _default_underscore_compiled
+
+    converted_custom = tuple(
+        conv
+        for r in base_ruleset.rules
+        for conv in (_to_underscore_boundary_rule(r),)
+        if conv is not None
+    )
+    return _CompiledRuleSet(
+        rules=converted_custom,
+        allowlist=base_ruleset.allowlist,
+        extra_allow=base_ruleset.extra_allow,
+    )
+
+
 def redact_text(
     text: str,
     options: SecretScanOptions | Mapping[str, Any] | None = None,
@@ -529,6 +590,56 @@ def redact_text(
         allow_patterns=allow_patterns,
     )
     return _redact_text_with_ruleset(text, _build_ruleset(opts))
+
+
+def redact_text_with_underscore_boundaries(
+    text: str,
+    options: SecretScanOptions | Mapping[str, Any] | None = None,
+    *,
+    extra_rules: Sequence[SecretRuleSpec | Mapping[str, Any]] | None = None,
+    disable_rules: Sequence[str] | None = None,
+    allow_patterns: Sequence[re.Pattern[str] | str] | None = None,
+) -> RedactTextResult:
+    """Linear-time O(N) two-pass secret redaction that also catches `_`-bounded tokens."""
+    if not text:
+        return RedactTextResult(text=text, matched=False, matches=[])
+    opts = coerce_secret_scan_options(
+        options,
+        extra_rules=extra_rules,
+        disable_rules=disable_rules,
+        allow_patterns=allow_patterns,
+    )
+    has_custom = bool(
+        opts.extra_rules or opts.disable_rules or opts.allow_patterns
+    )
+    base_ruleset = _build_ruleset(opts)
+    pass1 = _scan_text_with_ruleset(text, base_ruleset)
+
+    merged_matches = pass1.matches
+    if "_" in text:
+        underscore_ruleset = _build_underscore_ruleset(base_ruleset, not has_custom)
+        pass2 = _scan_text_with_ruleset(text, underscore_ruleset)
+        if pass2.matched:
+            merged_matches = _resolve_overlaps([*pass1.matches, *pass2.matches])
+
+    if not merged_matches:
+        return RedactTextResult(text=text, matched=False, matches=[])
+
+    parts: list[str] = []
+    cursor = 0
+    for match in merged_matches:
+        if match.start > cursor:
+            parts.append(text[cursor : match.start])
+        parts.append(f"[REDACTED:{match.rule_id}]")
+        cursor = match.end
+    if cursor < len(text):
+        parts.append(text[cursor:])
+
+    return RedactTextResult(
+        text="".join(parts),
+        matched=True,
+        matches=merged_matches,
+    )
 
 
 def scan_value(

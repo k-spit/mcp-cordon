@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 import subprocess
@@ -743,3 +744,409 @@ for raw in sys.stdin:
     assert len(logged) == 1
     assert str(personal_repo) in logged[0]
     assert "secret-app" not in logged[0]
+
+
+def test_b1_and_b7_forged_worktrees_inline_remotes_relative_remotes_and_metadata_fail_closed(
+    lane_env: dict[str, Any],
+) -> None:
+    root: Path = lane_env["root"]
+    b_root = root / "b1-b7-suite"
+    b_work_root = b_root / "work"
+    b_work_repo = b_work_root / "corp-secret"
+    b_personal_root = b_root / "personal"
+    b_personal_repo = b_personal_root / "oss-clean"
+    b_unclassified = b_root / "unclassified"
+
+    (b_work_repo / ".git" / "objects").mkdir(parents=True, exist_ok=True)
+    (b_personal_repo / ".git" / "worktrees" / "legit").mkdir(parents=True, exist_ok=True)
+    b_unclassified.mkdir(parents=True, exist_ok=True)
+
+    policy = LaneIsolationPolicyOptions(
+        sink="restricted-sink",
+        restricted_sinks=RESTRICTED_SINKS,
+        denied_lane_roots=[str(b_work_root)],
+        allowed_lane_roots=[str(b_personal_root)],
+        denied_remotes=["github.com/work-org/*"],
+        home_dir=str(lane_env["fake_home"]),
+        use_env=False,
+    )
+
+    # B1.a: Forged self-referential evil-wt <-> evil-gitdir outside <commonGitDir>/worktrees
+    evil_wt = b_unclassified / "evil-wt"
+    evil_gitdir = b_unclassified / "evil-gitdir"
+    evil_wt.mkdir(parents=True)
+    evil_gitdir.mkdir(parents=True)
+    (evil_wt / ".git").write_text(f"gitdir: {evil_gitdir}\n", encoding="utf-8")
+    (evil_gitdir / "gitdir").write_text(f"{evil_wt / '.git'}\n", encoding="utf-8")
+    (evil_gitdir / "commondir").write_text(f"{b_personal_repo / '.git'}\n", encoding="utf-8")
+
+    b1_forged = check_lane_isolation({"cwd": str(evil_wt)}, policy)
+    assert b1_forged.allowed is False
+    assert b1_forged.code == "LANE_UNRESOLVED_FAIL_CLOSED"
+
+    # B1.b: Nonexistent commonGitDir inside allowed root fails closed
+    ghost_wt = b_unclassified / "ghost-wt"
+    ghost_gitdir = b_unclassified / "ghost-gitdir"
+    ghost_wt.mkdir(parents=True)
+    ghost_gitdir.mkdir(parents=True)
+    (ghost_wt / ".git").write_text(f"gitdir: {ghost_gitdir}\n", encoding="utf-8")
+    (ghost_gitdir / "gitdir").write_text(f"{ghost_wt / '.git'}\n", encoding="utf-8")
+    (ghost_gitdir / "commondir").write_text(
+        f"{b_personal_root / 'nonexistent-repo' / '.git'}\n", encoding="utf-8"
+    )
+    b1_ghost = check_lane_isolation({"cwd": str(ghost_wt)}, policy)
+    assert b1_ghost.allowed is False
+    assert b1_ghost.code == "LANE_UNRESOLVED_FAIL_CLOSED"
+
+    # B1.c: Symlinked <commonGitDir>/worktrees/<name>/gitdir escaping commonGitDir fails closed
+    escape_back_wt = b_unclassified / "escape-back-wt"
+    ext_back_file = b_unclassified / "ext-back-gitdir"
+    escape_slot = b_personal_repo / ".git" / "worktrees" / "escape-back"
+    escape_back_wt.mkdir(parents=True)
+    escape_slot.mkdir(parents=True)
+    ext_back_file.write_text(f"{escape_back_wt / '.git'}\n", encoding="utf-8")
+    (escape_slot / "commondir").write_text("../..\n", encoding="utf-8")
+    (escape_slot / "gitdir").symlink_to(ext_back_file)
+    (escape_back_wt / ".git").write_text(f"gitdir: {escape_slot}\n", encoding="utf-8")
+
+    b1_sym_back = check_lane_isolation({"cwd": str(escape_back_wt)}, policy)
+    assert b1_sym_back.allowed is False
+    assert b1_sym_back.code == "LANE_UNRESOLVED_FAIL_CLOSED"
+
+    # B7.1: Single-line Git config remote `[remote "origin"] url = ...`
+    inline_repo = b_personal_root / "inline-remote-repo"
+    (inline_repo / ".git").mkdir(parents=True)
+    (inline_repo / ".git" / "config").write_text(
+        '[remote "origin"] url = https://github.com/work-org/secret.git\n',
+        encoding="utf-8",
+    )
+    b7_inline = check_lane_isolation({"cwd": str(inline_repo)}, policy)
+    assert b7_inline.allowed is False
+    assert b7_inline.code == "LANE_ISOLATION_DENIED"
+
+    # B7.2: Relative local Git remote without leading ./ or ../
+    bare_rel_repo = b_personal_root / "bare-rel-remote"
+    (bare_rel_repo / ".git").mkdir(parents=True)
+    (bare_rel_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = sub/../../../work/corp-secret\n',
+        encoding="utf-8",
+    )
+    b7_bare_rel = check_lane_isolation({"cwd": str(bare_rel_repo)}, policy)
+    assert b7_bare_rel.allowed is False
+    assert b7_bare_rel.code == "LANE_ISOLATION_DENIED"
+
+    # B7.3: Dangling symlink on commondir and objects/info/alternates into denied root
+    dangling_alt_repo = b_personal_root / "dangling-alt"
+    (dangling_alt_repo / ".git" / "objects" / "info").mkdir(parents=True)
+    (dangling_alt_repo / ".git" / "objects" / "info" / "alternates").symlink_to(
+        b_work_repo / "missing-alternates"
+    )
+    b7_dangling_alt = check_lane_isolation({"cwd": str(dangling_alt_repo)}, policy)
+    assert b7_dangling_alt.allowed is False
+    assert b7_dangling_alt.code == "LANE_ISOLATION_DENIED"
+
+    dangling_common_repo = b_personal_root / "dangling-common"
+    (dangling_common_repo / ".git").mkdir(parents=True)
+    (dangling_common_repo / ".git" / "commondir").symlink_to(
+        b_work_repo / "missing-commondir"
+    )
+    b7_dangling_common = check_lane_isolation({"cwd": str(dangling_common_repo)}, policy)
+    assert b7_dangling_common.allowed is False
+    assert b7_dangling_common.code == "LANE_ISOLATION_DENIED"
+
+    # B7.4: Unreadable (chmod 0o000) commondir and alternates fail closed on non-root POSIX
+    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        unread_alt_repo = b_personal_root / "unread-alt"
+        unread_alt_file = unread_alt_repo / ".git" / "objects" / "info" / "alternates"
+        unread_alt_file.parent.mkdir(parents=True)
+        unread_alt_file.write_text("/tmp\n", encoding="utf-8")
+        os.chmod(unread_alt_file, 0o000)
+        try:
+            res_alt = check_lane_isolation({"cwd": str(unread_alt_repo)}, policy)
+            assert res_alt.allowed is False
+            assert res_alt.code == "LANE_ISOLATION_DENIED"
+        finally:
+            os.chmod(unread_alt_file, 0o644)
+
+        unread_common_repo = b_personal_root / "unread-common"
+        unread_common_file = unread_common_repo / ".git" / "commondir"
+        unread_common_file.parent.mkdir(parents=True)
+        unread_common_file.write_text("..\n", encoding="utf-8")
+        os.chmod(unread_common_file, 0o000)
+        try:
+            res_common = check_lane_isolation({"cwd": str(unread_common_repo)}, policy)
+            assert res_common.allowed is False
+            assert res_common.code == "LANE_ISOLATION_DENIED"
+        finally:
+            os.chmod(unread_common_file, 0o644)
+
+
+def test_b4_explicit_null_policy_and_stack_fields_fail_closed_identically_to_ts(
+    lane_env: dict[str, Any],
+) -> None:
+    root: Path = lane_env["root"]
+    personal_repo: Path = lane_env["personal_repo"]
+    work_repo: Path = lane_env["work_repo"]
+    null_dir = root / "b4-null-configs"
+    null_dir.mkdir(parents=True, exist_ok=True)
+
+    stack_other = null_dir / "stack-other.yaml"
+    stack_other.write_text(
+        f'lanes:\n  other:\n    root: "{personal_repo}"\n',
+        encoding="utf-8",
+    )
+
+    # 1. allowedLanes: null -> empty allowlist -> LANE_UNRESOLVED_FAIL_CLOSED
+    pol_allowed_lanes_null = null_dir / "pol-allowed-lanes-null.json"
+    pol_allowed_lanes_null.write_text(
+        json.dumps(
+            {
+                "sink": "restricted-sink",
+                "restrictedSinks": ["restricted-sink"],
+                "allowedLanes": None,
+                "stackConfigPath": str(stack_other),
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_al = check_lane_isolation(
+        {"cwd": str(personal_repo)},
+        {"policy_file_path": str(pol_allowed_lanes_null), "use_env": False},
+    )
+    assert res_al.allowed is False
+    assert res_al.code == "LANE_UNRESOLVED_FAIL_CLOSED"
+
+    # 2. allowedRemotes: null -> empty allowlist -> blocks repo that has any remote
+    rem_repo = personal_repo / "sub-with-remote"
+    (rem_repo / ".git").mkdir(parents=True, exist_ok=True)
+    (rem_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/my-org/app.git\n',
+        encoding="utf-8",
+    )
+    pol_allowed_remotes_null = null_dir / "pol-allowed-remotes-null.json"
+    pol_allowed_remotes_null.write_text(
+        json.dumps(
+            {
+                "sink": "restricted-sink",
+                "restrictedSinks": ["restricted-sink"],
+                "allowedLaneRoots": [str(personal_repo)],
+                "allowedRemotes": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ar = check_lane_isolation(
+        {"cwd": str(rem_repo)},
+        {"policy_file_path": str(pol_allowed_remotes_null), "use_env": False},
+    )
+    assert res_ar.allowed is False
+    assert res_ar.code == "LANE_UNRESOLVED_FAIL_CLOSED"
+
+    # 3. Scalar / boolean / required-array fields set to null -> LANE_POLICY_INVALID_FAIL_CLOSED
+    invalid_null_docs: list[dict[str, Any]] = [
+        {"sink": "restricted-sink", "restrictedSinks": None, "allowedLaneRoots": [str(personal_repo)]},
+        {"sink": None, "restrictedSinks": ["restricted-sink"], "allowedLaneRoots": [str(personal_repo)]},
+        {
+            "sink": "restricted-sink",
+            "restrictedSinks": ["restricted-sink"],
+            "stackConfigPath": None,
+            "allowedLaneRoots": [str(personal_repo)],
+        },
+        {
+            "sink": "restricted-sink",
+            "restrictedSinks": ["restricted-sink"],
+            "requireContext": None,
+            "allowedLaneRoots": [str(personal_repo)],
+        },
+        {
+            "sink": "restricted-sink",
+            "restrictedSinks": ["restricted-sink"],
+            "lanes": {"personal": {"root": None}},
+        },
+        {
+            "sink": "restricted-sink",
+            "restrictedSinks": ["restricted-sink"],
+            "lanes": {"personal": {"path": None}},
+        },
+        {
+            "sink": "restricted-sink",
+            "restrictedSinks": ["restricted-sink"],
+            "lanes": {"personal": {"root": str(personal_repo), "remote": None}},
+        },
+    ]
+    for bool_field in ("restricted", "denied", "isolated", "allowed", "allowRestrictedSinks"):
+        invalid_null_docs.append(
+            {
+                "sink": "restricted-sink",
+                "restrictedSinks": ["restricted-sink"],
+                "repos": [{"path": str(work_repo), bool_field: None}],
+            }
+        )
+
+    for idx, doc in enumerate(invalid_null_docs):
+        pfile = null_dir / f"invalid-null-{idx}.json"
+        pfile.write_text(json.dumps(doc), encoding="utf-8")
+        res_inv = check_lane_isolation(
+            {"sink": "restricted-sink", "cwd": str(personal_repo)},
+            {"policy_file_path": str(pfile), "use_env": False},
+        )
+        assert res_inv.allowed is False, f"doc index {idx} unexpectedly allowed: {doc}"
+        assert res_inv.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+
+
+def test_b5_pathlike_dataclasses_pydantic_models_and_custom_objects_in_lanes_and_guard_tool(
+    lane_env: dict[str, Any],
+) -> None:
+    personal_repo: Path = lane_env["personal_repo"]
+    work_repo: Path = lane_env["work_repo"]
+    policy = lane_env["make_policy"](sink="restricted-sink")
+
+    @dataclass
+    class ToolReq:
+        target: str | Path
+        note: str = "hello"
+
+    class PydanticLikeReq:
+        def __init__(self, hidden_path: str) -> None:
+            self._hidden = hidden_path
+
+        def model_dump(self) -> dict[str, Any]:
+            return {"file_path": self._hidden}
+
+    class SlottedReq:
+        __slots__ = ("target_dir",)
+
+        def __init__(self, target_dir: Path) -> None:
+            self.target_dir = target_dir
+
+    class BadBytesPathLike(os.PathLike[bytes]):
+        def __fspath__(self) -> bytes:
+            return b"\xff\xfe/undecodable"
+
+    # 1. pathlib.Path inside payload, paths, and cwd
+    res_path_payload = check_lane_isolation(
+        {"cwd": Path(personal_repo), "payload": {"target": Path(work_repo / "secret.py")}},
+        policy,
+    )
+    assert res_path_payload.allowed is False
+    assert res_path_payload.code == "LANE_ISOLATION_DENIED"
+
+    res_path_allow = check_lane_isolation(
+        {"cwd": Path(personal_repo), "payload": {"target": Path(personal_repo / "src" / "ok.py")}},
+        policy,
+    )
+    assert res_path_allow.allowed is True
+
+    # 2. Undecodable bytes os.PathLike fails closed with LANE_ISOLATION_DENIED
+    res_bad_bytes = check_lane_isolation(
+        {"cwd": str(personal_repo), "payload": {"item": BadBytesPathLike()}},
+        policy,
+    )
+    assert res_bad_bytes.allowed is False
+    assert res_bad_bytes.code == "LANE_ISOLATION_DENIED"
+
+    # 3. Dataclass, Pydantic-like model_dump, and __slots__ objects in check_lane_isolation
+    for bad_obj in (
+        ToolReq(target=work_repo / "secret.py"),
+        PydanticLikeReq(str(work_repo / "secret.py")),
+        SlottedReq(work_repo),
+    ):
+        res_obj = check_lane_isolation(
+            {"cwd": str(personal_repo), "payload": bad_obj},
+            policy,
+        )
+        assert res_obj.allowed is False
+        assert res_obj.code == "LANE_ISOLATION_DENIED"
+
+    # 4. @guard_tool(lanes=policy) blocks @dataclass and Path args with zero upstream calls
+    executed: list[str] = []
+
+    @guard_tool("run_dc", lanes=policy, paths=False)
+    def run_dc(cwd: str | Path, req: ToolReq) -> str:
+        executed.append(str(req.target))
+        return "EXECUTED"
+
+    with pytest.raises(McpCordonError) as exc_info:
+        run_dc(str(personal_repo), ToolReq(target=str(work_repo / "secret.py")))
+    assert exc_info.value.category == "lane"
+    assert executed == []
+
+    with pytest.raises(McpCordonError):
+        run_dc(Path(personal_repo), ToolReq(target=Path(work_repo / "secret.py")))
+    assert executed == []
+
+    ok_out = run_dc(Path(personal_repo), ToolReq(target=Path(personal_repo / "src" / "app.py")))
+    assert ok_out == "EXECUTED"
+    assert len(executed) == 1
+
+
+def test_nb3_nb4_and_nb6_underscore_redaction_file_uri_dotdot_shared_refs_and_multi_remotes(
+    lane_env: dict[str, Any],
+) -> None:
+    root: Path = lane_env["root"]
+    personal_repo: Path = lane_env["personal_repo"]
+    work_repo: Path = lane_env["work_repo"]
+    policy = lane_env["make_policy"](sink="restricted-sink")
+
+    # NB3: Underscore-prefixed secret in matched_path is redacted
+    fake_tok = "".join(["gh", "p_TESTONLYPyLaneUnderscore0123456789ab"])
+    res_nb3 = check_lane_isolation(
+        {"paths": [str(work_repo / f"leak_{fake_tok}_v2.txt")]},
+        policy,
+    )
+    assert res_nb3.allowed is False
+    assert res_nb3.matched_path is not None
+    assert fake_tok not in res_nb3.matched_path
+    assert "leak_[REDACTED:github_token]_v2.txt" in res_nb3.matched_path
+
+    # NB4: file://<personal>/deep-link/../secret.py preserves .. until symlink resolution
+    (work_repo / "sub").mkdir(parents=True, exist_ok=True)
+    (work_repo / "secret_via_uri.py").write_text("x = 1\n", encoding="utf-8")
+    deep_link = personal_repo / "deep-link-nb4"
+    deep_link.symlink_to(work_repo / "sub")
+    tricky_uri = f"file://{personal_repo}/deep-link-nb4/../secret_via_uri.py"
+    res_nb4 = check_lane_isolation({"cwd": str(personal_repo), "paths": [tricky_uri]}, policy)
+    assert res_nb4.allowed is False
+    assert res_nb4.code == "LANE_ISOLATION_DENIED"
+
+    # NB6.a: Shared dict visited first under non-path key and then under path-like key
+    escape_link = personal_repo / "escape-shared-nb6"
+    escape_link.symlink_to(work_repo)
+    shared = {"inner": "escape-shared-nb6"}
+    res_nb6_shared = check_lane_isolation(
+        {"cwd": str(personal_repo), "payload": {"meta": shared, "path": shared}},
+        policy,
+    )
+    assert res_nb6_shared.allowed is False
+    assert res_nb6_shared.code == "LANE_ISOLATION_DENIED"
+
+    # NB6.b: Multi-remote repo must match allowed_remotes on ALL remotes (all())
+    multi_repo = root / "nb6-personal" / "multi-rem"
+    (multi_repo / ".git").mkdir(parents=True, exist_ok=True)
+    (multi_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/my-personal/oss.git\n'
+        '[remote "client"]\n\turl = https://github.com/unapproved-client/secret.git\n',
+        encoding="utf-8",
+    )
+    nb6_pol_deny = LaneIsolationPolicyOptions(
+        sink="restricted-sink",
+        restricted_sinks=RESTRICTED_SINKS,
+        denied_lane_roots=[str(work_repo)],
+        allowed_lane_roots=[str(root / "nb6-personal")],
+        allowed_remotes=["github.com/my-personal/*"],
+        use_env=False,
+    )
+    res_multi_deny = check_lane_isolation({"cwd": str(multi_repo)}, nb6_pol_deny)
+    assert res_multi_deny.allowed is False
+    assert res_multi_deny.code == "LANE_UNRESOLVED_FAIL_CLOSED"
+
+    nb6_pol_allow = LaneIsolationPolicyOptions(
+        sink="restricted-sink",
+        restricted_sinks=RESTRICTED_SINKS,
+        denied_lane_roots=[str(work_repo)],
+        allowed_lane_roots=[str(root / "nb6-personal")],
+        allowed_remotes=["github.com/my-personal/*", "github.com/unapproved-client/*"],
+        use_env=False,
+    )
+    res_multi_allow = check_lane_isolation({"cwd": str(multi_repo)}, nb6_pol_allow)
+    assert res_multi_allow.allowed is True

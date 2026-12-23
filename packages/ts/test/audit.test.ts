@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -9,9 +10,10 @@ import {
   truncateSync,
   writeFileSync,
 } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   AUDIT_GENESIS_PREV_HASH,
@@ -24,6 +26,8 @@ import {
   createMessageGuard,
   guardTool,
   MCP_CORDON_BLOCKED_CODE,
+  sanitizeAuditRuleId,
+  sanitizeAuditToolName,
   serializeAuditLedgerRecord,
   verifyAuditLedger,
   verifyAuditLedgerBytes,
@@ -572,5 +576,211 @@ rl.on('line', (line) => {
       encoding: 'utf8',
     });
     expect(missingArgRun.status).toBe(2);
+  });
+
+  it('B2: serializes concurrent multi-process AuditLedgerSink appends cleanly without hash-chain corruption', async () => {
+    const concurrentLedger = join(tmpDir, 'b2-concurrent-multiprocess.jsonl');
+    const hmacKey = 'b2-concurrent-node-hmac-key-2026';
+    const distIndexUrl = pathToFileURL(resolve(__dirname, '../dist/index.js')).href;
+    const writerScript = join(tmpDir, 'b2-concurrent-writer.mjs');
+
+    writeFileSync(
+      writerScript,
+      `import { AuditLedgerSink } from ${JSON.stringify(distIndexUrl)};
+const [ledgerPath, key, workerTag, countStr] = process.argv.slice(2);
+const count = Number(countStr);
+const sink = new AuditLedgerSink({ filePath: ledgerPath, hmacKey: key });
+for (let i = 0; i < count; i++) {
+  sink.append({
+    ruleId: \`concurrent_\${workerTag}_\${i}\`,
+    category: 'tool',
+    direction: 'inbound',
+    action: 'blocked',
+    toolName: \`worker_\${workerTag}\`,
+    timestamp: '2026-06-15T15:00:00.000Z',
+  });
+}
+sink.close();
+`
+    );
+
+    const runWorker = (tag: string) =>
+      new Promise<{ code: number | null; stderr: string }>((resolveProc, rejectProc) => {
+        const proc = spawn(
+          process.execPath,
+          [writerScript, concurrentLedger, hmacKey, tag, '40'],
+          { stdio: ['ignore', 'ignore', 'pipe'] }
+        );
+        let stderr = '';
+        proc.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        proc.on('error', rejectProc);
+        proc.on('close', (code) => resolveProc({ code, stderr }));
+      });
+
+    const [w1, w2] = await Promise.all([runWorker('A'), runWorker('B')]);
+    expect(w1.stderr).toBe('');
+    expect(w2.stderr).toBe('');
+    expect(w1.code).toBe(0);
+    expect(w2.code).toBe(0);
+
+    expect(existsSync(`${concurrentLedger}.lock`)).toBe(false);
+
+    const verifyRes = verifyAuditLedger(concurrentLedger, { hmacKey });
+    expect(verifyRes.valid).toBe(true);
+    expect(verifyRes.recordCount).toBe(80);
+    expect(verifyRes.hmacVerified).toBe(true);
+  });
+
+  it('B3, B6, NB1, NB2 & NB5: runs 50 KB underscore redaction in linear time (<50 ms), enforces embedded-path/timestamp/verifier zero-echo, rejects float seq/schemaVersion, rejects verify symlinks, and hashes full lane config options', () => {
+    // B3: Warmup ruleset compilation once, then verify 50 KB "_".repeat(50_000) completes in < 50 ms
+    const fakeTok = ['gh', 'p_TESTONLYTsAuditLinear0123456789abcde'].join('');
+    expect(sanitizeAuditToolName(`fn_${fakeTok}_v2`)).toBe('fn_[REDACTED:github_token]_v2');
+
+    const fiftyKbUnderscores = '_'.repeat(50_000);
+    const t0 = performance.now();
+    const clamped = sanitizeAuditToolName(fiftyKbUnderscores);
+    const elapsedMs = performance.now() - t0;
+    expect(clamped?.length).toBe(256);
+    expect(elapsedMs).toBeLessThan(50);
+
+    // B6.1: Embedded POSIX, tilde, Windows drive, UNC, and dotfile paths in toolName & ruleId
+    for (const embeddedTool of [
+      'read /home/alice/work/secret.txt',
+      'cat ~/work/payroll.csv',
+      'open C:\\Users\\alice\\corp.txt',
+      'open \\\\corp-fs\\finance\\payroll.xlsx',
+      'cat project/.ssh/id_rsa',
+    ]) {
+      expect(sanitizeAuditToolName(embeddedTool)).toBe('[REDACTED:sensitive_path]');
+    }
+    for (const embeddedRule of [
+      'custom_rule:/home/alice/work/secret.txt',
+      'custom_rule:~/work/secret.txt',
+      'custom_rule:C:\\Users\\alice\\corp.txt',
+      'custom_rule:\\\\corp-fs\\share\\secret.txt',
+      'denied_glob:**/foo /home/alice/secret.txt',
+    ]) {
+      const scrubbed = sanitizeAuditRuleId(embeddedRule);
+      expect(scrubbed).not.toContain('alice');
+      expect(scrubbed).not.toContain('corp-fs');
+      expect(scrubbed).toContain('[REDACTED:sensitive_path]');
+    }
+    // Generic glob rule without concrete path still preserved
+    expect(sanitizeAuditRuleId('denied_glob:**/.ssh/**')).toBe('denied_glob:**/.ssh/**');
+
+    // B6.2: Non-ISO-8601 timestamp rejected with zero echo
+    const rawPathTs = '/home/alice/.ssh/id_rsa';
+    try {
+      buildAuditLedgerRecord(1, AUDIT_GENESIS_PREV_HASH, {
+        ruleId: 'github_token',
+        category: 'secret',
+        direction: 'inbound',
+        action: 'blocked',
+        timestamp: rawPathTs,
+      });
+      expect.unreachable('Expected invalid timestamp to throw AuditLedgerError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AuditLedgerError);
+      expect((err as AuditLedgerError).code).toBe('AUDIT_INVALID_TIMESTAMP');
+      expect((err as Error).message).not.toContain('alice');
+      expect((err as Error).message).not.toContain('id_rsa');
+    }
+
+    // B6.3: Duplicate JSON key containing a secret token is NEVER echoed in verifier reason or CLI
+    const dupSecret = ['gh', 'p_TESTONLYTsDupKeyLeak0123456789abcdef'].join('');
+    const validRec = buildAuditLedgerRecord(1, AUDIT_GENESIS_PREV_HASH, {
+      ruleId: 'github_token',
+      category: 'secret',
+      direction: 'inbound',
+      action: 'blocked',
+      timestamp: '2026-06-15T16:00:00.000Z',
+    });
+    const validJson = serializeAuditLedgerRecord(validRec);
+    const dupSecretLine = `${validJson.slice(0, -1)},"${dupSecret}":1,"${dupSecret}":2}\n`;
+    const dupVerify = verifyAuditLedgerText(dupSecretLine);
+    expect(dupVerify.valid).toBe(false);
+    expect(dupVerify.code).toBe('TRUNCATED_OR_MALFORMED');
+    expect(dupVerify.reason).not.toContain(dupSecret);
+
+    const dupFile = join(tmpDir, 'b6-dup-secret.jsonl');
+    writeFileSync(dupFile, dupSecretLine);
+    const dupCli = spawnSync(process.execPath, [cliDistPath, 'verify-audit', '--json', dupFile], {
+      encoding: 'utf8',
+    });
+    expect(dupCli.status).toBe(1);
+    expect(dupCli.stdout).not.toContain(dupSecret);
+    expect(dupCli.stderr).not.toContain(dupSecret);
+
+    // NB1: Floating-point JSON literals (1.0, 1e0) on schemaVersion and seq are rejected
+    const floatSeqLine = `${validJson.replace('"seq":1,', '"seq":1.0,')}\n`;
+    const floatSeqRes = verifyAuditLedgerText(floatSeqLine);
+    expect(floatSeqRes.valid).toBe(false);
+    expect(floatSeqRes.code).toBe('SCHEMA_INVALID');
+
+    const expSeqLine = `${validJson.replace('"seq":1,', '"seq":1e0,')}\n`;
+    expect(verifyAuditLedgerText(expSeqLine).code).toBe('SCHEMA_INVALID');
+
+    const floatVerLine = `${validJson.replace('"schemaVersion":1,', '"schemaVersion":1.0,')}\n`;
+    const floatVerRes = verifyAuditLedgerText(floatVerLine);
+    expect(floatVerRes.valid).toBe(false);
+    expect(floatVerRes.code).toBe('SCHEMA_INVALID');
+
+    // NB2: verifyAuditLedger rejects symlinks via O_NOFOLLOW
+    const realLedger = join(tmpDir, 'nb2-real.jsonl');
+    const symLedger = join(tmpDir, 'nb2-sym.jsonl');
+    writeFileSync(realLedger, `${validJson}\n`);
+    symlinkSync(realLedger, symLedger);
+    expect(() => verifyAuditLedger(symLedger)).toThrow(AuditLedgerError);
+
+    // NB5.a: allowEmpty: true reports hmacVerified: false on 0-byte ledger
+    const emptyVerify = verifyAuditLedgerBytes(new Uint8Array(0), {
+      allowEmpty: true,
+      hmacKey: 'some-key',
+    });
+    expect(emptyVerify.valid).toBe(true);
+    expect(emptyVerify.recordCount).toBe(0);
+    expect(emptyVerify.hmacVerified).toBe(false);
+
+    // NB5.b: Preceding lines are verified BEFORE reporting trailing-newline truncation
+    const rec2 = buildAuditLedgerRecord(2, validRec.hash, {
+      ruleId: 'github_token',
+      category: 'secret',
+      direction: 'inbound',
+      action: 'blocked',
+      timestamp: '2026-06-15T16:00:01.000Z',
+    });
+    const rec2Partial = serializeAuditLedgerRecord(rec2).slice(0, 40);
+    const validFirstTruncSecond = verifyAuditLedgerText(`${validJson}\n${rec2Partial}`);
+    expect(validFirstTruncSecond.valid).toBe(false);
+    expect(validFirstTruncSecond.code).toBe('TRUNCATED_OR_MALFORMED');
+    expect(validFirstTruncSecond.recordCount).toBe(1);
+    expect(validFirstTruncSecond.headHash).toBe(validRec.hash);
+
+    const tamperedFirst = validJson.replace('"action":"blocked"', '"action":"audited"');
+    const tamperedFirstTruncSecond = verifyAuditLedgerText(`${tamperedFirst}\n${rec2Partial}`);
+    expect(tamperedFirstTruncSecond.valid).toBe(false);
+    expect(tamperedFirstTruncSecond.code).toBe('HASH_MISMATCH');
+    expect(tamperedFirstTruncSecond.failedAtLine).toBe(1);
+
+    // NB5.c: computeGuardPolicyHash incorporates new lane remote/config options
+    const hBase = computeGuardPolicyHash({ lanes: { sink: 's1' } });
+    const hDeniedRem = computeGuardPolicyHash({
+      lanes: { sink: 's1', deniedRemotes: ['github.com/work/*'] },
+    });
+    const hAllowedRem = computeGuardPolicyHash({
+      lanes: { sink: 's1', allowedRemotes: ['github.com/personal/*'] },
+    });
+    const hPolFile = computeGuardPolicyHash({
+      lanes: { sink: 's1', policyFilePath: '/etc/cordon/lanes.yaml' },
+    });
+    const hStackFile = computeGuardPolicyHash({
+      lanes: { sink: 's1', stackConfigPath: '/etc/cordon/stack.yaml' },
+    });
+    const hNoEnv = computeGuardPolicyHash({
+      lanes: { sink: 's1', useEnv: false },
+    });
+    expect(new Set([hBase, hDeniedRem, hAllowedRem, hPolFile, hStackFile, hNoEnv]).size).toBe(6);
   });
 });

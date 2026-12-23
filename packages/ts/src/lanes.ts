@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'no
 import { fileURLToPath } from 'node:url';
 import { resolvePathSymlinkSafe, SymlinkLoopError } from './paths.js';
 import { MCP_CORDON_BLOCKED_CODE, toolGlobToRegExp } from './policy.js';
-import { redactText } from './secrets.js';
+import { redactTextWithUnderscoreBoundaries } from './secrets.js';
 import { parseJsonStrict, parseYamlStrict, YamlParseError } from './yaml.js';
 
 export const MCP_CORDON_LANE_DENIED_EXIT_CODE = 3;
@@ -437,7 +437,7 @@ function isLaneLikeKey(key: string): boolean {
  */
 function sanitizePathForOutput(raw: string): string {
   const noControls = raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
-  const redacted = redactText(noControls).text;
+  const redacted = redactTextWithUnderscoreBoundaries(noControls).text;
   if (redacted.length > MAX_SANITIZED_PATH_LENGTH) {
     return `${redacted.slice(0, MAX_SANITIZED_PATH_LENGTH - 3)}...`;
   }
@@ -573,6 +573,9 @@ function parseStrictFileUri(input: string): FileUriResolution {
   if (/[\x00-\x1f]/.test(input)) {
     return { kind: 'error', reason: 'Control character in file:// URI' };
   }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return { kind: 'error', reason: 'Query or fragment not permitted in file:// URI' };
+  }
 
   let parsed: URL;
   try {
@@ -585,16 +588,40 @@ function parseStrictFileUri(input: string): FileUriResolution {
     return { kind: 'error', reason: 'Query or fragment not permitted in file:// URI' };
   }
 
-  // Reject single- or multi-encoded dots, slashes, backslashes, or null bytes in file:// URIs.
-  if (hasForbiddenFileUriEncoding(parsed.pathname)) {
+  // Extract raw un-collapsed URI path BEFORE WHATWG URL collapses `..` lexically,
+  // so symlink-followed `deep-link/../secret.txt` reaches resolvePathSymlinkSafe intact.
+  const afterScheme = trimmed.slice(5);
+  let rawPathname: string;
+  if (afterScheme.startsWith('//')) {
+    const afterSlashes = afterScheme.slice(2);
+    const firstSlash = afterSlashes.indexOf('/');
+    if (firstSlash === -1) {
+      return { kind: 'error', reason: 'Malformed file:// URI' };
+    }
+    const rawHost = afterSlashes.slice(0, firstSlash);
+    if (rawHost !== '' && rawHost.toLowerCase() !== 'localhost') {
+      return { kind: 'error', reason: 'Remote or unsupported file:// URI host' };
+    }
+    rawPathname = afterSlashes.slice(firstSlash);
+  } else if (afterScheme.startsWith('/')) {
+    rawPathname = afterScheme;
+  } else {
+    rawPathname = parsed.pathname;
+  }
+
+  if (
+    hasForbiddenFileUriEncoding(rawPathname) ||
+    hasForbiddenFileUriEncoding(parsed.pathname)
+  ) {
     return {
       kind: 'error',
       reason: 'Encoded dot, separator, or null byte not permitted in file:// URI',
     };
   }
 
+  let decodedOnce: string;
   try {
-    const multiDecoded = decodeUriRepeatedly(parsed.pathname);
+    const multiDecoded = decodeUriRepeatedly(rawPathname);
     if (multiDecoded.includes('\0')) {
       return { kind: 'error', reason: 'Null byte in file:// URI' };
     }
@@ -604,12 +631,31 @@ function parseStrictFileUri(input: string): FileUriResolution {
         reason: 'Nested percent-encoding not permitted in file:// URI',
       };
     }
+    decodedOnce = decodeURIComponent(rawPathname);
   } catch {
     return { kind: 'error', reason: 'Malformed percent-encoding in file:// URI' };
   }
 
   try {
-    const fsPath = fileURLToPath(parsed);
+    // Validate platform host/drive rules via fileURLToPath(parsed), then construct un-collapsed fsPath.
+    fileURLToPath(parsed);
+    let fsPath: string;
+    if (sep === '\\') {
+      let winCandidate = decodedOnce;
+      if (/^\/[A-Za-z]:\//.test(winCandidate)) {
+        winCandidate = winCandidate.slice(1);
+      }
+      if (!isWindowsDrivePath(winCandidate)) {
+        return { kind: 'error', reason: 'Remote or unsupported file:// URI host' };
+      }
+      fsPath = winCandidate.replace(/\//g, '\\');
+    } else {
+      if (rawPathname.includes('\\') || decodedOnce.includes('\\') || !decodedOnce.startsWith('/')) {
+        return { kind: 'error', reason: 'Malformed file:// URI' };
+      }
+      fsPath = decodedOnce;
+    }
+
     if (fsPath.includes('\0')) {
       return { kind: 'error', reason: 'Null byte in resolved file:// URI' };
     }
@@ -1038,7 +1084,7 @@ function parseRepoCollection(
     }
     const repoPath = extractRootPathFromRepoEntry(item, label);
     let lane: string | undefined;
-    if (item.lane !== undefined && item.lane !== null) {
+    if (item.lane !== undefined) {
       if (typeof item.lane !== 'string' || item.lane.trim().length === 0) {
         throw new Error(`Invalid "lane" in ${label}`);
       }
@@ -1046,7 +1092,7 @@ function parseRepoCollection(
     }
 
     const remotes: string[] = [];
-    if (item.remote !== undefined && item.remote !== null) {
+    if (item.remote !== undefined) {
       if (
         typeof item.remote !== 'string' ||
         item.remote.trim().length === 0 ||
@@ -1295,7 +1341,7 @@ function parseLaneConfigDocument(
       }
 
       const remotes: string[] = [];
-      if (value.remote !== undefined && value.remote !== null) {
+      if (value.remote !== undefined) {
         if (
           typeof value.remote !== 'string' ||
           value.remote.trim().length === 0 ||
@@ -2977,6 +3023,24 @@ function parseGitConfigRemotes(
           header.startsWith('remote\t') ||
           header.startsWith('remote"') ||
           header.startsWith('remote.');
+        const remainder = trimmed.slice(closeIdx + 1).trim();
+        if (
+          inRemoteSection &&
+          remainder.length > 0 &&
+          !remainder.startsWith('#') &&
+          !remainder.startsWith(';')
+        ) {
+          const inlineEqIdx = remainder.indexOf('=');
+          if (inlineEqIdx !== -1) {
+            const inlineKey = remainder.slice(0, inlineEqIdx).trim().toLowerCase();
+            if (inlineKey === 'url' || inlineKey === 'pushurl') {
+              const inlineVal = stripGitIniValue(remainder.slice(inlineEqIdx + 1));
+              if (inlineVal.length > 0) {
+                remotes.push(inlineVal);
+              }
+            }
+          }
+        }
       } else {
         inRemoteSection = false;
       }
@@ -3001,6 +3065,27 @@ function parseGitConfigRemotes(
   }
 
   return { ok: true, remotes };
+}
+
+function isScpGitRemote(rawRemote: string): boolean {
+  const s = rawRemote.trim();
+  if (!s || isWindowsDrivePath(s) || /^[A-Za-z]:$/.test(s) || isUncPath(s) || s.startsWith('~')) {
+    return false;
+  }
+  const colonIdx = s.indexOf(':');
+  if (colonIdx <= 0) {
+    return false;
+  }
+  const hostPart = s.slice(0, colonIdx);
+  if (
+    hostPart === '.' ||
+    hostPart === '..' ||
+    hostPart.includes('/') ||
+    hostPart.includes('\\')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function discoverRepoRootRemotes(repoRoot: string): string[] {
@@ -3186,45 +3271,98 @@ function inspectSingleGitDirectoryAnchor(
   // Resolve commondir if present (linked git worktrees store `../..` in `<gitDir>/commondir`)
   let commonGitDir = gitDir;
   const commonDirFile = join(gitDir, 'commondir');
+  let commonStat: ReturnType<typeof lstatSync> | undefined;
   try {
-    const commonStat = lstatSync(commonDirFile);
-    if (commonStat.isSymbolicLink() || commonStat.isFile()) {
-      const resolvedCommonFile = resolvePathSymlinkSafe(commonDirFile);
-      const stCommon = lstatSync(resolvedCommonFile);
-      if (!stCommon.isFile() || stCommon.size > MAX_GIT_METADATA_BYTES) {
-        return {
-          errorReason: 'Invalid .git/commondir metadata file (fail-closed)',
-          hasGitAnchor: true,
-          associatedPaths: Array.from(associatedPaths),
-          remotes: [],
-          verifiedWorktreeRepoRoots: [],
-        };
-      }
-      const rawCommon = readFileSync(resolvedCommonFile, 'utf8');
-      if (rawCommon.includes('\0') || rawCommon.trim().length === 0) {
-        return {
-          errorReason: 'Malformed .git/commondir metadata file (fail-closed)',
-          hasGitAnchor: true,
-          associatedPaths: Array.from(associatedPaths),
-          remotes: [],
-          verifiedWorktreeRepoRoots: [],
-        };
-      }
-      commonGitDir = stripTrailingSeparators(
-        resolvePathSymlinkSafe(rawCommon.trim(), gitDir)
-      );
-      associatedPaths.add(commonGitDir);
-    }
+    commonStat = lstatSync(commonDirFile);
   } catch (err) {
-    if (err instanceof SymlinkLoopError) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ENAMETOOLONG') {
       return {
-        errorReason: 'Symlink loop in .git/commondir (fail-closed)',
+        errorReason: 'Unable to inspect .git/commondir safely (fail-closed)',
         hasGitAnchor: true,
         associatedPaths: Array.from(associatedPaths),
         remotes: [],
         verifiedWorktreeRepoRoots: [],
       };
     }
+  }
+
+  if (commonStat !== undefined) {
+    let resolvedCommonFile: string;
+    try {
+      resolvedCommonFile = stripTrailingSeparators(resolvePathSymlinkSafe(commonDirFile));
+    } catch (err) {
+      const isLoop =
+        err instanceof SymlinkLoopError ||
+        (err as NodeJS.ErrnoException)?.code === 'ELOOP';
+      return {
+        errorReason: isLoop
+          ? 'Symlink loop in .git/commondir (fail-closed)'
+          : 'Unable to resolve .git/commondir target safely (fail-closed)',
+        hasGitAnchor: true,
+        associatedPaths: Array.from(associatedPaths),
+        remotes: [],
+        verifiedWorktreeRepoRoots: [],
+      };
+    }
+    associatedPaths.add(resolvedCommonFile);
+
+    let stCommon: ReturnType<typeof lstatSync>;
+    try {
+      stCommon = lstatSync(resolvedCommonFile);
+    } catch {
+      return {
+        errorReason: 'Dangling or unreadable .git/commondir target (fail-closed)',
+        hasGitAnchor: true,
+        associatedPaths: Array.from(associatedPaths),
+        remotes: [],
+        verifiedWorktreeRepoRoots: [],
+      };
+    }
+    if (!stCommon.isFile() || stCommon.size > MAX_GIT_METADATA_BYTES) {
+      return {
+        errorReason: 'Invalid .git/commondir metadata file (fail-closed)',
+        hasGitAnchor: true,
+        associatedPaths: Array.from(associatedPaths),
+        remotes: [],
+        verifiedWorktreeRepoRoots: [],
+      };
+    }
+    let rawCommon: string;
+    try {
+      rawCommon = readFileSync(resolvedCommonFile, 'utf8');
+    } catch {
+      return {
+        errorReason: 'Unable to read .git/commondir metadata file (fail-closed)',
+        hasGitAnchor: true,
+        associatedPaths: Array.from(associatedPaths),
+        remotes: [],
+        verifiedWorktreeRepoRoots: [],
+      };
+    }
+    if (rawCommon.includes('\0') || rawCommon.trim().length === 0) {
+      return {
+        errorReason: 'Malformed .git/commondir metadata file (fail-closed)',
+        hasGitAnchor: true,
+        associatedPaths: Array.from(associatedPaths),
+        remotes: [],
+        verifiedWorktreeRepoRoots: [],
+      };
+    }
+    try {
+      commonGitDir = stripTrailingSeparators(
+        resolvePathSymlinkSafe(rawCommon.trim(), gitDir)
+      );
+    } catch {
+      return {
+        errorReason: 'Symlink loop or invalid path in .git/commondir (fail-closed)',
+        hasGitAnchor: true,
+        associatedPaths: Array.from(associatedPaths),
+        remotes: [],
+        verifiedWorktreeRepoRoots: [],
+      };
+    }
+    associatedPaths.add(commonGitDir);
   }
 
   // Record parent repository root when commonGitDir is `<repoRoot>/.git` (or `<repoRoot>/.git/modules/...`)
@@ -3248,77 +3386,145 @@ function inspectSingleGitDirectoryAnchor(
     }
   }
 
-  // Bidirectional worktree verification (`<wt>/.git` <-> `<gitDir>/gitdir`) before trusting for ALLOW
+  // Bidirectional worktree verification (`<wt>/.git` <-> `<commonGitDir>/worktrees/<name>/gitdir`) before trusting for ALLOW
   if (isGitFile && commonRepoRoot) {
+    const worktreesDir = stripTrailingSeparators(join(commonGitDir, 'worktrees'));
     const backGitDirFile = join(gitDir, 'gitdir');
     try {
-      if (existsSync(backGitDirFile)) {
-        const resolvedBackFile = resolvePathSymlinkSafe(backGitDirFile);
-        const backStat = lstatSync(resolvedBackFile);
-        if (backStat.isFile() && backStat.size <= MAX_GIT_METADATA_BYTES) {
-          const rawBack = readFileSync(resolvedBackFile, 'utf8');
-          if (!rawBack.includes('\0') && rawBack.trim().length > 0) {
-            const backTarget = stripTrailingSeparators(
-              resolvePathSymlinkSafe(rawBack.trim(), gitDir)
-            );
-            if (backTarget === resolvedDotGit) {
-              verifiedWorktreeRepoRoots.add(commonRepoRoot);
+      const commonGitStat = lstatSync(commonGitDir);
+      const worktreesStat = lstatSync(worktreesDir);
+      if (
+        commonGitStat.isDirectory() &&
+        worktreesStat.isDirectory() &&
+        isInsideRoot(gitDir, worktreesDir, false) &&
+        gitDir !== worktreesDir &&
+        existsSync(backGitDirFile)
+      ) {
+        const resolvedBackFile = stripTrailingSeparators(
+          resolvePathSymlinkSafe(backGitDirFile)
+        );
+        if (
+          isInsideRoot(resolvedBackFile, commonGitDir, false) &&
+          resolvedBackFile !== commonGitDir
+        ) {
+          const backStat = lstatSync(resolvedBackFile);
+          if (backStat.isFile() && backStat.size <= MAX_GIT_METADATA_BYTES) {
+            const rawBack = readFileSync(resolvedBackFile, 'utf8');
+            if (!rawBack.includes('\0') && rawBack.trim().length > 0) {
+              const backTarget = stripTrailingSeparators(
+                resolvePathSymlinkSafe(rawBack.trim(), gitDir)
+              );
+              if (backTarget === resolvedDotGit) {
+                verifiedWorktreeRepoRoots.add(commonRepoRoot);
+              }
             }
           }
         }
       }
     } catch {
-      // Unverifiable back-pointer simply withholds ALLOW inheritance (fails closed).
+      // Unverifiable back-pointer or missing commonGitDir/worktrees withholds ALLOW inheritance (fails closed).
     }
   }
 
   // Inspect object alternates (`objects/info/alternates`) in both gitDir and commonGitDir
   for (const gDir of new Set([gitDir, commonGitDir])) {
     const altFile = join(gDir, 'objects', 'info', 'alternates');
+    let altLstat: ReturnType<typeof lstatSync> | undefined;
     try {
-      const altLstat = lstatSync(altFile);
-      if (altLstat.isSymbolicLink() || altLstat.isFile()) {
-        const resolvedAlt = resolvePathSymlinkSafe(altFile);
-        const altStat = lstatSync(resolvedAlt);
-        if (!altStat.isFile() || altStat.size > MAX_GIT_METADATA_BYTES) {
-          return {
-            errorReason: 'Invalid .git/objects/info/alternates file (fail-closed)',
-            hasGitAnchor: true,
-            associatedPaths: Array.from(associatedPaths),
-            remotes: [],
-            verifiedWorktreeRepoRoots: [],
-          };
-        }
-        const altRaw = readFileSync(resolvedAlt, 'utf8');
-        if (altRaw.includes('\0')) {
-          return {
-            errorReason: 'Null byte in .git/objects/info/alternates (fail-closed)',
-            hasGitAnchor: true,
-            associatedPaths: Array.from(associatedPaths),
-            remotes: [],
-            verifiedWorktreeRepoRoots: [],
-          };
-        }
-        const objectsBase = join(gDir, 'objects');
-        for (const line of altRaw.split(/\r?\n/)) {
-          const trimmedLine = line.trim();
-          if (!trimmedLine || trimmedLine.startsWith('#')) continue;
-          const resolvedObjDir = stripTrailingSeparators(
-            resolvePathSymlinkSafe(trimmedLine, objectsBase)
-          );
-          associatedPaths.add(resolvedObjDir);
-        }
-      }
+      altLstat = lstatSync(altFile);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (err instanceof SymlinkLoopError || code === 'ELOOP') {
+      if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ENAMETOOLONG') {
         return {
-          errorReason: 'Symlink loop in .git/objects/info/alternates (fail-closed)',
+          errorReason: 'Unable to inspect .git/objects/info/alternates safely (fail-closed)',
           hasGitAnchor: true,
           associatedPaths: Array.from(associatedPaths),
           remotes: [],
           verifiedWorktreeRepoRoots: [],
         };
+      }
+    }
+
+    if (altLstat !== undefined) {
+      let resolvedAlt: string;
+      try {
+        resolvedAlt = stripTrailingSeparators(resolvePathSymlinkSafe(altFile));
+      } catch (err) {
+        const isLoop =
+          err instanceof SymlinkLoopError ||
+          (err as NodeJS.ErrnoException)?.code === 'ELOOP';
+        return {
+          errorReason: isLoop
+            ? 'Symlink loop in .git/objects/info/alternates (fail-closed)'
+            : 'Unable to resolve .git/objects/info/alternates target safely (fail-closed)',
+          hasGitAnchor: true,
+          associatedPaths: Array.from(associatedPaths),
+          remotes: [],
+          verifiedWorktreeRepoRoots: [],
+        };
+      }
+      associatedPaths.add(resolvedAlt);
+
+      let altStat: ReturnType<typeof lstatSync>;
+      try {
+        altStat = lstatSync(resolvedAlt);
+      } catch {
+        return {
+          errorReason: 'Dangling or unreadable .git/objects/info/alternates target (fail-closed)',
+          hasGitAnchor: true,
+          associatedPaths: Array.from(associatedPaths),
+          remotes: [],
+          verifiedWorktreeRepoRoots: [],
+        };
+      }
+      if (!altStat.isFile() || altStat.size > MAX_GIT_METADATA_BYTES) {
+        return {
+          errorReason: 'Invalid .git/objects/info/alternates file (fail-closed)',
+          hasGitAnchor: true,
+          associatedPaths: Array.from(associatedPaths),
+          remotes: [],
+          verifiedWorktreeRepoRoots: [],
+        };
+      }
+      let altRaw: string;
+      try {
+        altRaw = readFileSync(resolvedAlt, 'utf8');
+      } catch {
+        return {
+          errorReason: 'Unable to read .git/objects/info/alternates file (fail-closed)',
+          hasGitAnchor: true,
+          associatedPaths: Array.from(associatedPaths),
+          remotes: [],
+          verifiedWorktreeRepoRoots: [],
+        };
+      }
+      if (altRaw.includes('\0')) {
+        return {
+          errorReason: 'Null byte in .git/objects/info/alternates (fail-closed)',
+          hasGitAnchor: true,
+          associatedPaths: Array.from(associatedPaths),
+          remotes: [],
+          verifiedWorktreeRepoRoots: [],
+        };
+      }
+      const objectsBase = join(gDir, 'objects');
+      for (const line of altRaw.split(/\r?\n/)) {
+        const trimmedLine = line.trim();
+        if (!trimmedLine || trimmedLine.startsWith('#')) continue;
+        try {
+          const resolvedObjDir = stripTrailingSeparators(
+            resolvePathSymlinkSafe(trimmedLine, objectsBase)
+          );
+          associatedPaths.add(resolvedObjDir);
+        } catch {
+          return {
+            errorReason: 'Symlink loop or invalid path in .git/objects/info/alternates (fail-closed)',
+            hasGitAnchor: true,
+            associatedPaths: Array.from(associatedPaths),
+            remotes: [],
+            verifiedWorktreeRepoRoots: [],
+          };
+        }
       }
     }
   }
@@ -3351,6 +3557,7 @@ function inspectSingleGitDirectoryAnchor(
       }
       if (fileUri.kind === 'ok') {
         try {
+          associatedPaths.add(stripTrailingSeparators(normalize(fileUri.path)));
           associatedPaths.add(stripTrailingSeparators(resolvePathSymlinkSafe(fileUri.path)));
         } catch {
           return {
@@ -3362,36 +3569,46 @@ function inspectSingleGitDirectoryAnchor(
           };
         }
       } else if (
-        rem.startsWith('/') ||
-        rem.startsWith('./') ||
-        rem.startsWith('../') ||
-        rem.startsWith('~/') ||
-        rem.startsWith('~\\') ||
-        rem === '..'
+        !startsWithNonFileUriScheme(rem) &&
+        !isScpGitRemote(rem) &&
+        (rem.includes('/') ||
+          rem.includes('\\') ||
+          rem.startsWith('~') ||
+          rem === '..' ||
+          rem === '.' ||
+          isWindowsDrivePath(rem) ||
+          isUncPath(rem))
       ) {
-        const expanded = expandTilde(rem, homeDir);
-        if (!expanded.ok) {
+        if (sep === '/' && (isWindowsDrivePath(rem) || isUncPath(rem))) {
+          const posixShadow = isWindowsDrivePath(rem)
+            ? stripTrailingSeparators(normalize(rem.slice(2).replace(/\\/g, '/')))
+            : stripTrailingSeparators(normalize(rem.replace(/\\/g, '/')));
+          associatedPaths.add(posixShadow);
           return {
-            errorReason: expanded.reason,
+            errorReason: 'Cross-platform Windows/UNC path in local git remote (fail-closed)',
             hasGitAnchor: true,
             associatedPaths: Array.from(associatedPaths),
             remotes: Array.from(remotes),
             verifiedWorktreeRepoRoots: [],
           };
         }
-        try {
-          const anchorBase = commonRepoRoot ?? dir;
-          associatedPaths.add(
-            stripTrailingSeparators(resolvePathSymlinkSafe(expanded.path, anchorBase))
-          );
-        } catch {
+        const anchorBase = commonRepoRoot ?? dir;
+        const canonRem = canonicalizeLanePathVariants(rem, {
+          baseDir: anchorBase,
+          homeDir,
+        });
+        if (!canonRem.ok) {
           return {
-            errorReason: 'Symlink loop in local git remote path (fail-closed)',
+            errorReason: canonRem.reason,
             hasGitAnchor: true,
             associatedPaths: Array.from(associatedPaths),
             remotes: Array.from(remotes),
             verifiedWorktreeRepoRoots: [],
           };
+        }
+        for (const variant of canonRem.values) {
+          associatedPaths.add(variant.lexicalPath);
+          associatedPaths.add(variant.resolvedPath);
         }
       }
     }
@@ -3594,7 +3811,8 @@ export function checkLaneIsolation(
   }
 
   if (input.payload !== undefined) {
-    const seen = new WeakSet<object>();
+    const seenPlain = new WeakSet<object>();
+    const seenUnderPathKey = new WeakSet<object>();
 
     const walk = (
       node: unknown,
@@ -3620,10 +3838,17 @@ export function checkLaneIsolation(
         return;
       }
 
-      if (seen.has(node)) {
-        return;
+      if (underPathKey) {
+        if (seenUnderPathKey.has(node)) {
+          return;
+        }
+        seenUnderPathKey.add(node);
+      } else {
+        if (seenPlain.has(node) || seenUnderPathKey.has(node)) {
+          return;
+        }
+        seenPlain.add(node);
       }
-      seen.add(node);
 
       if (Array.isArray(node)) {
         for (let i = 0; i < node.length; i++) {
@@ -3841,7 +4066,7 @@ export function checkLaneIsolation(
       if (
         policy.allowedRemotes !== undefined &&
         gitAncestry.remotes.length > 0 &&
-        !gitAncestry.remotes.some((rem) => matchesRemotePattern(rem, policy.allowedRemotes!))
+        !gitAncestry.remotes.every((rem) => matchesRemotePattern(rem, policy.allowedRemotes!))
       ) {
         return {
           allowed: false,
