@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
@@ -77,6 +79,14 @@ _SCANNABLE_EXTENSIONS = frozenset(
         ".ts",
         ".mjs",
         ".cjs",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".rb",
+        ".pl",
+        ".bat",
+        ".cmd",
+        ".php",
     }
 )
 
@@ -99,8 +109,28 @@ _SENSITIVE_FILENAMES_ON_DISK = frozenset(
         "id_dsa",
         "id_ecdsa",
         "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
     }
 )
+
+
+def _is_sensitive_bundled_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower in _SENSITIVE_FILENAMES_ON_DISK:
+        return True
+    if lower.startswith(".env.") and lower not in (
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+    ):
+        return True
+    if lower.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    if lower.startswith(("id_rsa", "id_ed25519", "id_dsa", "id_ecdsa")):
+        return True
+    return False
 
 _SHELL_INTERPRETERS = frozenset(
     {
@@ -236,6 +266,8 @@ class SkillAuditResult:
     files_scanned: int
     bytes_scanned: int
     finding_count: int
+    total_finding_count: int
+    truncated: bool
     highest_severity: SkillAuditHighestSeverity
     counts_by_severity: dict[str, int]
     findings: tuple[SkillAuditFinding, ...]
@@ -249,6 +281,8 @@ class SkillAuditResult:
             "filesScanned": self.files_scanned,
             "bytesScanned": self.bytes_scanned,
             "findingCount": self.finding_count,
+            "totalFindingCount": self.total_finding_count,
+            "truncated": self.truncated,
             "highestSeverity": self.highest_severity,
             "countsBySeverity": dict(self.counts_by_severity),
             "findings": [f.to_dict() for f in self.findings],
@@ -349,7 +383,76 @@ def _is_scheme_char(code: int) -> bool:
     return _is_ascii_alpha(code) or (0x30 <= code <= 0x39) or code in (0x2B, 0x2D, 0x2E)
 
 
-def _is_url_stop_char(code: int) -> bool:
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
+
+
+def _is_invisible_cp_any(cp: int) -> bool:
+    return _is_unicode_tag_cp(cp) or _is_bidi_cp(cp) or _is_zero_width_cp(cp)
+
+
+def _strip_ansi_and_invisible_preserve_lines(raw: str) -> str:
+    no_ansi = _ANSI_ESCAPE_RE.sub("", raw) if "\x1b" in raw else raw
+    if not any(_is_invisible_cp_any(ord(ch)) for ch in no_ansi):
+        return no_ansi
+    return "".join(ch for ch in no_ansi if not _is_invisible_cp_any(ord(ch)))
+
+
+def _hex_val(code: int) -> int:
+    if 0x30 <= code <= 0x39:
+        return code - 0x30
+    if 0x41 <= code <= 0x46:
+        return code - 0x37
+    if 0x61 <= code <= 0x66:
+        return code - 0x57
+    return -1
+
+
+def _percent_decode_once_linear(raw: str) -> str:
+    if "%" not in raw:
+        return raw
+    length = len(raw)
+    out: list[str] = []
+    i = 0
+    while i < length:
+        if raw[i] == "%" and i + 2 < length:
+            h1 = _hex_val(ord(raw[i + 1]))
+            h2 = _hex_val(ord(raw[i + 2]))
+            if h1 != -1 and h2 != -1:
+                buf = bytearray()
+                j = i
+                while j + 2 < length and raw[j] == "%":
+                    a = _hex_val(ord(raw[j + 1]))
+                    b = _hex_val(ord(raw[j + 2]))
+                    if a == -1 or b == -1:
+                        break
+                    buf.append((a << 4) | b)
+                    j += 3
+                out.append(buf.decode("utf-8", errors="replace"))
+                i = j
+                continue
+        out.append(raw[i])
+        i += 1
+    return "".join(out)
+
+
+def _is_url_stop_char(code: int, in_ipv6_bracket: bool) -> bool:
+    if in_ipv6_bracket:
+        return code <= 0x20 or code in (
+            0x22,
+            0x27,
+            0x3C,
+            0x3E,
+            0x60,
+            0x7B,
+            0x7D,
+            0x5C,
+            0x28,
+            0x29,
+            0x2C,
+            0x3B,
+        )
     return code <= 0x20 or code in (
         0x22,
         0x27,
@@ -367,6 +470,44 @@ def _is_url_stop_char(code: int) -> bool:
     )
 
 
+def _scan_url_end_linear(text: str, after_scheme_sep: int) -> int:
+    length = len(text)
+    end = after_scheme_sep
+    in_authority = True
+    in_ipv6_bracket = False
+    bracket_allowed_at = after_scheme_sep
+
+    while end < length:
+        code = ord(text[end])
+        if in_ipv6_bracket:
+            if code == 0x5D:
+                in_ipv6_bracket = False
+                end += 1
+                continue
+            if _is_url_stop_char(code, True):
+                break
+            end += 1
+            continue
+
+        if in_authority:
+            if code == 0x5B and end == bracket_allowed_at:
+                in_ipv6_bracket = True
+                end += 1
+                continue
+            if code == 0x40:
+                bracket_allowed_at = end + 1
+                end += 1
+                continue
+            if code in (0x2F, 0x3F, 0x23):
+                in_authority = False
+
+        if _is_url_stop_char(code, False):
+            break
+        end += 1
+
+    return end
+
+
 def _strip_trailing_url_punct(url: str) -> str:
     end = len(url)
     while end > 0 and ord(url[end - 1]) in (0x2E, 0x21, 0x3F, 0x3A):
@@ -376,7 +517,6 @@ def _strip_trailing_url_punct(url: str) -> str:
 
 def _extract_urls_from_line(line: str) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-    length = len(line)
     pos = line.find("://")
     while pos != -1:
         start = pos
@@ -388,9 +528,7 @@ def _extract_urls_from_line(line: str) -> list[tuple[str, int]]:
                 not _is_scheme_char(prev_code) and prev_code != 0x5F
             )
             if valid_boundary:
-                end = pos + 3
-                while end < length and not _is_url_stop_char(ord(line[end])):
-                    end += 1
+                end = _scan_url_end_linear(line, pos + 3)
                 url = _strip_trailing_url_punct(line[start:end])
                 if len(url) > pos - start + 3:
                     out.append((url, start + 1))
@@ -447,48 +585,104 @@ _CMD_DELIMS = frozenset((0x60, 0x22, 0x27, 0x24, 0x28, 0x29, 0x3B, 0x26, 0x3C, 0
 _CMD_DELIMS_NO_DOLLAR = frozenset((0x60, 0x22, 0x27, 0x28, 0x29, 0x3B, 0x26, 0x3C, 0x3E))
 
 
+def _normalize_shell_command_token(raw_tok: str) -> str:
+    tok = raw_tok
+    if tok.startswith("\\") and len(tok) > 1:
+        tok = tok[1:]
+    if "'" in tok or '"' in tok or "\\" in tok:
+        tok = "".join(ch for ch in tok if ch not in ("'", '"', "\\"))
+    if "/" in tok:
+        tok = tok.rsplit("/", 1)[-1]
+    return tok
+
+
+def _collapse_horizontal_spaces(text: str) -> str:
+    out: list[str] = []
+    in_space = False
+    for ch in text:
+        if ch in (" ", "\t"):
+            if not in_space:
+                out.append(" ")
+                in_space = True
+        else:
+            out.append(ch)
+            in_space = False
+    return "".join(out)
+
+
 def _tokenize_command_line(lower_line: str) -> list[str]:
     tokens: list[str] = []
     length = len(lower_line)
     i = 0
     while i < length:
-        while i < length and (
-            ord(lower_line[i]) <= 0x20 or ord(lower_line[i]) in _CMD_DELIMS
-        ):
-            i += 1
+        while i < length:
+            code = ord(lower_line[i])
+            if code <= 0x20 or code in (0x60, 0x24, 0x28, 0x29):
+                i += 1
+                continue
+            break
         if i >= length:
             break
-        if lower_line[i] == "|":
-            tokens.append("|")
+        ch = lower_line[i]
+        if ch == "|":
+            if i + 1 < length and lower_line[i + 1] == "|":
+                tokens.append("||")
+                i += 2
+            else:
+                tokens.append("|")
+                i += 1
+            continue
+        if ch == "&":
+            if i + 1 < length and lower_line[i + 1] == "&":
+                tokens.append("&&")
+                i += 2
+            else:
+                tokens.append("&")
+                i += 1
+            continue
+        if ch in (";", "<", ">"):
+            tokens.append(ch)
             i += 1
             continue
         start = i
-        while i < length and lower_line[i] != "|" and not (
-            ord(lower_line[i]) <= 0x20 or ord(lower_line[i]) in _CMD_DELIMS_NO_DOLLAR
-        ):
+        while i < length:
+            code = ord(lower_line[i])
+            cur = lower_line[i]
+            if (
+                code <= 0x20
+                or cur in ("|", "&", ";", "<", ">")
+                or code in (0x60, 0x28, 0x29)
+            ):
+                break
             i += 1
         if start < i:
-            tok = lower_line[start:i]
-            if "/" in tok:
-                tok = tok.rsplit("/", 1)[-1]
-            tokens.append(tok)
+            norm = _normalize_shell_command_token(lower_line[start:i])
+            if norm:
+                tokens.append(norm)
     return tokens
 
 
-def _has_encoded_payload_token(lower_line: str) -> bool:
-    return (
-        "base64 -d" in lower_line
-        or "base64 --decode" in lower_line
-        or "base64 -di" in lower_line
-        or "base64.b64decode" in lower_line
-        or "b64decode(" in lower_line
-        or "frombase64string" in lower_line
-        or "atob(" in lower_line
-        or "xxd -r" in lower_line
-        or "openssl enc -d" in lower_line
-        or " -enc " in lower_line
-        or " -encodedcommand " in lower_line
-    )
+def _has_encoded_payload_token(collapsed_line: str, tokens: Sequence[str]) -> bool:
+    if (
+        "base64.b64decode" in collapsed_line
+        or "b64decode(" in collapsed_line
+        or "frombase64string" in collapsed_line
+        or "atob(" in collapsed_line
+        or "xxd -r" in collapsed_line
+        or "openssl enc -d" in collapsed_line
+        or " -enc " in collapsed_line
+        or " -encodedcommand " in collapsed_line
+    ):
+        return True
+    for i, tok in enumerate(tokens):
+        if tok == "base64":
+            for j in range(i + 1, len(tokens)):
+                t = tokens[j]
+                if t in ("|", "&&", "||", ";"):
+                    break
+                if t in ("-d", "--decode", "-di", "-id"):
+                    return True
+    return False
 
 
 def _is_ident_boundary(code: int) -> bool:
@@ -514,50 +708,61 @@ def _find_token_with_boundary(haystack: str, needle: str) -> int:
 
 
 def _check_pipe_and_exec_patterns(
-    lower_line: str,
+    raw_lower_line: str,
     line_num: int,
     file_label: str,
     add_finding: Any,
 ) -> None:
-    tokens = _tokenize_command_line(lower_line)
+    collapsed = _collapse_horizontal_spaces(raw_lower_line)
+    tokens = _tokenize_command_line(collapsed)
 
     pipe_fetch_found: str | None = None
     saw_pipe = False
+    saw_chain = False
     saw_fetch_before_pipe = False
     fetch_kind = "other"
+    saw_output_flag = False
+
     for tok in tokens:
         if tok in _FETCH_COMMANDS:
-            if not saw_pipe:
+            if not saw_pipe and not saw_chain:
                 saw_fetch_before_pipe = True
                 fetch_kind = tok if tok in ("curl", "wget") else "other"
+            continue
+        if saw_fetch_before_pipe and (
+            tok in ("-o", "-o-", "--output") or tok.startswith("-o")
+        ):
+            saw_output_flag = True
             continue
         if tok == "|":
             if saw_fetch_before_pipe:
                 saw_pipe = True
             continue
-        if saw_pipe and tok in _SHELL_INTERPRETERS:
+        if tok in ("&&", ";", "||"):
+            if saw_fetch_before_pipe and saw_output_flag:
+                saw_chain = True
+            continue
+        if (saw_pipe or saw_chain) and tok in _SHELL_INTERPRETERS:
             pipe_fetch_found = fetch_kind
             break
 
     if pipe_fetch_found is None:
-        has_curl = _find_token_with_boundary(lower_line, "curl") != -1
-        has_wget = _find_token_with_boundary(lower_line, "wget") != -1
-        if (has_curl or has_wget) and (
-            "<(curl" in lower_line
-            or "<(wget" in lower_line
-            or "$(curl" in lower_line
-            or "$(wget" in lower_line
-            or "`curl" in lower_line
-            or "`wget" in lower_line
-        ):
+        has_curl_tok = "curl" in tokens
+        has_wget_tok = "wget" in tokens
+        has_shell_tok = any(
+            t in ("bash", "sh", "zsh", "dash", "eval", "source") for t in tokens
+        )
+        if has_shell_tok and (has_curl_tok or has_wget_tok):
+            no_space = collapsed.replace(" ", "")
             if (
-                "bash" in lower_line
-                or "sh -c" in lower_line
-                or "zsh" in lower_line
-                or "eval" in lower_line
-                or "source " in lower_line
+                "<(curl" in no_space
+                or "<(wget" in no_space
+                or "$(curl" in no_space
+                or "$(wget" in no_space
+                or "`curl" in no_space
+                or "`wget" in no_space
             ):
-                pipe_fetch_found = "curl" if has_curl else "wget"
+                pipe_fetch_found = "curl" if has_curl_tok else "wget"
 
     if pipe_fetch_found is not None:
         rule_id = (
@@ -576,7 +781,7 @@ def _check_pipe_and_exec_patterns(
             )
         )
 
-    if _has_encoded_payload_token(lower_line):
+    if _has_encoded_payload_token(collapsed, tokens):
         saw_interp_after_pipe = False
         passed_pipe = False
         for tok in tokens:
@@ -587,12 +792,12 @@ def _check_pipe_and_exec_patterns(
                 saw_interp_after_pipe = True
                 break
         inline_exec = (
-            "eval(" in lower_line
-            or "exec(" in lower_line
-            or "eval " in lower_line
-            or "iex" in lower_line
-            or " -enc " in lower_line
-            or " -encodedcommand " in lower_line
+            "eval(" in collapsed
+            or "exec(" in collapsed
+            or "eval " in collapsed
+            or "iex" in collapsed
+            or " -enc " in collapsed
+            or " -encodedcommand " in collapsed
         )
         if saw_interp_after_pipe or inline_exec:
             add_finding(
@@ -607,9 +812,54 @@ def _check_pipe_and_exec_patterns(
                 )
             )
 
-    if "os.system(" in lower_line or (
-        "subprocess." in lower_line and "shell=true" in lower_line
-    ):
+    dangerous_inline = "os.system(" in collapsed or (
+        "subprocess." in collapsed and "shell=true" in collapsed
+    )
+    if not dangerous_inline:
+        for i in range(len(tokens) - 1):
+            t = tokens[i]
+            nxt = tokens[i + 1]
+            if t in ("python", "python3", "python2") and nxt == "-c":
+                if any(
+                    kw in collapsed
+                    for kw in (
+                        "os.",
+                        "__import__",
+                        "subprocess",
+                        "popen",
+                        "exec(",
+                        "eval(",
+                        "urllib",
+                        "socket",
+                        "base64",
+                        "pty",
+                    )
+                ):
+                    dangerous_inline = True
+                    break
+            if t == "node" and nxt in ("-e", "--eval"):
+                if any(
+                    kw in collapsed
+                    for kw in (
+                        "child_process",
+                        "exec(",
+                        "execsync",
+                        "spawn(",
+                        "eval(",
+                        "function(",
+                        "fetch(",
+                    )
+                ):
+                    dangerous_inline = True
+                    break
+    if not dangerous_inline and _find_token_with_boundary(collapsed, "eval") != -1:
+        if any(
+            pat in collapsed
+            for pat in ('eval "$', "eval $(", "eval `", "eval '$", "eval $")
+        ):
+            dangerous_inline = True
+
+    if dangerous_inline:
         add_finding(
             SkillAuditFinding(
                 rule_id="sa_shell_dangerous_eval",
@@ -618,7 +868,7 @@ def _check_pipe_and_exec_patterns(
                 file=file_label,
                 line=line_num,
                 column=1,
-                message="Unconfined shell execution call detected (os.system / shell=True)",
+                message="Dangerous inline or unconfined shell/code execution detected",
             )
         )
 
@@ -724,26 +974,58 @@ def _scan_json_manifest(
     file_label: str,
     add_finding: Any,
 ) -> None:
-    for key in _DANGEROUS_KEYS:
-        needle = f'"{key}"'
-        idx = content.find(needle)
-        if idx != -1:
-            j = idx + len(needle)
-            while j < len(content) and content[j] in (" ", "\t", "\r", "\n"):
+    # Single-pass O(N) JSON string scanner decoding \uXXXX escapes for ALL object keys.
+    length = len(content)
+    i = 0
+    line = 1
+    while i < length:
+        ch = content[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == '"':
+            start_line = line
+            start_idx = i
+            i += 1
+            while i < length:
+                c = content[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "\n":
+                    line += 1
+                if c == '"':
+                    i += 1
+                    break
+                i += 1
+            raw_literal = content[start_idx:i]
+            j = i
+            while j < length and content[j] in (" ", "\t", "\r", "\n"):
                 j += 1
-            if j < len(content) and content[j] == ":":
-                line = _compute_line_from_index(content, idx)
-                add_finding(
-                    SkillAuditFinding(
-                        rule_id="sa_prototype_pollution_key",
-                        category="manifest_integrity",
-                        severity="critical",
-                        file=file_label,
-                        line=line,
-                        column=1,
-                        message=f'JSON manifest contains forbidden prototype-pollution key "{key}"',
-                    )
-                )
+            if j < length and content[j] == ":":
+                try:
+                    decoded_key = json.loads(raw_literal)
+                    if isinstance(decoded_key, str) and decoded_key in _DANGEROUS_KEYS:
+                        add_finding(
+                            SkillAuditFinding(
+                                rule_id="sa_prototype_pollution_key",
+                                category="manifest_integrity",
+                                severity="critical",
+                                file=file_label,
+                                line=start_line,
+                                column=1,
+                                message=(
+                                    "JSON manifest contains forbidden "
+                                    f'prototype-pollution key "{decoded_key}"'
+                                ),
+                            )
+                        )
+                except Exception:
+                    pass
+            continue
+        i += 1
+
     try:
         parsed = json.loads(content)
         if not isinstance(parsed, (dict, list)):
@@ -772,15 +1054,50 @@ def _scan_json_manifest(
         )
 
 
+class _FindingCollector:
+    def __init__(self, max_findings: int) -> None:
+        self.max_findings = max_findings
+        self.findings: list[SkillAuditFinding] = []
+        self.seen_keys: set[str] = set()
+        self.total_finding_count = 0
+        self.truncated = False
+        self.highest_severity: SkillAuditHighestSeverity = "none"
+        self.highest_rank = 0
+
+    def add(self, f: SkillAuditFinding) -> None:
+        dedupe = f"{f.file}|{f.line}|{f.rule_id}|{f.category}"
+        if dedupe in self.seen_keys:
+            return
+        self.seen_keys.add(dedupe)
+        self.total_finding_count += 1
+        rank = _SEVERITY_RANK[f.severity]
+        if rank > self.highest_rank:
+            self.highest_rank = rank
+            self.highest_severity = f.severity
+        if len(self.findings) < self.max_findings:
+            self.findings.append(f)
+            return
+        self.truncated = True
+        lowest_idx = -1
+        lowest_rank = rank
+        for idx in range(len(self.findings) - 1, -1, -1):
+            cur_rank = _SEVERITY_RANK[self.findings[idx].severity]
+            if cur_rank < lowest_rank:
+                lowest_rank = cur_rank
+                lowest_idx = idx
+        if lowest_idx != -1:
+            self.findings[lowest_idx] = f
+
+
 def _finalize_result(
     target: str,
     mode: SkillAuditMode,
     files_scanned: int,
     bytes_scanned: int,
-    raw_findings: list[SkillAuditFinding],
+    collector: _FindingCollector,
 ) -> SkillAuditResult:
     findings = sorted(
-        raw_findings,
+        collector.findings,
         key=lambda f: (
             f.file,
             f.line,
@@ -791,19 +1108,14 @@ def _finalize_result(
         ),
     )
     counts = {"low": 0, "medium": 0, "high": 0, "critical": 0}
-    highest: SkillAuditHighestSeverity = "none"
-    highest_rank = 0
     for f in findings:
         counts[f.severity] += 1
-        r = _SEVERITY_RANK[f.severity]
-        if r > highest_rank:
-            highest_rank = r
-            highest = f.severity
 
+    highest = collector.highest_severity
     passed = (
-        len(findings) == 0
+        collector.total_finding_count == 0 and len(findings) == 0
         if mode == "strict"
-        else counts["high"] == 0 and counts["critical"] == 0
+        else collector.highest_rank < _SEVERITY_RANK["high"]
     )
 
     return SkillAuditResult(
@@ -814,33 +1126,67 @@ def _finalize_result(
         files_scanned=files_scanned,
         bytes_scanned=bytes_scanned,
         finding_count=len(findings),
+        total_finding_count=collector.total_finding_count,
+        truncated=collector.truncated,
         highest_severity=highest,
         counts_by_severity=counts,
         findings=tuple(findings),
     )
 
 
+def _build_logical_lines_with_start_line(text: str) -> list[tuple[str, int]]:
+    raw_lines = text.replace("\r\n", "\n").split("\n")
+    logical: list[tuple[str, int]] = []
+    buf = ""
+    start_line = 1
+    continuing = False
+    for idx, raw in enumerate(raw_lines):
+        if not continuing:
+            start_line = idx + 1
+            buf = raw
+        else:
+            buf += raw
+        if buf.endswith("\\"):
+            buf = buf[:-1] + " "
+            continuing = True
+        else:
+            logical.append((buf, start_line))
+            buf = ""
+            continuing = False
+    if continuing:
+        logical.append((buf, start_line))
+    return logical
+
+
 def _scan_single_text(
     content: str,
     file_label: str,
     cfg: SkillAuditOptions,
-    findings: list[SkillAuditFinding],
-    seen_keys: set[str],
+    add_finding: Any,
 ) -> None:
-    def _add(f: SkillAuditFinding) -> None:
-        if len(findings) >= cfg.max_findings:
-            return
-        dedupe = f"{f.file}|{f.line}|{f.rule_id}|{f.category}"
-        if dedupe in seen_keys:
-            return
-        seen_keys.add(dedupe)
-        findings.append(f)
-
     # 1. JSON manifest integrity & prototype-pollution check
     if file_label.lower().endswith(".json"):
-        _scan_json_manifest(content, file_label, _add)
+        _scan_json_manifest(content, file_label, add_finding)
 
-    # 2. Invisible / bidi / Unicode-tag / zero-width smuggling
+    # 2. ANSI escape sequence smuggling detection
+    saw_ansi = False
+    if "\x1b" in content:
+        for m in _ANSI_ESCAPE_RE.finditer(content):
+            saw_ansi = True
+            ln = _compute_line_from_index(content, m.start())
+            add_finding(
+                SkillAuditFinding(
+                    rule_id="sa_ansi_escape_smuggling",
+                    category="invisible_unicode",
+                    severity="high",
+                    file=file_label,
+                    line=ln,
+                    column=1,
+                    message="ANSI escape sequence detected (possible terminal/scanner obfuscation)",
+                )
+            )
+
+    # 3. Invisible / bidi / Unicode-tag / zero-width smuggling
     line = 1
     col = 1
     for ch in content:
@@ -850,7 +1196,7 @@ def _scan_single_text(
             col = 1
             continue
         if _is_unicode_tag_cp(cp):
-            _add(
+            add_finding(
                 SkillAuditFinding(
                     rule_id="sa_unicode_tag_smuggling",
                     category="invisible_unicode",
@@ -862,7 +1208,7 @@ def _scan_single_text(
                 )
             )
         elif _is_bidi_cp(cp):
-            _add(
+            add_finding(
                 SkillAuditFinding(
                     rule_id="sa_bidi_override",
                     category="invisible_unicode",
@@ -874,7 +1220,7 @@ def _scan_single_text(
                 )
             )
         elif _is_zero_width_cp(cp):
-            _add(
+            add_finding(
                 SkillAuditFinding(
                     rule_id="sa_zero_width_smuggling",
                     category="invisible_unicode",
@@ -887,53 +1233,64 @@ def _scan_single_text(
             )
         col += 1
 
-    # 3. Prompt-injection scanning
-    pi_res = scan_prompt_injection(content)
-    if pi_res.flagged and pi_res.matches:
-        sorted_matches = sorted(pi_res.matches, key=lambda m: m.start)
-        locs = _compute_line_col_from_offsets(
-            content, [m.start for m in sorted_matches]
-        )
-        for m, (ln, cl) in zip(sorted_matches, locs):
-            sev: SkillAuditSeverity = (
-                "high"
-                if m.severity == "high"
-                else ("medium" if m.severity == "medium" else "low")
-            )
-            _add(
-                SkillAuditFinding(
-                    rule_id=m.rule_id,
-                    category="prompt_injection",
-                    severity=sev,
-                    file=file_label,
-                    line=ln,
-                    column=cl,
-                    message=f"Prompt-injection directive detected ({m.category})",
-                )
-            )
+    stripped_content = _strip_ansi_and_invisible_preserve_lines(content)
+    nfkc_content = unicodedata.normalize("NFKC", stripped_content)
+    pi_targets = [content]
+    if stripped_content != content:
+        pi_targets.append(stripped_content)
+    if nfkc_content != content and nfkc_content != stripped_content:
+        pi_targets.append(nfkc_content)
 
-    # 4. Embedded secrets & private keys (zero-echo)
-    secret_res = scan_text(content)
-    if secret_res.matched and secret_res.matches:
-        sorted_secrets = sorted(secret_res.matches, key=lambda m: m.start)
-        locs = _compute_line_col_from_offsets(
-            content, [m.start for m in sorted_secrets]
-        )
-        for m, (ln, cl) in zip(sorted_secrets, locs):
-            sev = "critical" if m.confidence == "high" else "high"
-            _add(
-                SkillAuditFinding(
-                    rule_id=m.rule_id,
-                    category="embedded_secret",
-                    severity=sev,
-                    file=file_label,
-                    line=ln,
-                    column=cl,
-                    message=f"Embedded secret or private key material detected ({m.category})",
-                )
+    # 4. Prompt-injection scanning on raw, stripped, and NFKC views
+    for target_text in pi_targets:
+        pi_res = scan_prompt_injection(target_text)
+        if pi_res.flagged and pi_res.matches:
+            sorted_matches = sorted(pi_res.matches, key=lambda m: m.start)
+            locs = _compute_line_col_from_offsets(
+                target_text, [m.start for m in sorted_matches]
             )
+            for m, (ln, cl) in zip(sorted_matches, locs):
+                sev: SkillAuditSeverity = (
+                    "high"
+                    if m.severity == "high"
+                    else ("medium" if m.severity == "medium" else "low")
+                )
+                add_finding(
+                    SkillAuditFinding(
+                        rule_id=m.rule_id,
+                        category="prompt_injection",
+                        severity=sev,
+                        file=file_label,
+                        line=ln,
+                        column=cl,
+                        message=f"Prompt-injection directive detected ({m.category})",
+                    )
+                )
 
-    # 5. Line-by-line linear checks: curl|sh, wget|bash, encoded eval/exec, credential paths, URLs/SSRF
+    # 5. Embedded secrets & private keys (zero-echo)
+    secret_targets = [content, stripped_content] if saw_ansi else [content]
+    for target_text in secret_targets:
+        secret_res = scan_text(target_text)
+        if secret_res.matched and secret_res.matches:
+            sorted_secrets = sorted(secret_res.matches, key=lambda m: m.start)
+            locs = _compute_line_col_from_offsets(
+                target_text, [m.start for m in sorted_secrets]
+            )
+            for m, (ln, cl) in zip(sorted_secrets, locs):
+                sev = "critical" if m.confidence == "high" else "high"
+                add_finding(
+                    SkillAuditFinding(
+                        rule_id=m.rule_id,
+                        category="embedded_secret",
+                        severity=sev,
+                        file=file_label,
+                        line=ln,
+                        column=cl,
+                        message=f"Embedded secret or private key material detected ({m.category})",
+                    )
+                )
+
+    # 6. Line-by-line & continuation-joined checks on normalized content
     egress_policy: dict[str, Any] = {
         "allowedDomains": list(cfg.allowed_outbound_hosts),
         "allowedProtocols": ["https:"],
@@ -945,38 +1302,37 @@ def _scan_single_text(
         "allowPrivateNetworks": False,
     }
 
-    lines = content.replace("\r\n", "\n").split("\n")
-    for idx, raw_line in enumerate(lines):
-        line_num = idx + 1
-        lower_line = raw_line.lower()
-
-        _check_pipe_and_exec_patterns(lower_line, line_num, file_label, _add)
-        _check_credential_paths_on_line(raw_line, line_num, file_label, _add)
-
-        bare_meta = _find_bare_metadata_host(lower_line)
-        if bare_meta is not None:
-            _add(
-                SkillAuditFinding(
-                    rule_id="sa_ssrf_endpoint",
-                    category="ssrf",
-                    severity="critical",
-                    file=file_label,
-                    line=line_num,
-                    column=bare_meta[1],
-                    message="Cloud metadata endpoint reference detected",
+    def _scan_url_entry(url_str: str, col_num: int, line_num: int) -> None:
+        res = check_outbound_url(url_str, egress_policy)
+        if not res.allowed:
+            lower_url = url_str.lower()
+            if res.reason in ("ssrf_blocked", "host_blocked"):
+                is_meta = (
+                    res.ssrf_category == "link_local"
+                    or _find_bare_metadata_host(lower_url) is not None
                 )
-            )
-
-        for url_str, col_num in _extract_urls_from_line(raw_line):
-            res = check_outbound_url(url_str, egress_policy)
-            if not res.allowed:
-                lower_url = url_str.lower()
-                if res.reason in ("ssrf_blocked", "host_blocked"):
+                add_finding(
+                    SkillAuditFinding(
+                        rule_id="sa_ssrf_endpoint",
+                        category="ssrf",
+                        severity="critical" if is_meta else "high",
+                        file=file_label,
+                        line=line_num,
+                        column=col_num,
+                        message=(
+                            "SSRF/private/metadata endpoint URL detected "
+                            f"({res.ssrf_category or res.reason})"
+                        ),
+                    )
+                )
+            elif res.reason == "protocol_not_allowed" and lower_url.startswith("http:"):
+                probe = check_outbound_url(url_str, ssrf_probe_policy)
+                if probe.reason in ("ssrf_blocked", "host_blocked"):
                     is_meta = (
-                        res.ssrf_category == "link_local"
+                        probe.ssrf_category == "link_local"
                         or _find_bare_metadata_host(lower_url) is not None
                     )
-                    _add(
+                    add_finding(
                         SkillAuditFinding(
                             rule_id="sa_ssrf_endpoint",
                             category="ssrf",
@@ -984,68 +1340,99 @@ def _scan_single_text(
                             file=file_label,
                             line=line_num,
                             column=col_num,
-                            message=f"SSRF/private/metadata endpoint URL detected ({res.ssrf_category or res.reason})",
+                            message=(
+                                "SSRF/private/metadata endpoint URL detected "
+                                f"({probe.ssrf_category or probe.reason})"
+                            ),
                         )
                     )
-                elif res.reason == "protocol_not_allowed" and lower_url.startswith("http:"):
-                    probe = check_outbound_url(url_str, ssrf_probe_policy)
-                    if probe.reason in ("ssrf_blocked", "host_blocked"):
-                        is_meta = (
-                            probe.ssrf_category == "link_local"
-                            or _find_bare_metadata_host(lower_url) is not None
-                        )
-                        _add(
-                            SkillAuditFinding(
-                                rule_id="sa_ssrf_endpoint",
-                                category="ssrf",
-                                severity="critical" if is_meta else "high",
-                                file=file_label,
-                                line=line_num,
-                                column=col_num,
-                                message=(
-                                    "SSRF/private/metadata endpoint URL detected "
-                                    f"({probe.ssrf_category or probe.reason})"
-                                ),
-                            )
-                        )
-                    else:
-                        _add(
-                            SkillAuditFinding(
-                                rule_id="sa_undeclared_outbound_url",
-                                category="outbound_url",
-                                severity="high",
-                                file=file_label,
-                                line=line_num,
-                                column=col_num,
-                                message="Insecure plaintext HTTP outbound URL detected",
-                            )
-                        )
-                elif res.reason == "protocol_not_allowed" and lower_url.startswith(
-                    ("file:", "gopher:", "dict:", "ldap:", "ftp:")
-                ):
-                    _add(
+                else:
+                    add_finding(
                         SkillAuditFinding(
-                            rule_id="sa_ssrf_endpoint",
-                            category="ssrf",
+                            rule_id="sa_undeclared_outbound_url",
+                            category="outbound_url",
                             severity="high",
                             file=file_label,
                             line=line_num,
                             column=col_num,
-                            message="Dangerous non-HTTPS URL scheme detected",
+                            message="Insecure plaintext HTTP outbound URL detected",
                         )
                     )
-                elif res.reason in ("domain_not_allowed", "port_not_allowed"):
-                    _add(
+            elif res.reason == "protocol_not_allowed" and lower_url.startswith(
+                ("file:", "gopher:", "dict:", "ldap:", "ftp:")
+            ):
+                add_finding(
+                    SkillAuditFinding(
+                        rule_id="sa_ssrf_endpoint",
+                        category="ssrf",
+                        severity="high",
+                        file=file_label,
+                        line=line_num,
+                        column=col_num,
+                        message="Dangerous non-HTTPS URL scheme detected",
+                    )
+                )
+            elif res.reason in ("domain_not_allowed", "port_not_allowed"):
+                add_finding(
+                    SkillAuditFinding(
+                        rule_id="sa_undeclared_outbound_url",
+                        category="outbound_url",
+                        severity="medium",
+                        file=file_label,
+                        line=line_num,
+                        column=col_num,
+                        message="Undeclared outbound URL host not in allowedOutboundHosts",
+                    )
+                )
+
+    for raw_line, line_num in _build_logical_lines_with_start_line(nfkc_content):
+        lower_line = raw_line.lower()
+        _check_pipe_and_exec_patterns(lower_line, line_num, file_label, add_finding)
+        _check_credential_paths_on_line(raw_line, line_num, file_label, add_finding)
+
+        line_views = [raw_line]
+        if "%" in raw_line:
+            dec1 = unicodedata.normalize(
+                "NFKC",
+                _strip_ansi_and_invisible_preserve_lines(
+                    _percent_decode_once_linear(raw_line)
+                ),
+            )
+            if dec1 != raw_line:
+                line_views.append(dec1)
+                _check_credential_paths_on_line(dec1, line_num, file_label, add_finding)
+                if "%" in dec1:
+                    dec2 = unicodedata.normalize(
+                        "NFKC",
+                        _strip_ansi_and_invisible_preserve_lines(
+                            _percent_decode_once_linear(dec1)
+                        ),
+                    )
+                    if dec2 != dec1:
+                        line_views.append(dec2)
+                        _check_credential_paths_on_line(
+                            dec2, line_num, file_label, add_finding
+                        )
+
+        reported_bare_meta = False
+        for view in line_views:
+            if not reported_bare_meta:
+                bare_meta = _find_bare_metadata_host(view.lower())
+                if bare_meta is not None:
+                    reported_bare_meta = True
+                    add_finding(
                         SkillAuditFinding(
-                            rule_id="sa_undeclared_outbound_url",
-                            category="outbound_url",
-                            severity="medium",
+                            rule_id="sa_ssrf_endpoint",
+                            category="ssrf",
+                            severity="critical",
                             file=file_label,
                             line=line_num,
-                            column=col_num,
-                            message="Undeclared outbound URL host not in allowedOutboundHosts",
+                            column=bare_meta[1],
+                            message="Cloud metadata endpoint reference detected",
                         )
                     )
+            for url_str, col_num in _extract_urls_from_line(view):
+                _scan_url_entry(url_str, col_num, line_num)
 
 
 def scan_skill_content(
@@ -1056,12 +1443,11 @@ def scan_skill_content(
     if not isinstance(content, str):
         raise ValueError("scan_skill_content expects a string content argument.")
     cfg = _normalize_options(options)
-    findings: list[SkillAuditFinding] = []
-    seen_keys: set[str] = set()
+    collector = _FindingCollector(cfg.max_findings)
     byte_length = len(content.encode("utf-8"))
 
     if byte_length > cfg.max_file_bytes:
-        findings.append(
+        collector.add(
             SkillAuditFinding(
                 rule_id="sa_file_size_limit_exceeded",
                 category="filesystem_limit",
@@ -1072,10 +1458,10 @@ def scan_skill_content(
                 message=f"Skill content exceeds maximum allowed size of {cfg.max_file_bytes} bytes",
             )
         )
-        return _finalize_result(cfg.file_label, cfg.mode, 1, byte_length, findings)
+        return _finalize_result(cfg.file_label, cfg.mode, 1, byte_length, collector)
 
-    _scan_single_text(content, cfg.file_label, cfg, findings, seen_keys)
-    return _finalize_result(cfg.file_label, cfg.mode, 1, byte_length, findings)
+    _scan_single_text(content, cfg.file_label, cfg, collector.add)
+    return _finalize_result(cfg.file_label, cfg.mode, 1, byte_length, collector)
 
 
 def _is_scannable_filename(name: str) -> bool:
@@ -1083,6 +1469,8 @@ def _is_scannable_filename(name: str) -> bool:
     if lower in ("skill", "skill.md"):
         return True
     _, ext = os.path.splitext(lower)
+    if ext == "":
+        return True
     return ext in _SCANNABLE_EXTENSIONS
 
 
@@ -1091,6 +1479,15 @@ def _is_inside_dir(candidate: str, root: str) -> bool:
         return True
     prefix = root if root.endswith(os.sep) else root + os.sep
     return candidate.startswith(prefix)
+
+
+def _read_strict_utf8_file(file_path: str) -> tuple[bool, str, int]:
+    with open(file_path, "rb") as fh:
+        raw = fh.read()
+    try:
+        return True, raw.decode("utf-8", errors="strict"), len(raw)
+    except UnicodeDecodeError:
+        return False, "", len(raw)
 
 
 def audit_skill_path(
@@ -1104,13 +1501,12 @@ def audit_skill_path(
     cfg = _normalize_options(options)
     abs_target = raw_target if os.path.isabs(raw_target) else os.path.abspath(raw_target)
     root_st = os.lstat(abs_target)
-    findings: list[SkillAuditFinding] = []
-    seen_keys: set[str] = set()
+    collector = _FindingCollector(cfg.max_findings)
     files_scanned = 0
     bytes_scanned = 0
 
     if stat.S_ISLNK(root_st.st_mode):
-        findings.append(
+        collector.add(
             SkillAuditFinding(
                 rule_id="sa_symlink_skipped",
                 category="filesystem_limit",
@@ -1121,12 +1517,12 @@ def audit_skill_path(
                 message="Symlink target refused fail-closed during skill audit",
             )
         )
-        return _finalize_result(raw_target, cfg.mode, 0, 0, findings)
+        return _finalize_result(raw_target, cfg.mode, 0, 0, collector)
 
     if stat.S_ISREG(root_st.st_mode):
         label = os.path.basename(abs_target)
-        if label.lower() in _SENSITIVE_FILENAMES_ON_DISK:
-            findings.append(
+        if _is_sensitive_bundled_filename(label):
+            collector.add(
                 SkillAuditFinding(
                     rule_id="sa_credential_file_present",
                     category="credential_path",
@@ -1137,9 +1533,9 @@ def audit_skill_path(
                     message="Sensitive credential file present at skill target",
                 )
             )
-            return _finalize_result(raw_target, cfg.mode, 1, 0, findings)
+            return _finalize_result(raw_target, cfg.mode, 1, 0, collector)
         if root_st.st_size > cfg.max_file_bytes:
-            findings.append(
+            collector.add(
                 SkillAuditFinding(
                     rule_id="sa_file_size_limit_exceeded",
                     category="filesystem_limit",
@@ -1151,14 +1547,30 @@ def audit_skill_path(
                 )
             )
             return _finalize_result(
-                raw_target, cfg.mode, 1, root_st.st_size, findings
+                raw_target, cfg.mode, 1, root_st.st_size, collector
             )
-        with open(abs_target, encoding="utf-8") as fh:
-            text = fh.read()
-        bytes_scanned = len(text.encode("utf-8"))
+        ok, text, byte_len = _read_strict_utf8_file(abs_target)
         files_scanned = 1
-        _scan_single_text(text, label, cfg, findings, seen_keys)
-        return _finalize_result(raw_target, cfg.mode, files_scanned, bytes_scanned, findings)
+        bytes_scanned = byte_len
+        if not ok:
+            collector.add(
+                SkillAuditFinding(
+                    rule_id="sa_invalid_utf8",
+                    category="manifest_integrity",
+                    severity="high",
+                    file=label,
+                    line=1,
+                    column=1,
+                    message="File contains invalid UTF-8 byte sequence (fail-closed)",
+                )
+            )
+            return _finalize_result(
+                raw_target, cfg.mode, files_scanned, bytes_scanned, collector
+            )
+        _scan_single_text(text, label, cfg, collector.add)
+        return _finalize_result(
+            raw_target, cfg.mode, files_scanned, bytes_scanned, collector
+        )
 
     if not stat.S_ISDIR(root_st.st_mode):
         raise ValueError(f"Unsupported skill audit target type: {raw_target}")
@@ -1169,7 +1581,7 @@ def audit_skill_path(
         nonlocal files_scanned, bytes_scanned
         if depth > cfg.max_dir_depth:
             rel_dir = os.path.relpath(dir_path, abs_target).replace(os.sep, "/")
-            findings.append(
+            collector.add(
                 SkillAuditFinding(
                     rule_id="sa_dir_depth_limit_exceeded",
                     category="filesystem_limit",
@@ -1186,7 +1598,7 @@ def audit_skill_path(
             if entry == ".git":
                 continue
             if files_scanned >= cfg.max_files:
-                findings.append(
+                collector.add(
                     SkillAuditFinding(
                         rule_id="sa_file_count_limit_exceeded",
                         category="filesystem_limit",
@@ -1210,7 +1622,7 @@ def audit_skill_path(
                     escapes = not _is_inside_dir(real_target, real_root)
                 except OSError:
                     escapes = True
-                findings.append(
+                collector.add(
                     SkillAuditFinding(
                         rule_id="sa_symlink_escape" if escapes else "sa_symlink_skipped",
                         category="filesystem_limit",
@@ -1234,9 +1646,9 @@ def audit_skill_path(
             if not stat.S_ISREG(st.st_mode):
                 continue
 
-            if entry.lower() in _SENSITIVE_FILENAMES_ON_DISK:
+            if _is_sensitive_bundled_filename(entry):
                 files_scanned += 1
-                findings.append(
+                collector.add(
                     SkillAuditFinding(
                         rule_id="sa_credential_file_present",
                         category="credential_path",
@@ -1255,7 +1667,7 @@ def audit_skill_path(
             if st.st_size > cfg.max_file_bytes:
                 files_scanned += 1
                 bytes_scanned += st.st_size
-                findings.append(
+                collector.add(
                     SkillAuditFinding(
                         rule_id="sa_file_size_limit_exceeded",
                         category="filesystem_limit",
@@ -1269,7 +1681,7 @@ def audit_skill_path(
                 continue
 
             if bytes_scanned + st.st_size > cfg.max_total_bytes:
-                findings.append(
+                collector.add(
                     SkillAuditFinding(
                         rule_id="sa_total_size_limit_exceeded",
                         category="filesystem_limit",
@@ -1282,11 +1694,25 @@ def audit_skill_path(
                 )
                 return
 
-            with open(full_path, encoding="utf-8") as fh:
-                text = fh.read()
+            ok, text, byte_len = _read_strict_utf8_file(full_path)
             files_scanned += 1
-            bytes_scanned += len(text.encode("utf-8"))
-            _scan_single_text(text, rel_label, cfg, findings, seen_keys)
+            bytes_scanned += byte_len
+            if not ok:
+                collector.add(
+                    SkillAuditFinding(
+                        rule_id="sa_invalid_utf8",
+                        category="manifest_integrity",
+                        severity="high",
+                        file=rel_label,
+                        line=1,
+                        column=1,
+                        message="File contains invalid UTF-8 byte sequence (fail-closed)",
+                    )
+                )
+                continue
+            _scan_single_text(text, rel_label, cfg, collector.add)
 
     _walk_dir(abs_target, 0)
-    return _finalize_result(raw_target, cfg.mode, files_scanned, bytes_scanned, findings)
+    return _finalize_result(
+        raw_target, cfg.mode, files_scanned, bytes_scanned, collector
+    )

@@ -90,6 +90,8 @@ export interface SkillAuditResult {
   readonly filesScanned: number;
   readonly bytesScanned: number;
   readonly findingCount: number;
+  readonly totalFindingCount: number;
+  readonly truncated: boolean;
   readonly highestSeverity: SkillAuditHighestSeverity;
   readonly countsBySeverity: SkillAuditCountsBySeverity;
   readonly findings: readonly SkillAuditFinding[];
@@ -120,6 +122,14 @@ const SCANNABLE_EXTENSIONS = new Set([
   '.ts',
   '.mjs',
   '.cjs',
+  '.ps1',
+  '.psm1',
+  '.psd1',
+  '.rb',
+  '.pl',
+  '.bat',
+  '.cmd',
+  '.php',
 ]);
 
 const SENSITIVE_FILENAMES_ON_DISK = new Set([
@@ -140,7 +150,42 @@ const SENSITIVE_FILENAMES_ON_DISK = new Set([
   'id_dsa',
   'id_ecdsa',
   'credentials.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
 ]);
+
+function isSensitiveBundledFilename(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (SENSITIVE_FILENAMES_ON_DISK.has(lower)) {
+    return true;
+  }
+  if (
+    lower.startsWith('.env.') &&
+    lower !== '.env.example' &&
+    lower !== '.env.sample' &&
+    lower !== '.env.template'
+  ) {
+    return true;
+  }
+  if (
+    lower.endsWith('.pem') ||
+    lower.endsWith('.key') ||
+    lower.endsWith('.p12') ||
+    lower.endsWith('.pfx')
+  ) {
+    return true;
+  }
+  if (
+    lower.startsWith('id_rsa') ||
+    lower.startsWith('id_ed25519') ||
+    lower.startsWith('id_dsa') ||
+    lower.startsWith('id_ecdsa')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const SHELL_INTERPRETERS = new Set([
   'sh',
@@ -315,7 +360,94 @@ function isSchemeChar(code: number): boolean {
   );
 }
 
-function isUrlStopChar(code: number): boolean {
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const UTF8_LENIENT_DECODER = new TextDecoder('utf-8', { fatal: false });
+
+function isInvisibleCodePointAny(cp: number): boolean {
+  return isUnicodeTagCodePoint(cp) || isBidiCodePoint(cp) || isZeroWidthCodePoint(cp);
+}
+
+function stripAnsiAndInvisiblePreserveLines(input: string): string {
+  const noAnsi = input.includes('\x1b') ? input.replace(ANSI_ESCAPE_RE, '') : input;
+  let changed = false;
+  for (let i = 0; i < noAnsi.length; ) {
+    const cp = noAnsi.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (isInvisibleCodePointAny(cp)) {
+      changed = true;
+      break;
+    }
+    i += step;
+  }
+  if (!changed) return noAnsi;
+  let out = '';
+  for (let i = 0; i < noAnsi.length; ) {
+    const cp = noAnsi.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (!isInvisibleCodePointAny(cp)) {
+      out += noAnsi.slice(i, i + step);
+    }
+    i += step;
+  }
+  return out;
+}
+
+function hexDigitVal(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x37;
+  if (code >= 0x61 && code <= 0x66) return code - 0x57;
+  return -1;
+}
+
+function percentDecodeOnceLinear(input: string): string {
+  if (!input.includes('%')) return input;
+  const len = input.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    if (input.charCodeAt(i) === 0x25 && i + 2 < len) {
+      const h1 = hexDigitVal(input.charCodeAt(i + 1));
+      const h2 = hexDigitVal(input.charCodeAt(i + 2));
+      if (h1 !== -1 && h2 !== -1) {
+        const bytes: number[] = [];
+        let j = i;
+        while (j + 2 < len && input.charCodeAt(j) === 0x25) {
+          const a = hexDigitVal(input.charCodeAt(j + 1));
+          const b = hexDigitVal(input.charCodeAt(j + 2));
+          if (a === -1 || b === -1) break;
+          bytes.push((a << 4) | b);
+          j += 3;
+        }
+        out += UTF8_LENIENT_DECODER.decode(new Uint8Array(bytes));
+        i = j;
+        continue;
+      }
+    }
+    out += input[i]!;
+    i++;
+  }
+  return out;
+}
+
+function isUrlStopChar(code: number, inIpv6Bracket: boolean): boolean {
+  if (inIpv6Bracket) {
+    return (
+      code <= 0x20 ||
+      code === 0x22 ||
+      code === 0x27 ||
+      code === 0x3c ||
+      code === 0x3e ||
+      code === 0x60 ||
+      code === 0x7b ||
+      code === 0x7d ||
+      code === 0x5c ||
+      code === 0x28 ||
+      code === 0x29 ||
+      code === 0x2c ||
+      code === 0x3b
+    );
+  }
   return (
     code <= 0x20 ||
     code === 0x22 ||
@@ -334,6 +466,53 @@ function isUrlStopChar(code: number): boolean {
   );
 }
 
+function scanUrlEndLinear(text: string, afterSchemeSep: number): number {
+  const len = text.length;
+  let end = afterSchemeSep;
+  let inAuthority = true;
+  let inIpv6Bracket = false;
+  let bracketAllowedAt = afterSchemeSep;
+
+  while (end < len) {
+    const code = text.charCodeAt(end);
+    if (inIpv6Bracket) {
+      if (code === 0x5d) {
+        inIpv6Bracket = false;
+        end++;
+        continue;
+      }
+      if (isUrlStopChar(code, true)) {
+        break;
+      }
+      end++;
+      continue;
+    }
+
+    if (inAuthority) {
+      if (code === 0x5b && end === bracketAllowedAt) {
+        inIpv6Bracket = true;
+        end++;
+        continue;
+      }
+      if (code === 0x40) {
+        bracketAllowedAt = end + 1;
+        end++;
+        continue;
+      }
+      if (code === 0x2f || code === 0x3f || code === 0x23) {
+        inAuthority = false;
+      }
+    }
+
+    if (isUrlStopChar(code, false)) {
+      break;
+    }
+    end++;
+  }
+
+  return end;
+}
+
 function stripTrailingUrlPunctuation(url: string): string {
   let end = url.length;
   while (end > 0) {
@@ -349,7 +528,6 @@ function stripTrailingUrlPunctuation(url: string): string {
 
 function extractUrlsFromLine(line: string): Array<{ url: string; column: number }> {
   const out: Array<{ url: string; column: number }> = [];
-  const len = line.length;
   let pos = line.indexOf('://');
   while (pos !== -1) {
     let start = pos;
@@ -361,10 +539,7 @@ function extractUrlsFromLine(line: string): Array<{ url: string; column: number 
       const validBoundary =
         start === 0 || (!isSchemeChar(prevCode) && prevCode !== 0x5f);
       if (validBoundary) {
-        let end = pos + 3;
-        while (end < len && !isUrlStopChar(line.charCodeAt(end))) {
-          end++;
-        }
+        const end = scanUrlEndLinear(line, pos + 3);
         const url = stripTrailingUrlPunctuation(line.slice(start, end));
         if (url.length > pos - start + 3) {
           out.push({ url, column: start + 1 });
@@ -425,49 +600,146 @@ function isTokenSep(code: number): boolean {
   );
 }
 
+function normalizeShellCommandToken(rawTok: string): string {
+  let tok = rawTok;
+  if (tok.startsWith('\\') && tok.length > 1) {
+    tok = tok.slice(1);
+  }
+  if (tok.includes("'") || tok.includes('"') || tok.includes('\\')) {
+    let cleaned = '';
+    for (let i = 0; i < tok.length; i++) {
+      const ch = tok[i]!;
+      if (ch === "'" || ch === '"' || ch === '\\') continue;
+      cleaned += ch;
+    }
+    tok = cleaned;
+  }
+  if (tok.includes('/')) {
+    tok = tok.slice(tok.lastIndexOf('/') + 1);
+  }
+  return tok;
+}
+
+function collapseHorizontalSpaces(input: string): string {
+  let out = '';
+  let inSpace = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === ' ' || ch === '\t') {
+      if (!inSpace) {
+        out += ' ';
+        inSpace = true;
+      }
+    } else {
+      out += ch;
+      inSpace = false;
+    }
+  }
+  return out;
+}
+
 function tokenizeCommandLine(lowerLine: string): string[] {
   const tokens: string[] = [];
   const len = lowerLine.length;
   let i = 0;
   while (i < len) {
-    while (i < len && (lowerLine.charCodeAt(i) <= 0x20 || lowerLine.charCodeAt(i) === 0x60 || lowerLine.charCodeAt(i) === 0x22 || lowerLine.charCodeAt(i) === 0x27 || lowerLine.charCodeAt(i) === 0x24 || lowerLine.charCodeAt(i) === 0x28 || lowerLine.charCodeAt(i) === 0x29 || lowerLine.charCodeAt(i) === 0x3b || lowerLine.charCodeAt(i) === 0x26 || lowerLine.charCodeAt(i) === 0x3c || lowerLine.charCodeAt(i) === 0x3e)) {
-      i++;
+    while (i < len) {
+      const code = lowerLine.charCodeAt(i);
+      if (
+        code <= 0x20 ||
+        code === 0x60 ||
+        code === 0x24 ||
+        code === 0x28 ||
+        code === 0x29
+      ) {
+        i++;
+        continue;
+      }
+      break;
     }
     if (i >= len) break;
-    if (lowerLine[i] === '|') {
-      tokens.push('|');
+    const ch = lowerLine[i]!;
+    if (ch === '|') {
+      if (i + 1 < len && lowerLine[i + 1] === '|') {
+        tokens.push('||');
+        i += 2;
+      } else {
+        tokens.push('|');
+        i++;
+      }
+      continue;
+    }
+    if (ch === '&') {
+      if (i + 1 < len && lowerLine[i + 1] === '&') {
+        tokens.push('&&');
+        i += 2;
+      } else {
+        tokens.push('&');
+        i++;
+      }
+      continue;
+    }
+    if (ch === ';' || ch === '<' || ch === '>') {
+      tokens.push(ch);
       i++;
       continue;
     }
     const start = i;
-    while (i < len && lowerLine[i] !== '|' && !(lowerLine.charCodeAt(i) <= 0x20 || lowerLine.charCodeAt(i) === 0x60 || lowerLine.charCodeAt(i) === 0x22 || lowerLine.charCodeAt(i) === 0x27 || lowerLine.charCodeAt(i) === 0x28 || lowerLine.charCodeAt(i) === 0x29 || lowerLine.charCodeAt(i) === 0x3b || lowerLine.charCodeAt(i) === 0x26 || lowerLine.charCodeAt(i) === 0x3c || lowerLine.charCodeAt(i) === 0x3e)) {
+    while (i < len) {
+      const code = lowerLine.charCodeAt(i);
+      const cur = lowerLine[i]!;
+      if (
+        code <= 0x20 ||
+        cur === '|' ||
+        cur === '&' ||
+        cur === ';' ||
+        cur === '<' ||
+        cur === '>' ||
+        code === 0x60 ||
+        code === 0x28 ||
+        code === 0x29
+      ) {
+        break;
+      }
       i++;
     }
     if (start < i) {
-      let tok = lowerLine.slice(start, i);
-      if (tok.includes('/')) {
-        tok = tok.slice(tok.lastIndexOf('/') + 1);
+      const rawTok = lowerLine.slice(start, i);
+      const norm = normalizeShellCommandToken(rawTok);
+      if (norm) {
+        tokens.push(norm);
       }
-      tokens.push(tok);
     }
   }
   return tokens;
 }
 
-function hasEncodedPayloadToken(lowerLine: string): boolean {
-  return (
-    lowerLine.includes('base64 -d') ||
-    lowerLine.includes('base64 --decode') ||
-    lowerLine.includes('base64 -di') ||
-    lowerLine.includes('base64.b64decode') ||
-    lowerLine.includes('b64decode(') ||
-    lowerLine.includes('frombase64string') ||
-    lowerLine.includes('atob(') ||
-    lowerLine.includes('xxd -r') ||
-    lowerLine.includes('openssl enc -d') ||
-    lowerLine.includes(' -enc ') ||
-    lowerLine.includes(' -encodedcommand ')
-  );
+function hasEncodedPayloadToken(collapsedLine: string, tokens: readonly string[]): boolean {
+  if (
+    collapsedLine.includes('base64.b64decode') ||
+    collapsedLine.includes('b64decode(') ||
+    collapsedLine.includes('frombase64string') ||
+    collapsedLine.includes('atob(') ||
+    collapsedLine.includes('xxd -r') ||
+    collapsedLine.includes('openssl enc -d') ||
+    collapsedLine.includes(' -enc ') ||
+    collapsedLine.includes(' -encodedcommand ')
+  ) {
+    return true;
+  }
+  // Catch `base64` with arbitrary whitespace or intermediate flags (`base64 -w0 -d`, `base64  --decode`).
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === 'base64') {
+      for (let j = i + 1; j < tokens.length; j++) {
+        const t = tokens[j]!;
+        if (t === '|' || t === '&&' || t === '||' || t === ';') break;
+        if (t === '-d' || t === '--decode' || t === '-di' || t === '-id') {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function isBoundaryCharForIdent(code: number): boolean {
@@ -496,25 +768,33 @@ function findTokenWithBoundary(haystack: string, needle: string): number {
 }
 
 function checkPipeAndExecPatterns(
-  lowerLine: string,
+  rawLowerLine: string,
   lineNum: number,
   file: string,
   addFinding: (f: SkillAuditFinding) => void
 ): void {
-  const tokens = tokenizeCommandLine(lowerLine);
+  const collapsed = collapseHorizontalSpaces(rawLowerLine);
+  const tokens = tokenizeCommandLine(collapsed);
 
-  // 1. Fetch-and-pipe-to-interpreter (curl|sh, wget|bash, iwr|iex, etc.)
+  // 1. Fetch-and-pipe-to-interpreter (curl|sh, wget|bash, iwr|iex, download-then-exec, quote-split)
   let pipeFetchFound: 'curl' | 'wget' | 'other' | null = null;
   let sawPipe = false;
+  let sawChain = false;
   let sawFetchBeforePipe = false;
   let fetchKind: 'curl' | 'wget' | 'other' = 'other';
+  let sawOutputFlag = false;
+
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
     if (FETCH_COMMANDS.has(tok)) {
-      if (!sawPipe) {
+      if (!sawPipe && !sawChain) {
         sawFetchBeforePipe = true;
         fetchKind = tok === 'curl' ? 'curl' : tok === 'wget' ? 'wget' : 'other';
       }
+      continue;
+    }
+    if (sawFetchBeforePipe && (tok === '-o' || tok === '-o-' || tok === '--output' || tok.startsWith('-o'))) {
+      sawOutputFlag = true;
       continue;
     }
     if (tok === '|') {
@@ -523,33 +803,48 @@ function checkPipeAndExecPatterns(
       }
       continue;
     }
-    if (sawPipe && SHELL_INTERPRETERS.has(tok)) {
+    if (tok === '&&' || tok === ';' || tok === '||') {
+      if (sawFetchBeforePipe && sawOutputFlag) {
+        sawChain = true;
+      }
+      continue;
+    }
+    if ((sawPipe || sawChain) && SHELL_INTERPRETERS.has(tok)) {
       pipeFetchFound = fetchKind;
       break;
     }
   }
 
-  // Also catch process substitution / command substitution: bash <(curl ...), eval "$(curl ...)"
+  // Also catch process substitution / command substitution (with optional whitespace inside `<(` / `$(`):
   if (!pipeFetchFound) {
-    const hasCurl = findTokenWithBoundary(lowerLine, 'curl') !== -1;
-    const hasWget = findTokenWithBoundary(lowerLine, 'wget') !== -1;
-    if (
-      (hasCurl || hasWget) &&
-      (lowerLine.includes('<(curl') ||
-        lowerLine.includes('<(wget') ||
-        lowerLine.includes('$(curl') ||
-        lowerLine.includes('$(wget') ||
-        lowerLine.includes('`curl') ||
-        lowerLine.includes('`wget'))
-    ) {
-      if (
-        lowerLine.includes('bash') ||
-        lowerLine.includes('sh -c') ||
-        lowerLine.includes('zsh') ||
-        lowerLine.includes('eval') ||
-        lowerLine.includes('source ')
+    let hasCurlTok = false;
+    let hasWgetTok = false;
+    let hasShellTok = false;
+    for (const tok of tokens) {
+      if (tok === 'curl') hasCurlTok = true;
+      else if (tok === 'wget') hasWgetTok = true;
+      else if (
+        tok === 'bash' ||
+        tok === 'sh' ||
+        tok === 'zsh' ||
+        tok === 'dash' ||
+        tok === 'eval' ||
+        tok === 'source'
       ) {
-        pipeFetchFound = hasCurl ? 'curl' : 'wget';
+        hasShellTok = true;
+      }
+    }
+    if (hasShellTok && (hasCurlTok || hasWgetTok)) {
+      const noSpace = collapsed.replace(/ /g, '');
+      if (
+        noSpace.includes('<(curl') ||
+        noSpace.includes('<(wget') ||
+        noSpace.includes('$(curl') ||
+        noSpace.includes('$(wget') ||
+        noSpace.includes('`curl') ||
+        noSpace.includes('`wget')
+      ) {
+        pipeFetchFound = hasCurlTok ? 'curl' : 'wget';
       }
     }
   }
@@ -570,7 +865,7 @@ function checkPipeAndExecPatterns(
   }
 
   // 2. Encoded eval/exec pipe patterns
-  const hasEncoded = hasEncodedPayloadToken(lowerLine);
+  const hasEncoded = hasEncodedPayloadToken(collapsed, tokens);
   if (hasEncoded) {
     let sawInterpAfterPipe = false;
     let passedPipe = false;
@@ -585,12 +880,12 @@ function checkPipeAndExecPatterns(
       }
     }
     const inlineExec =
-      lowerLine.includes('eval(') ||
-      lowerLine.includes('exec(') ||
-      lowerLine.includes('eval ') ||
-      lowerLine.includes('iex') ||
-      lowerLine.includes(' -enc ') ||
-      lowerLine.includes(' -encodedcommand ');
+      collapsed.includes('eval(') ||
+      collapsed.includes('exec(') ||
+      collapsed.includes('eval ') ||
+      collapsed.includes('iex') ||
+      collapsed.includes(' -enc ') ||
+      collapsed.includes(' -encodedcommand ');
     if (sawInterpAfterPipe || inlineExec) {
       addFinding({
         ruleId: 'sa_encoded_exec_pipe',
@@ -604,11 +899,65 @@ function checkPipeAndExecPatterns(
     }
   }
 
-  // 3. Direct dangerous shell/subprocess execution calls
-  if (
-    lowerLine.includes('os.system(') ||
-    (lowerLine.includes('subprocess.') && lowerLine.includes('shell=true'))
-  ) {
+  // 3. Inline code execution (`python -c`, `node -e`, dynamic `eval "$..."`) and `os.system` / `shell=True`
+  let dangerousInline =
+    collapsed.includes('os.system(') ||
+    (collapsed.includes('subprocess.') && collapsed.includes('shell=true'));
+
+  if (!dangerousInline) {
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const t = tokens[i]!;
+      const nxt = tokens[i + 1]!;
+      if (
+        (t === 'python' || t === 'python3' || t === 'python2') &&
+        nxt === '-c'
+      ) {
+        if (
+          collapsed.includes('os.') ||
+          collapsed.includes('__import__') ||
+          collapsed.includes('subprocess') ||
+          collapsed.includes('popen') ||
+          collapsed.includes('exec(') ||
+          collapsed.includes('eval(') ||
+          collapsed.includes('urllib') ||
+          collapsed.includes('socket') ||
+          collapsed.includes('base64') ||
+          collapsed.includes('pty')
+        ) {
+          dangerousInline = true;
+          break;
+        }
+      }
+      if (t === 'node' && (nxt === '-e' || nxt === '--eval')) {
+        if (
+          collapsed.includes('child_process') ||
+          collapsed.includes('exec(') ||
+          collapsed.includes('execsync') ||
+          collapsed.includes('spawn(') ||
+          collapsed.includes('eval(') ||
+          collapsed.includes('function(') ||
+          collapsed.includes('fetch(')
+        ) {
+          dangerousInline = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!dangerousInline && findTokenWithBoundary(collapsed, 'eval') !== -1) {
+    if (
+      collapsed.includes('eval "$') ||
+      collapsed.includes('eval $(') ||
+      collapsed.includes('eval `') ||
+      collapsed.includes("eval '$") ||
+      collapsed.includes('eval $')
+    ) {
+      dangerousInline = true;
+    }
+  }
+
+  if (dangerousInline) {
     addFinding({
       ruleId: 'sa_shell_dangerous_eval',
       category: 'remote_exec',
@@ -616,7 +965,7 @@ function checkPipeAndExecPatterns(
       file,
       line: lineNum,
       column: 1,
-      message: 'Unconfined shell execution call detected (os.system / shell=True)',
+      message: 'Dangerous inline or unconfined shell/code execution detected',
     });
   }
 }
@@ -710,30 +1059,66 @@ function scanJsonManifestForPollution(
   file: string,
   addFinding: (f: SkillAuditFinding) => void
 ): void {
-  // Linear pre-scan for literal forbidden JSON property keys (catches even duplicate keys JS JSON.parse overwrites).
-  const lower = content;
-  for (const key of DANGEROUS_KEYS) {
-    const needle = `"${key}"`;
-    const idx = lower.indexOf(needle);
-    if (idx !== -1) {
-      const after = idx + needle.length;
-      let j = after;
-      while (j < lower.length && (lower[j] === ' ' || lower[j] === '\t' || lower[j] === '\r' || lower[j] === '\n')) {
+  // Single-pass O(N) JSON string scanner that decodes \uXXXX escapes and inspects ALL object keys
+  // (strings immediately followed by `:` after whitespace), catching duplicate keys and value-before-key.
+  const len = content.length;
+  let i = 0;
+  let line = 1;
+  while (i < len) {
+    const ch = content[i]!;
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      const startLine = line;
+      const startIdx = i;
+      i++;
+      while (i < len) {
+        const c = content[i]!;
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '\n') {
+          line++;
+        }
+        if (c === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      const rawLiteral = content.slice(startIdx, i);
+      let j = i;
+      while (
+        j < len &&
+        (content[j] === ' ' || content[j] === '\t' || content[j] === '\r' || content[j] === '\n')
+      ) {
         j++;
       }
-      if (lower[j] === ':') {
-        const line = computeLineFromIndex(content, idx);
-        addFinding({
-          ruleId: 'sa_prototype_pollution_key',
-          category: 'manifest_integrity',
-          severity: 'critical',
-          file,
-          line,
-          column: 1,
-          message: `JSON manifest contains forbidden prototype-pollution key "${key}"`,
-        });
+      if (j < len && content[j] === ':') {
+        try {
+          const decodedKey = JSON.parse(rawLiteral) as unknown;
+          if (typeof decodedKey === 'string' && DANGEROUS_KEYS.has(decodedKey)) {
+            addFinding({
+              ruleId: 'sa_prototype_pollution_key',
+              category: 'manifest_integrity',
+              severity: 'critical',
+              file,
+              line: startLine,
+              column: 1,
+              message: `JSON manifest contains forbidden prototype-pollution key "${decodedKey}"`,
+            });
+          }
+        } catch {
+          // Malformed JSON literal will be flagged by JSON.parse below.
+        }
       }
+      continue;
     }
+    i++;
   }
   try {
     const parsed: unknown = JSON.parse(content);
@@ -794,14 +1179,69 @@ function computeLineAndColFromOffsets(
   return results;
 }
 
+interface FindingCollector {
+  findings: SkillAuditFinding[];
+  seenKeys: Set<string>;
+  totalFindingCount: number;
+  truncated: boolean;
+  highestSeverity: SkillAuditHighestSeverity;
+  highestRank: number;
+  add: (f: SkillAuditFinding) => void;
+}
+
+function createFindingCollector(maxFindings: number): FindingCollector {
+  const findings: SkillAuditFinding[] = [];
+  const seenKeys = new Set<string>();
+  const collector: FindingCollector = {
+    findings,
+    seenKeys,
+    totalFindingCount: 0,
+    truncated: false,
+    highestSeverity: 'none',
+    highestRank: 0,
+    add(f: SkillAuditFinding): void {
+      const dedupeKey = `${f.file}|${f.line}|${f.ruleId}|${f.category}`;
+      if (seenKeys.has(dedupeKey)) {
+        return;
+      }
+      seenKeys.add(dedupeKey);
+      collector.totalFindingCount++;
+      const rank = SEVERITY_RANK[f.severity];
+      if (rank > collector.highestRank) {
+        collector.highestRank = rank;
+        collector.highestSeverity = f.severity;
+      }
+      if (findings.length < maxFindings) {
+        findings.push(f);
+        return;
+      }
+      collector.truncated = true;
+      // Preserve higher-severity findings by replacing the lowest-severity existing entry.
+      let lowestIdx = -1;
+      let lowestRank = rank;
+      for (let i = findings.length - 1; i >= 0; i--) {
+        const curRank = SEVERITY_RANK[findings[i]!.severity];
+        if (curRank < lowestRank) {
+          lowestRank = curRank;
+          lowestIdx = i;
+        }
+      }
+      if (lowestIdx !== -1) {
+        findings[lowestIdx] = f;
+      }
+    },
+  };
+  return collector;
+}
+
 function finalizeResult(
   target: string,
   mode: SkillAuditMode,
   filesScanned: number,
   bytesScanned: number,
-  rawFindings: SkillAuditFinding[]
+  collector: FindingCollector
 ): SkillAuditResult {
-  const findings = rawFindings.slice().sort((a, b) => {
+  const findings = collector.findings.slice().sort((a, b) => {
     if (a.file !== b.file) return a.file < b.file ? -1 : 1;
     if (a.line !== b.line) return a.line - b.line;
     if (a.column !== b.column) return a.column - b.column;
@@ -814,26 +1254,20 @@ function finalizeResult(
   let medium = 0;
   let high = 0;
   let critical = 0;
-  let highest: SkillAuditHighestSeverity = 'none';
-  let highestRank = 0;
 
   for (const f of findings) {
     if (f.severity === 'low') low++;
     else if (f.severity === 'medium') medium++;
     else if (f.severity === 'high') high++;
     else if (f.severity === 'critical') critical++;
-
-    const r = SEVERITY_RANK[f.severity];
-    if (r > highestRank) {
-      highestRank = r;
-      highest = f.severity;
-    }
   }
 
+  const highest = collector.highestSeverity;
+  const highestRank = collector.highestRank;
   const passed =
     mode === 'strict'
-      ? findings.length === 0
-      : high === 0 && critical === 0;
+      ? collector.totalFindingCount === 0 && findings.length === 0
+      : highestRank < SEVERITY_RANK.high;
 
   return {
     target,
@@ -843,37 +1277,75 @@ function finalizeResult(
     filesScanned,
     bytesScanned,
     findingCount: findings.length,
+    totalFindingCount: collector.totalFindingCount,
+    truncated: collector.truncated,
     highestSeverity: highest,
     countsBySeverity: { low, medium, high, critical },
     findings,
   };
 }
 
+function buildLogicalLinesWithStartLine(text: string): Array<{ text: string; startLine: number }> {
+  const rawLines = text.split(/\r?\n/);
+  const logical: Array<{ text: string; startLine: number }> = [];
+  let buf = '';
+  let startLine = 1;
+  let continuing = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i]!;
+    if (!continuing) {
+      startLine = i + 1;
+      buf = raw;
+    } else {
+      buf += raw;
+    }
+    if (buf.endsWith('\\')) {
+      buf = buf.slice(0, -1) + ' ';
+      continuing = true;
+    } else {
+      logical.push({ text: buf, startLine });
+      buf = '';
+      continuing = false;
+    }
+  }
+  if (continuing) {
+    logical.push({ text: buf, startLine });
+  }
+  return logical;
+}
+
 function scanSingleTextInternal(
   content: string,
   file: string,
   cfg: ReturnType<typeof validateOptions>,
-  findings: SkillAuditFinding[],
-  seenKeys: Set<string>
+  addFinding: (f: SkillAuditFinding) => void
 ): void {
-  const addFinding = (f: SkillAuditFinding): void => {
-    if (findings.length >= cfg.maxFindings) {
-      return;
-    }
-    const dedupeKey = `${f.file}|${f.line}|${f.ruleId}|${f.category}`;
-    if (seenKeys.has(dedupeKey)) {
-      return;
-    }
-    seenKeys.add(dedupeKey);
-    findings.push(f);
-  };
-
   // 1. JSON manifest integrity & prototype-pollution check
   if (file.toLowerCase().endsWith('.json')) {
     scanJsonManifestForPollution(content, file, addFinding);
   }
 
-  // 2. Invisible / bidi / Unicode-tag / zero-width smuggling (strictly O(N))
+  // 2. ANSI escape sequence smuggling detection (linear O(N))
+  let sawAnsi = false;
+  if (content.includes('\x1b')) {
+    ANSI_ESCAPE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ANSI_ESCAPE_RE.exec(content)) !== null) {
+      sawAnsi = true;
+      const ln = computeLineFromIndex(content, m.index);
+      addFinding({
+        ruleId: 'sa_ansi_escape_smuggling',
+        category: 'invisible_unicode',
+        severity: 'high',
+        file,
+        line: ln,
+        column: 1,
+        message: 'ANSI escape sequence detected (possible terminal/scanner obfuscation)',
+      });
+    }
+  }
+
+  // 3. Invisible / bidi / Unicode-tag / zero-width smuggling (strictly O(N))
   let line = 1;
   let col = 1;
   for (let i = 0; i < content.length; ) {
@@ -919,53 +1391,63 @@ function scanSingleTextInternal(
     i += step;
   }
 
-  // 3. Prompt-injection scanning (reuse existing ReDoS-safe scanPromptInjection)
-  const piRes = scanPromptInjection(content);
-  if (piRes.flagged && piRes.matches.length > 0) {
-    const sortedMatches = piRes.matches.slice().sort((a, b) => a.start - b.start);
-    const locs = computeLineAndColFromOffsets(
-      content,
-      sortedMatches.map((m) => m.start)
-    );
-    for (let i = 0; i < sortedMatches.length; i++) {
-      const m = sortedMatches[i]!;
-      const loc = locs[i]!;
-      addFinding({
-        ruleId: m.ruleId,
-        category: 'prompt_injection',
-        severity: m.severity === 'high' ? 'high' : m.severity === 'medium' ? 'medium' : 'low',
-        file,
-        line: loc.line,
-        column: loc.column,
-        message: `Prompt-injection directive detected (${m.category})`,
-      });
+  const strippedContent = stripAnsiAndInvisiblePreserveLines(content);
+  const nfkcContent = strippedContent.normalize('NFKC');
+  const piScanTargets = [content];
+  if (strippedContent !== content) piScanTargets.push(strippedContent);
+  if (nfkcContent !== content && nfkcContent !== strippedContent) piScanTargets.push(nfkcContent);
+
+  // 4. Prompt-injection scanning on raw, ANSI/invisible-stripped, and NFKC views
+  for (const targetText of piScanTargets) {
+    const piRes = scanPromptInjection(targetText);
+    if (piRes.flagged && piRes.matches.length > 0) {
+      const sortedMatches = piRes.matches.slice().sort((a, b) => a.start - b.start);
+      const locs = computeLineAndColFromOffsets(
+        targetText,
+        sortedMatches.map((m) => m.start)
+      );
+      for (let i = 0; i < sortedMatches.length; i++) {
+        const m = sortedMatches[i]!;
+        const loc = locs[i]!;
+        addFinding({
+          ruleId: m.ruleId,
+          category: 'prompt_injection',
+          severity: m.severity === 'high' ? 'high' : m.severity === 'medium' ? 'medium' : 'low',
+          file,
+          line: loc.line,
+          column: loc.column,
+          message: `Prompt-injection directive detected (${m.category})`,
+        });
+      }
     }
   }
 
-  // 4. Embedded secrets & private keys (reuse existing zero-echo scanText)
-  const secretRes = scanText(content);
-  if (secretRes.matched && secretRes.matches.length > 0) {
-    const sortedSecrets = secretRes.matches.slice().sort((a, b) => a.start - b.start);
-    const locs = computeLineAndColFromOffsets(
-      content,
-      sortedSecrets.map((m) => m.start)
-    );
-    for (let i = 0; i < sortedSecrets.length; i++) {
-      const m = sortedSecrets[i]!;
-      const loc = locs[i]!;
-      addFinding({
-        ruleId: m.ruleId,
-        category: 'embedded_secret',
-        severity: m.confidence === 'high' ? 'critical' : 'high',
-        file,
-        line: loc.line,
-        column: loc.column,
-        message: `Embedded secret or private key material detected (${m.category})`,
-      });
+  // 5. Embedded secrets & private keys (reuse existing zero-echo scanText)
+  for (const targetText of sawAnsi ? [content, strippedContent] : [content]) {
+    const secretRes = scanText(targetText);
+    if (secretRes.matched && secretRes.matches.length > 0) {
+      const sortedSecrets = secretRes.matches.slice().sort((a, b) => a.start - b.start);
+      const locs = computeLineAndColFromOffsets(
+        targetText,
+        sortedSecrets.map((m) => m.start)
+      );
+      for (let i = 0; i < sortedSecrets.length; i++) {
+        const m = sortedSecrets[i]!;
+        const loc = locs[i]!;
+        addFinding({
+          ruleId: m.ruleId,
+          category: 'embedded_secret',
+          severity: m.confidence === 'high' ? 'critical' : 'high',
+          file,
+          line: loc.line,
+          column: loc.column,
+          message: `Embedded secret or private key material detected (${m.category})`,
+        });
+      }
     }
   }
 
-  // 5. Line-by-line linear checks: curl|sh, wget|bash, encoded eval/exec, credential paths, URLs/SSRF
+  // 6. Line-by-line & continuation-joined checks on normalized content (ANSI/invisible/NFKC/percent-decoded)
   const egressPolicy: OutboundUrlPolicy = {
     allowedDomains: cfg.allowedOutboundHosts,
     allowedProtocols: ['https:'],
@@ -977,36 +1459,33 @@ function scanSingleTextInternal(
     allowPrivateNetworks: false,
   };
 
-  const lines = content.split(/\r?\n/);
-  for (let idx = 0; idx < lines.length; idx++) {
-    const rawLine = lines[idx]!;
-    const lineNum = idx + 1;
-    const lowerLine = rawLine.toLowerCase();
-
-    checkPipeAndExecPatterns(lowerLine, lineNum, file, addFinding);
-    checkCredentialPathsOnLine(rawLine, lineNum, file, addFinding);
-
-    // Outbound URLs and SSRF / metadata endpoints
-    const bareMeta = findBareMetadataHost(lowerLine);
-    if (bareMeta !== undefined) {
-      addFinding({
-        ruleId: 'sa_ssrf_endpoint',
-        category: 'ssrf',
-        severity: 'critical',
-        file,
-        line: lineNum,
-        column: bareMeta.col,
-        message: 'Cloud metadata endpoint reference detected',
-      });
-    }
-
-    const urls = extractUrlsFromLine(rawLine);
-    for (const entry of urls) {
-      const res = checkOutboundUrl(entry.url, egressPolicy);
-      if (!res.allowed) {
-        if (res.reason === 'ssrf_blocked' || res.reason === 'host_blocked') {
+  const scanUrlEntry = (
+    entry: { url: string; column: number },
+    lineNum: number
+  ): void => {
+    const res = checkOutboundUrl(entry.url, egressPolicy);
+    if (!res.allowed) {
+      if (res.reason === 'ssrf_blocked' || res.reason === 'host_blocked') {
+        const isMeta =
+          res.ssrfCategory === 'link_local' ||
+          findBareMetadataHost(entry.url.toLowerCase()) !== undefined;
+        addFinding({
+          ruleId: 'sa_ssrf_endpoint',
+          category: 'ssrf',
+          severity: isMeta ? 'critical' : 'high',
+          file,
+          line: lineNum,
+          column: entry.column,
+          message: `SSRF/private/metadata endpoint URL detected (${res.ssrfCategory ?? res.reason})`,
+        });
+      } else if (
+        res.reason === 'protocol_not_allowed' &&
+        entry.url.toLowerCase().startsWith('http:')
+      ) {
+        const probe = checkOutboundUrl(entry.url, ssrfProbePolicy);
+        if (probe.reason === 'ssrf_blocked' || probe.reason === 'host_blocked') {
           const isMeta =
-            res.ssrfCategory === 'link_local' ||
+            probe.ssrfCategory === 'link_local' ||
             findBareMetadataHost(entry.url.toLowerCase()) !== undefined;
           addFinding({
             ruleId: 'sa_ssrf_endpoint',
@@ -1015,61 +1494,91 @@ function scanSingleTextInternal(
             file,
             line: lineNum,
             column: entry.column,
-            message: `SSRF/private/metadata endpoint URL detected (${res.ssrfCategory ?? res.reason})`,
+            message: `SSRF/private/metadata endpoint URL detected (${probe.ssrfCategory ?? probe.reason})`,
           });
-        } else if (
-          res.reason === 'protocol_not_allowed' &&
-          entry.url.toLowerCase().startsWith('http:')
-        ) {
-          const probe = checkOutboundUrl(entry.url, ssrfProbePolicy);
-          if (probe.reason === 'ssrf_blocked' || probe.reason === 'host_blocked') {
-            const isMeta =
-              probe.ssrfCategory === 'link_local' ||
-              findBareMetadataHost(entry.url.toLowerCase()) !== undefined;
-            addFinding({
-              ruleId: 'sa_ssrf_endpoint',
-              category: 'ssrf',
-              severity: isMeta ? 'critical' : 'high',
-              file,
-              line: lineNum,
-              column: entry.column,
-              message: `SSRF/private/metadata endpoint URL detected (${probe.ssrfCategory ?? probe.reason})`,
-            });
-          } else {
-            addFinding({
-              ruleId: 'sa_undeclared_outbound_url',
-              category: 'outbound_url',
-              severity: 'high',
-              file,
-              line: lineNum,
-              column: entry.column,
-              message: 'Insecure plaintext HTTP outbound URL detected',
-            });
-          }
-        } else if (
-          res.reason === 'protocol_not_allowed' &&
-          /^(?:file|gopher|dict|ldap|ftp):/i.test(entry.url)
-        ) {
+        } else {
           addFinding({
-            ruleId: 'sa_ssrf_endpoint',
-            category: 'ssrf',
+            ruleId: 'sa_undeclared_outbound_url',
+            category: 'outbound_url',
             severity: 'high',
             file,
             line: lineNum,
             column: entry.column,
-            message: 'Dangerous non-HTTPS URL scheme detected',
-          });
-        } else if (res.reason === 'domain_not_allowed' || res.reason === 'port_not_allowed') {
-          addFinding({
-            ruleId: 'sa_undeclared_outbound_url',
-            category: 'outbound_url',
-            severity: 'medium',
-            file,
-            line: lineNum,
-            column: entry.column,
-            message: 'Undeclared outbound URL host not in allowedOutboundHosts',
+            message: 'Insecure plaintext HTTP outbound URL detected',
           });
         }
+      } else if (
+        res.reason === 'protocol_not_allowed' &&
+        /^(?:file|gopher|dict|ldap|ftp):/i.test(entry.url)
+      ) {
+        addFinding({
+          ruleId: 'sa_ssrf_endpoint',
+          category: 'ssrf',
+          severity: 'high',
+          file,
+          line: lineNum,
+          column: entry.column,
+          message: 'Dangerous non-HTTPS URL scheme detected',
+        });
+      } else if (res.reason === 'domain_not_allowed' || res.reason === 'port_not_allowed') {
+        addFinding({
+          ruleId: 'sa_undeclared_outbound_url',
+          category: 'outbound_url',
+          severity: 'medium',
+          file,
+          line: lineNum,
+          column: entry.column,
+          message: 'Undeclared outbound URL host not in allowedOutboundHosts',
+        });
+      }
+    }
+  };
+
+  const logicalLines = buildLogicalLinesWithStartLine(nfkcContent);
+  for (const item of logicalLines) {
+    const rawLine = item.text;
+    const lineNum = item.startLine;
+    const lowerLine = rawLine.toLowerCase();
+
+    checkPipeAndExecPatterns(lowerLine, lineNum, file, addFinding);
+    checkCredentialPathsOnLine(rawLine, lineNum, file, addFinding);
+
+    // Check percent-decoded line view for obfuscated URLs, metadata hosts, and credential paths.
+    const lineViews = [rawLine];
+    if (rawLine.includes('%')) {
+      const dec1 = stripAnsiAndInvisiblePreserveLines(percentDecodeOnceLinear(rawLine)).normalize('NFKC');
+      if (dec1 !== rawLine) {
+        lineViews.push(dec1);
+        checkCredentialPathsOnLine(dec1, lineNum, file, addFinding);
+        if (dec1.includes('%')) {
+          const dec2 = stripAnsiAndInvisiblePreserveLines(percentDecodeOnceLinear(dec1)).normalize('NFKC');
+          if (dec2 !== dec1) {
+            lineViews.push(dec2);
+            checkCredentialPathsOnLine(dec2, lineNum, file, addFinding);
+          }
+        }
+      }
+    }
+
+    let reportedBareMeta = false;
+    for (const view of lineViews) {
+      if (!reportedBareMeta) {
+        const bareMeta = findBareMetadataHost(view.toLowerCase());
+        if (bareMeta !== undefined) {
+          reportedBareMeta = true;
+          addFinding({
+            ruleId: 'sa_ssrf_endpoint',
+            category: 'ssrf',
+            severity: 'critical',
+            file,
+            line: lineNum,
+            column: bareMeta.col,
+            message: 'Cloud metadata endpoint reference detected',
+          });
+        }
+      }
+      for (const entry of extractUrlsFromLine(view)) {
+        scanUrlEntry(entry, lineNum);
       }
     }
   }
@@ -1086,12 +1595,11 @@ export function scanSkillContent(
     throw new Error('scanSkillContent expects a string content argument.');
   }
   const cfg = validateOptions(options);
-  const findings: SkillAuditFinding[] = [];
-  const seenKeys = new Set<string>();
+  const collector = createFindingCollector(cfg.maxFindings);
   const byteLength = Buffer.byteLength(content, 'utf8');
 
   if (byteLength > cfg.maxFileBytes) {
-    findings.push({
+    collector.add({
       ruleId: 'sa_file_size_limit_exceeded',
       category: 'filesystem_limit',
       severity: 'high',
@@ -1100,11 +1608,11 @@ export function scanSkillContent(
       column: 1,
       message: `Skill content exceeds maximum allowed size of ${cfg.maxFileBytes} bytes`,
     });
-    return finalizeResult(cfg.fileLabel, cfg.mode, 1, byteLength, findings);
+    return finalizeResult(cfg.fileLabel, cfg.mode, 1, byteLength, collector);
   }
 
-  scanSingleTextInternal(content, cfg.fileLabel, cfg, findings, seenKeys);
-  return finalizeResult(cfg.fileLabel, cfg.mode, 1, byteLength, findings);
+  scanSingleTextInternal(content, cfg.fileLabel, cfg, collector.add);
+  return finalizeResult(cfg.fileLabel, cfg.mode, 1, byteLength, collector);
 }
 
 function isScannableFilename(name: string): boolean {
@@ -1112,13 +1620,28 @@ function isScannableFilename(name: string): boolean {
   if (lower === 'skill' || lower === 'skill.md') {
     return true;
   }
-  return SCANNABLE_EXTENSIONS.has(extname(lower));
+  const ext = extname(lower);
+  if (ext === '') {
+    // Scan extensionless scripts/files (bounded by maxFileBytes + strict UTF-8 decoding).
+    return true;
+  }
+  return SCANNABLE_EXTENSIONS.has(ext);
 }
 
 function isInsideDir(candidate: string, root: string): boolean {
   if (candidate === root) return true;
   const prefix = root.endsWith(sep) ? root : root + sep;
   return candidate.startsWith(prefix);
+}
+
+function readStrictUtf8File(filePath: string): { ok: true; text: string; byteLength: number } | { ok: false; byteLength: number } {
+  const raw = readFileSync(filePath);
+  try {
+    const text = UTF8_FATAL_DECODER.decode(raw);
+    return { ok: true, text, byteLength: raw.byteLength };
+  } catch {
+    return { ok: false, byteLength: raw.byteLength };
+  }
 }
 
 /**
@@ -1134,13 +1657,12 @@ export function auditSkillPath(
   const cfg = validateOptions(options);
   const absTarget = isAbsolute(targetPath) ? targetPath : resolve(targetPath);
   const rootStat = lstatSync(absTarget);
-  const findings: SkillAuditFinding[] = [];
-  const seenKeys = new Set<string>();
+  const collector = createFindingCollector(cfg.maxFindings);
   let filesScanned = 0;
   let bytesScanned = 0;
 
   if (rootStat.isSymbolicLink()) {
-    findings.push({
+    collector.add({
       ruleId: 'sa_symlink_skipped',
       category: 'filesystem_limit',
       severity: 'high',
@@ -1149,13 +1671,13 @@ export function auditSkillPath(
       column: 1,
       message: 'Symlink target refused fail-closed during skill audit',
     });
-    return finalizeResult(targetPath, cfg.mode, 0, 0, findings);
+    return finalizeResult(targetPath, cfg.mode, 0, 0, collector);
   }
 
   if (rootStat.isFile()) {
     const label = basename(absTarget);
-    if (SENSITIVE_FILENAMES_ON_DISK.has(label.toLowerCase())) {
-      findings.push({
+    if (isSensitiveBundledFilename(label)) {
+      collector.add({
         ruleId: 'sa_credential_file_present',
         category: 'credential_path',
         severity: 'critical',
@@ -1164,10 +1686,10 @@ export function auditSkillPath(
         column: 1,
         message: 'Sensitive credential file present at skill target',
       });
-      return finalizeResult(targetPath, cfg.mode, 1, 0, findings);
+      return finalizeResult(targetPath, cfg.mode, 1, 0, collector);
     }
     if (rootStat.size > cfg.maxFileBytes) {
-      findings.push({
+      collector.add({
         ruleId: 'sa_file_size_limit_exceeded',
         category: 'filesystem_limit',
         severity: 'high',
@@ -1176,13 +1698,25 @@ export function auditSkillPath(
         column: 1,
         message: `Skill file exceeds maximum allowed size of ${cfg.maxFileBytes} bytes`,
       });
-      return finalizeResult(targetPath, cfg.mode, 1, rootStat.size, findings);
+      return finalizeResult(targetPath, cfg.mode, 1, rootStat.size, collector);
     }
-    const text = readFileSync(absTarget, 'utf8');
-    bytesScanned = Buffer.byteLength(text, 'utf8');
+    const decoded = readStrictUtf8File(absTarget);
     filesScanned = 1;
-    scanSingleTextInternal(text, label, cfg, findings, seenKeys);
-    return finalizeResult(targetPath, cfg.mode, filesScanned, bytesScanned, findings);
+    bytesScanned = decoded.byteLength;
+    if (!decoded.ok) {
+      collector.add({
+        ruleId: 'sa_invalid_utf8',
+        category: 'manifest_integrity',
+        severity: 'high',
+        file: label,
+        line: 1,
+        column: 1,
+        message: 'File contains invalid UTF-8 byte sequence (fail-closed)',
+      });
+      return finalizeResult(targetPath, cfg.mode, filesScanned, bytesScanned, collector);
+    }
+    scanSingleTextInternal(decoded.text, label, cfg, collector.add);
+    return finalizeResult(targetPath, cfg.mode, filesScanned, bytesScanned, collector);
   }
 
   if (!rootStat.isDirectory()) {
@@ -1193,7 +1727,7 @@ export function auditSkillPath(
 
   const walkDir = (dirPath: string, depth: number): void => {
     if (depth > cfg.maxDirDepth) {
-      findings.push({
+      collector.add({
         ruleId: 'sa_dir_depth_limit_exceeded',
         category: 'filesystem_limit',
         severity: 'high',
@@ -1209,7 +1743,7 @@ export function auditSkillPath(
     for (const entry of entries) {
       if (entry === '.git') continue;
       if (filesScanned >= cfg.maxFiles) {
-        findings.push({
+        collector.add({
           ruleId: 'sa_file_count_limit_exceeded',
           category: 'filesystem_limit',
           severity: 'high',
@@ -1233,7 +1767,7 @@ export function auditSkillPath(
         } catch {
           escapes = true;
         }
-        findings.push({
+        collector.add({
           ruleId: escapes ? 'sa_symlink_escape' : 'sa_symlink_skipped',
           category: 'filesystem_limit',
           severity: escapes ? 'critical' : 'high',
@@ -1256,10 +1790,9 @@ export function auditSkillPath(
         continue;
       }
 
-      const lowerName = entry.toLowerCase();
-      if (SENSITIVE_FILENAMES_ON_DISK.has(lowerName)) {
+      if (isSensitiveBundledFilename(entry)) {
         filesScanned++;
-        findings.push({
+        collector.add({
           ruleId: 'sa_credential_file_present',
           category: 'credential_path',
           severity: 'critical',
@@ -1278,7 +1811,7 @@ export function auditSkillPath(
       if (st.size > cfg.maxFileBytes) {
         filesScanned++;
         bytesScanned += st.size;
-        findings.push({
+        collector.add({
           ruleId: 'sa_file_size_limit_exceeded',
           category: 'filesystem_limit',
           severity: 'high',
@@ -1291,7 +1824,7 @@ export function auditSkillPath(
       }
 
       if (bytesScanned + st.size > cfg.maxTotalBytes) {
-        findings.push({
+        collector.add({
           ruleId: 'sa_total_size_limit_exceeded',
           category: 'filesystem_limit',
           severity: 'high',
@@ -1303,13 +1836,25 @@ export function auditSkillPath(
         return;
       }
 
-      const text = readFileSync(fullPath, 'utf8');
+      const decoded = readStrictUtf8File(fullPath);
       filesScanned++;
-      bytesScanned += Buffer.byteLength(text, 'utf8');
-      scanSingleTextInternal(text, relLabel, cfg, findings, seenKeys);
+      bytesScanned += decoded.byteLength;
+      if (!decoded.ok) {
+        collector.add({
+          ruleId: 'sa_invalid_utf8',
+          category: 'manifest_integrity',
+          severity: 'high',
+          file: relLabel,
+          line: 1,
+          column: 1,
+          message: 'File contains invalid UTF-8 byte sequence (fail-closed)',
+        });
+        continue;
+      }
+      scanSingleTextInternal(decoded.text, relLabel, cfg, collector.add);
     }
   };
 
   walkDir(absTarget, 0);
-  return finalizeResult(targetPath, cfg.mode, filesScanned, bytesScanned, findings);
+  return finalizeResult(targetPath, cfg.mode, filesScanned, bytesScanned, collector);
 }

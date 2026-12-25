@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
@@ -63,7 +64,11 @@ CapabilityDenyCode = Literal[
 ]
 
 DEFAULT_CAPABILITY_MAX_DEPTH = 64
+MAX_CAPABILITY_MAX_DEPTH = 128
+DEFAULT_CAPABILITY_MAX_NODES = 10_000
+MAX_CAPABILITY_MAX_NODES = 100_000
 DEFAULT_CAPABILITY_MAX_ARGS_BYTES = 1_048_576
+_UNSET: Any = object()
 
 EXTRA_CREDENTIAL_DENY_GLOBS: tuple[str, ...] = (
     "**/age.key",
@@ -388,6 +393,7 @@ class CapabilityContract:
     allowed_arg_keys_by_tool: Mapping[str, Sequence[str]] | None = None
     base_dir: str | None = None
     max_depth: int = DEFAULT_CAPABILITY_MAX_DEPTH
+    max_nodes: int = DEFAULT_CAPABILITY_MAX_NODES
     max_args_bytes: int = DEFAULT_CAPABILITY_MAX_ARGS_BYTES
     strict_plain_objects: bool = True
 
@@ -397,11 +403,11 @@ class ToolCallInvocation:
     """Proposed MCP tool invocation evaluated against a capability contract."""
 
     tool_name: str
-    args: Any = None
-    taint: Any = None
-    action_class: ToolActionClass | None = None
-    download: Any = None
-    timestamp: str | None = None
+    args: Any = _UNSET
+    taint: Any = _UNSET
+    action_class: Any = _UNSET
+    download: Any = _UNSET
+    timestamp: Any = _UNSET
 
 
 @dataclass(frozen=True)
@@ -513,7 +519,22 @@ def _is_scheme_char(code: int) -> bool:
     )
 
 
-def _is_url_stop_char(code: int) -> bool:
+def _is_url_stop_char(code: int, in_ipv6_bracket: bool) -> bool:
+    if in_ipv6_bracket:
+        return code <= 0x20 or code in (
+            0x22,
+            0x27,
+            0x3C,
+            0x3E,
+            0x60,
+            0x7B,
+            0x7D,
+            0x5C,
+            0x28,
+            0x29,
+            0x2C,
+            0x3B,
+        )
     return code <= 0x20 or code in (
         0x22,
         0x27,
@@ -531,6 +552,44 @@ def _is_url_stop_char(code: int) -> bool:
     )
 
 
+def _scan_url_end_linear(text: str, after_scheme_sep: int) -> int:
+    length = len(text)
+    end = after_scheme_sep
+    in_authority = True
+    in_ipv6_bracket = False
+    bracket_allowed_at = after_scheme_sep
+
+    while end < length:
+        code = ord(text[end])
+        if in_ipv6_bracket:
+            if code == 0x5D:  # ']'
+                in_ipv6_bracket = False
+                end += 1
+                continue
+            if _is_url_stop_char(code, True):
+                break
+            end += 1
+            continue
+
+        if in_authority:
+            if code == 0x5B and end == bracket_allowed_at:  # '['
+                in_ipv6_bracket = True
+                end += 1
+                continue
+            if code == 0x40:  # '@'
+                bracket_allowed_at = end + 1
+                end += 1
+                continue
+            if code in (0x2F, 0x3F, 0x23):  # '/', '?', '#'
+                in_authority = False
+
+        if _is_url_stop_char(code, False):
+            break
+        end += 1
+
+    return end
+
+
 def _strip_trailing_url_punct(url: str) -> str:
     end = len(url)
     while end > 0 and ord(url[end - 1]) in (0x2E, 0x21, 0x3F, 0x3A):
@@ -539,7 +598,7 @@ def _strip_trailing_url_punct(url: str) -> str:
 
 
 def _extract_urls_linear(text: str) -> list[str]:
-    """Strictly O(N) extractor for URLs embedded anywhere in text."""
+    """Strictly O(N) extractor for URLs embedded anywhere in text (including IPv6 literals)."""
     urls: list[str] = []
     seen: set[str] = set()
     length = len(text)
@@ -554,9 +613,7 @@ def _extract_urls_linear(text: str) -> list[str]:
                 not _is_scheme_char(prev_code) and prev_code != 0x5F
             )
             if valid_boundary:
-                end = pos + 3
-                while end < length and not _is_url_stop_char(ord(text[end])):
-                    end += 1
+                end = _scan_url_end_linear(text, pos + 3)
                 candidate = _strip_trailing_url_punct(text[start:end])
                 if len(candidate) > pos - start + 3 and candidate not in seen:
                     seen.add(candidate)
@@ -574,7 +631,7 @@ def _extract_urls_linear(text: str) -> list[str]:
         )
         if ok_prev and not lower.startswith("file://", fpos):
             end = fpos + 6
-            while end < length and not _is_url_stop_char(ord(text[end])):
+            while end < length and not _is_url_stop_char(ord(text[end]), False):
                 end += 1
             candidate = _strip_trailing_url_punct(text[fpos:end])
             if candidate not in seen:
@@ -585,6 +642,95 @@ def _extract_urls_linear(text: str) -> list[str]:
         fpos = lower.find("file:/", fpos + 6)
 
     return urls
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
+
+
+def _is_invisible_cp(cp: int) -> bool:
+    return (
+        cp in (0x00AD, 0x034F, 0x061C, 0x180E, 0xFEFF)
+        or 0x200B <= cp <= 0x200F
+        or 0x202A <= cp <= 0x202E
+        or 0x2060 <= cp <= 0x2064
+        or 0x2066 <= cp <= 0x2069
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0000 <= cp <= 0xE007F
+        or 0xE0100 <= cp <= 0xE01EF
+    )
+
+
+def _strip_ansi_and_invisible(raw: str) -> str:
+    no_ansi = _ANSI_ESCAPE_RE.sub("", raw) if "\x1b" in raw else raw
+    if not any(_is_invisible_cp(ord(ch)) for ch in no_ansi):
+        return no_ansi
+    return "".join(ch for ch in no_ansi if not _is_invisible_cp(ord(ch)))
+
+
+def _hex_val(code: int) -> int:
+    if 0x30 <= code <= 0x39:
+        return code - 0x30
+    if 0x41 <= code <= 0x46:
+        return code - 0x37
+    if 0x61 <= code <= 0x66:
+        return code - 0x57
+    return -1
+
+
+def _percent_decode_once_linear(raw: str) -> str:
+    if "%" not in raw:
+        return raw
+    length = len(raw)
+    out: list[str] = []
+    i = 0
+    while i < length:
+        if raw[i] == "%" and i + 2 < length:
+            h1 = _hex_val(ord(raw[i + 1]))
+            h2 = _hex_val(ord(raw[i + 2]))
+            if h1 != -1 and h2 != -1:
+                buf = bytearray()
+                j = i
+                while j + 2 < length and raw[j] == "%":
+                    a = _hex_val(ord(raw[j + 1]))
+                    b = _hex_val(ord(raw[j + 2]))
+                    if a == -1 or b == -1:
+                        break
+                    buf.append((a << 4) | b)
+                    j += 3
+                out.append(buf.decode("utf-8", errors="replace"))
+                i = j
+                continue
+        out.append(raw[i])
+        i += 1
+    return "".join(out)
+
+
+def _build_normalized_scan_views(raw: str) -> list[str]:
+    views: list[str] = [raw]
+    seen: set[str] = {raw}
+
+    def _push(v: str) -> None:
+        if v and v not in seen:
+            seen.add(v)
+            views.append(v)
+
+    stripped = _strip_ansi_and_invisible(raw)
+    nfkc = unicodedata.normalize("NFKC", stripped)
+    _push(stripped)
+    _push(nfkc)
+
+    decoded = nfkc
+    for _ in range(2):
+        if "%" not in decoded:
+            break
+        nxt = _percent_decode_once_linear(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        _push(unicodedata.normalize("NFKC", _strip_ansi_and_invisible(decoded)))
+    return views
 
 
 def _has_bare_metadata_host(text: str) -> str | None:
@@ -744,12 +890,35 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _is_leap_year(year: int) -> bool:
+    return (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+
+
+def _days_in_month(year: int, month: int) -> int:
+    if month == 2:
+        return 29 if _is_leap_year(year) else 28
+    if month in (4, 6, 9, 11):
+        return 30
+    return 31
+
+
+def _is_valid_iso_timestamp(raw: str) -> bool:
+    if not _ISO_8601_TIMESTAMP_RE.match(raw):
+        return False
+    year = int(raw[0:4])
+    month = int(raw[5:7])
+    day = int(raw[8:10])
+    if month < 1 or month > 12:
+        return False
+    return 1 <= day <= _days_in_month(year, month)
+
+
 def _resolve_timestamp(raw: Any) -> str | None:
-    if raw is None:
+    if raw is _UNSET:
         return _now_iso()
     if isinstance(raw, str):
         trimmed = raw.strip()
-        if _ISO_8601_TIMESTAMP_RE.match(trimmed):
+        if _is_valid_iso_timestamp(trimmed):
             return trimmed
     return None
 
@@ -770,10 +939,21 @@ def _validate_value_shape(
     value: Any,
     strict_plain_objects: bool,
     max_depth: int,
+    max_nodes: int,
     depth: int,
+    state: list[int],
     ancestors: set[int],
     field_path: str,
 ) -> CapabilityViolation | None:
+    state[0] += 1
+    if state[0] > max_nodes:
+        return CapabilityViolation(
+            code="CAP_DEPTH_LIMIT_EXCEEDED",
+            category="tool",
+            rule_id="cap_node_limit_exceeded",
+            field_path=field_path,
+            message=f"Total visited node count exceeds maximum limit of {max_nodes}",
+        )
     if depth > max_depth:
         return CapabilityViolation(
             code="CAP_DEPTH_LIMIT_EXCEEDED",
@@ -811,7 +991,9 @@ def _validate_value_shape(
                     item,
                     strict_plain_objects,
                     max_depth,
+                    max_nodes,
                     depth + 1,
+                    state,
                     ancestors,
                     f"{field_path}[{idx}]",
                 )
@@ -821,13 +1003,21 @@ def _validate_value_shape(
             ancestors.discard(obj_id)
         return None
     if isinstance(value, dict):
-        if strict_plain_objects and not _is_plain_dict(value):
+        if not _is_plain_dict(value):
+            if strict_plain_objects:
+                return CapabilityViolation(
+                    code="CAP_PROTOTYPE_POLLUTION_DENIED",
+                    category="tool",
+                    rule_id="cap_non_plain_object_denied",
+                    field_path=field_path,
+                    message="Non-plain object instance is rejected fail-closed",
+                )
             return CapabilityViolation(
-                code="CAP_PROTOTYPE_POLLUTION_DENIED",
+                code="CAP_INVOCATION_INVALID",
                 category="tool",
-                rule_id="cap_non_plain_object_denied",
+                rule_id="cap_unsupported_value_type",
                 field_path=field_path,
-                message="Non-plain object instance is rejected fail-closed",
+                message=f'Unsupported value type "{type(value).__name__}" is not permitted',
             )
         obj_id = id(value)
         if obj_id in ancestors:
@@ -863,7 +1053,9 @@ def _validate_value_shape(
                     item,
                     strict_plain_objects,
                     max_depth,
+                    max_nodes,
                     depth + 1,
+                    state,
                     ancestors,
                     next_path,
                 )
@@ -950,6 +1142,7 @@ def _contract_to_raw_dict(raw: Any) -> dict[str, Any] | None:
             "allowTaintedPrivileged": raw.allow_tainted_privileged,
             "allowDownloads": raw.allow_downloads,
             "maxDepth": raw.max_depth,
+            "maxNodes": raw.max_nodes,
             "maxArgsBytes": raw.max_args_bytes,
             "strictPlainObjects": raw.strict_plain_objects,
         }
@@ -1041,7 +1234,7 @@ def _validate_contract(
         "allowedReadPaths",
         "allowedWritePaths",
     ):
-        if field_name in cfg and cfg[field_name] is not None:
+        if field_name in cfg:
             if not _is_non_empty_str_sequence(cfg[field_name]):
                 return (
                     None,
@@ -1054,7 +1247,7 @@ def _validate_contract(
                     ),
                 )
 
-    if "allowedActionClasses" in cfg and cfg["allowedActionClasses"] is not None:
+    if "allowedActionClasses" in cfg:
         ac_list = cfg["allowedActionClasses"]
         if not _is_str_sequence(ac_list) or not all(
             c in _VALID_ACTION_CLASSES for c in ac_list
@@ -1070,7 +1263,7 @@ def _validate_contract(
                 ),
             )
 
-    if "allowedOutboundPorts" in cfg and cfg["allowedOutboundPorts"] is not None:
+    if "allowedOutboundPorts" in cfg:
         ports = cfg["allowedOutboundPorts"]
         if not isinstance(ports, (list, tuple)) or not all(
             _is_strict_int(p) and 1 <= p <= 65535 for p in ports
@@ -1094,7 +1287,7 @@ def _validate_contract(
         "allowDownloads",
         "strictPlainObjects",
     ):
-        if bool_field in cfg and cfg[bool_field] is not None:
+        if bool_field in cfg:
             if type(cfg[bool_field]) is not bool:
                 return (
                     None,
@@ -1107,7 +1300,7 @@ def _validate_contract(
                     ),
                 )
 
-    if "baseDir" in cfg and cfg["baseDir"] is not None:
+    if "baseDir" in cfg:
         if not isinstance(cfg["baseDir"], str) or len(cfg["baseDir"].strip()) == 0:
             return (
                 None,
@@ -1120,8 +1313,8 @@ def _validate_contract(
                 ),
             )
 
-    if "maxDepth" in cfg and cfg["maxDepth"] is not None:
-        if not _is_positive_int(cfg["maxDepth"]):
+    if "maxDepth" in cfg:
+        if not _is_positive_int(cfg["maxDepth"]) or cfg["maxDepth"] > MAX_CAPABILITY_MAX_DEPTH:
             return (
                 None,
                 None,
@@ -1129,11 +1322,30 @@ def _validate_contract(
                     code="CAP_CONTRACT_INVALID",
                     category="tool",
                     rule_id="cap_contract_invalid_max_depth",
-                    message="contract.maxDepth must be a positive integer",
+                    message=(
+                        "contract.maxDepth must be an integer between "
+                        f"1 and {MAX_CAPABILITY_MAX_DEPTH}"
+                    ),
                 ),
             )
 
-    if "maxArgsBytes" in cfg and cfg["maxArgsBytes"] is not None:
+    if "maxNodes" in cfg:
+        if not _is_positive_int(cfg["maxNodes"]) or cfg["maxNodes"] > MAX_CAPABILITY_MAX_NODES:
+            return (
+                None,
+                None,
+                CapabilityViolation(
+                    code="CAP_CONTRACT_INVALID",
+                    category="tool",
+                    rule_id="cap_contract_invalid_max_nodes",
+                    message=(
+                        "contract.maxNodes must be an integer between "
+                        f"1 and {MAX_CAPABILITY_MAX_NODES}"
+                    ),
+                ),
+            )
+
+    if "maxArgsBytes" in cfg:
         if not _is_positive_int(cfg["maxArgsBytes"]):
             return (
                 None,
@@ -1146,7 +1358,94 @@ def _validate_contract(
                 ),
             )
 
-    if "allowedArgKeysByTool" in cfg and cfg["allowedArgKeysByTool"] is not None:
+    if "downloadPolicy" in cfg:
+        dp_raw = cfg["downloadPolicy"]
+        valid_verdicts = ("allow", "quarantine", "block")
+        if isinstance(dp_raw, DownloadPolicyOptions):
+            dp_dict: dict[str, Any] = {
+                "maxBytes": dp_raw.max_bytes,
+                "allowedContentTypes": list(dp_raw.allowed_content_types),
+                "allowedExtensions": list(dp_raw.allowed_extensions),
+                "archiveAction": dp_raw.archive_action,
+                "oleAction": dp_raw.ole_action,
+            }
+        elif _is_plain_dict(dp_raw):
+            bad_dl_key = _has_dangerous_key(dp_raw)
+            if bad_dl_key is not None:
+                return (
+                    None,
+                    None,
+                    CapabilityViolation(
+                        code="CAP_PROTOTYPE_POLLUTION_DENIED",
+                        category="download",
+                        rule_id=f"cap_prototype_pollution_key:{bad_dl_key}",
+                        message=f'contract.downloadPolicy contains forbidden key "{bad_dl_key}"',
+                    ),
+                )
+            dp_dict = dp_raw
+        else:
+            return (
+                None,
+                None,
+                CapabilityViolation(
+                    code="CAP_CONTRACT_INVALID",
+                    category="download",
+                    rule_id="cap_contract_invalid_download_policy",
+                    message="contract.downloadPolicy must be a plain object",
+                ),
+            )
+        for mb_key in ("maxBytes", "max_bytes"):
+            if mb_key in dp_dict:
+                mb = dp_dict[mb_key]
+                if (
+                    isinstance(mb, bool)
+                    or not isinstance(mb, (int, float))
+                    or not math.isfinite(mb)
+                    or mb < 0
+                ):
+                    return (
+                        None,
+                        None,
+                        CapabilityViolation(
+                            code="CAP_CONTRACT_INVALID",
+                            category="download",
+                            rule_id="cap_contract_invalid_download_policy",
+                            message="contract.downloadPolicy.maxBytes must be a finite non-negative number",
+                        ),
+                    )
+        for seq_key in (
+            "allowedContentTypes",
+            "allowed_content_types",
+            "allowedExtensions",
+            "allowed_extensions",
+        ):
+            if seq_key in dp_dict and not _is_non_empty_str_sequence(dp_dict[seq_key]):
+                return (
+                    None,
+                    None,
+                    CapabilityViolation(
+                        code="CAP_CONTRACT_INVALID",
+                        category="download",
+                        rule_id="cap_contract_invalid_download_policy",
+                        message=f"contract.downloadPolicy.{seq_key} must be an array of non-empty strings",
+                    ),
+                )
+        for act_key in ("archiveAction", "archive_action", "oleAction", "ole_action"):
+            if act_key in dp_dict:
+                av = dp_dict[act_key]
+                if not isinstance(av, str) or av not in valid_verdicts:
+                    return (
+                        None,
+                        None,
+                        CapabilityViolation(
+                            code="CAP_CONTRACT_INVALID",
+                            category="download",
+                            rule_id="cap_contract_invalid_download_policy",
+                            message=f"contract.downloadPolicy.{act_key} must be allow, quarantine, or block",
+                        ),
+                    )
+
+    if "allowedArgKeysByTool" in cfg:
         arg_map = cfg["allowedArgKeysByTool"]
         if not _is_plain_dict(arg_map):
             return (
@@ -1213,15 +1512,15 @@ def _resolve_allowed_arg_keys_for_tool(
 def _invocation_to_raw_dict(raw: Any) -> dict[str, Any] | None:
     if isinstance(raw, ToolCallInvocation):
         out: dict[str, Any] = {"toolName": raw.tool_name}
-        if raw.args is not None:
+        if raw.args is not _UNSET:
             out["args"] = raw.args
-        if raw.taint is not None:
+        if raw.taint is not _UNSET:
             out["taint"] = raw.taint
-        if raw.action_class is not None:
+        if raw.action_class is not _UNSET:
             out["actionClass"] = raw.action_class
-        if raw.download is not None:
+        if raw.download is not _UNSET:
             out["download"] = raw.download
-        if raw.timestamp is not None:
+        if raw.timestamp is not _UNSET:
             out["timestamp"] = raw.timestamp
         return out
     if _is_plain_dict(raw):
@@ -1247,7 +1546,7 @@ def evaluate_tool_call(
         if inv_preview is not None:
             if isinstance(inv_preview.get("toolName"), str):
                 raw_tool = inv_preview["toolName"]
-            parsed_ts = _resolve_timestamp(inv_preview.get("timestamp"))
+            parsed_ts = _resolve_timestamp(inv_preview.get("timestamp", _UNSET))
             if parsed_ts is not None:
                 raw_ts = parsed_ts
         return _make_decision(
@@ -1261,19 +1560,10 @@ def evaluate_tool_call(
             timestamp=raw_ts,
         )
 
-    strict_plain_objects = bool(
-        True if cfg.get("strictPlainObjects") is None else cfg.get("strictPlainObjects")
-    )
-    max_depth = int(
-        DEFAULT_CAPABILITY_MAX_DEPTH
-        if cfg.get("maxDepth") is None
-        else cfg["maxDepth"]
-    )
-    max_args_bytes = int(
-        DEFAULT_CAPABILITY_MAX_ARGS_BYTES
-        if cfg.get("maxArgsBytes") is None
-        else cfg["maxArgsBytes"]
-    )
+    strict_plain_objects = bool(cfg.get("strictPlainObjects", True))
+    max_depth = int(cfg.get("maxDepth", DEFAULT_CAPABILITY_MAX_DEPTH))
+    max_nodes = int(cfg.get("maxNodes", DEFAULT_CAPABILITY_MAX_NODES))
+    max_args_bytes = int(cfg.get("maxArgsBytes", DEFAULT_CAPABILITY_MAX_ARGS_BYTES))
     allow_secret_access = bool(cfg.get("allowSecretAccess", False))
     allow_tainted_outbound = bool(cfg.get("allowTaintedOutbound", False))
     allow_tainted_privileged = bool(cfg.get("allowTaintedPrivileged", False))
@@ -1324,7 +1614,7 @@ def evaluate_tool_call(
             timestamp=fallback_ts,
         )
 
-    timestamp = _resolve_timestamp(inv.get("timestamp"))
+    timestamp = _resolve_timestamp(inv.get("timestamp", _UNSET))
     if timestamp is None:
         return _make_decision(
             allowed=False,
@@ -1372,8 +1662,8 @@ def evaluate_tool_call(
             timestamp=timestamp,
         )
 
-    raw_action = inv.get("actionClass")
-    if raw_action is not None:
+    raw_action = inv.get("actionClass", _UNSET)
+    if raw_action is not _UNSET:
         if not isinstance(raw_action, str) or raw_action not in _VALID_ACTION_CLASSES:
             return _make_decision(
                 allowed=False,
@@ -1440,11 +1730,12 @@ def evaluate_tool_call(
 
     # 2. Args shape, prototype pollution, depth, size, and allowedArgKeys
     checked_categories.append("args")
-    args = inv.get("args")
+    has_args = "args" in inv
+    args = inv.get("args", _UNSET)
     safe_args: dict[str, Any] | None = None
-    if args is not None:
+    if has_args:
         shape_err = _validate_value_shape(
-            args, strict_plain_objects, max_depth, 0, set(), "args"
+            args, strict_plain_objects, max_depth, max_nodes, 0, [0], set(), "args"
         )
         if shape_err is not None:
             violations.append(shape_err)
@@ -1501,8 +1792,8 @@ def evaluate_tool_call(
     # 3. Verify explicit taint metadata & scan args for nested taint / untrusted envelopes
     checked_categories.append("taint")
     tainted = False
-    raw_taint = inv.get("taint")
-    if raw_taint is not None:
+    if "taint" in inv:
+        raw_taint = inv["taint"]
         if not isinstance(raw_taint, Mapping) or (
             hasattr(raw_taint, "taint") and hasattr(raw_taint, "payload")
         ):
@@ -1653,178 +1944,221 @@ def evaluate_tool_call(
     )
     base_dir = cfg.get("baseDir")
 
+    def _enforce_path_candidate(
+        candidate: str, field_path: str, is_file_uri: bool
+    ) -> None:
+        path_res = check_path(
+            candidate,
+            allow_roots=active_allow_roots if active_allow_roots else None,
+            deny_globs=list(EXTRA_CREDENTIAL_DENY_GLOBS),
+            use_default_deny_globs=True,
+            base_dir=base_dir,
+        )
+        if not path_res.allowed:
+            if path_res.reason == "denied_glob":
+                if not allow_secret_access:
+                    violations.append(
+                        CapabilityViolation(
+                            code="CAP_SECRET_PATH_DENIED",
+                            category="secret",
+                            rule_id=f"cap_secret_path:{path_res.rule_id or 'denied_glob'}",
+                            field_path=field_path,
+                            message=(
+                                "Credential or sensitive file URI denied by default"
+                                if is_file_uri
+                                else "Credential or sensitive file path denied by default"
+                            ),
+                        )
+                    )
+                    return
+                # allowSecretAccess: true MUST still enforce allowRoots confinement!
+                if not active_allow_roots:
+                    violations.append(
+                        CapabilityViolation(
+                            code="CAP_PATH_NOT_ALLOWED",
+                            category="path",
+                            rule_id="cap_path_no_allowed_roots",
+                            field_path=field_path,
+                            message=(
+                                "File URI access denied: no allowed path roots declared"
+                                if is_file_uri
+                                else "Filesystem path access denied: no allowed path roots declared"
+                            ),
+                        )
+                    )
+                    return
+                root_check = check_path(
+                    candidate,
+                    allow_roots=active_allow_roots,
+                    deny_globs=[],
+                    use_default_deny_globs=False,
+                    base_dir=base_dir,
+                )
+                if not root_check.allowed:
+                    violations.append(
+                        CapabilityViolation(
+                            code=(
+                                "CAP_PATH_OUTSIDE_ROOTS"
+                                if root_check.reason == "outside_allow_roots"
+                                else "CAP_PATH_NOT_ALLOWED"
+                            ),
+                            category="path",
+                            rule_id=f"cap_path:{root_check.rule_id or root_check.reason or 'denied'}",
+                            field_path=field_path,
+                            message=(
+                                "File URI is outside permitted capability contract roots"
+                                if is_file_uri
+                                else "Filesystem path rejected by capability contract"
+                            ),
+                        )
+                    )
+                return
+            violations.append(
+                CapabilityViolation(
+                    code=(
+                        "CAP_PATH_OUTSIDE_ROOTS"
+                        if path_res.reason == "outside_allow_roots"
+                        else "CAP_PATH_NOT_ALLOWED"
+                    ),
+                    category="path",
+                    rule_id=f"cap_path:{path_res.rule_id or path_res.reason or 'denied'}",
+                    field_path=field_path,
+                    message=(
+                        "File URI is outside permitted capability contract roots"
+                        if is_file_uri
+                        else "Filesystem path rejected by capability contract"
+                    ),
+                )
+            )
+        elif not active_allow_roots:
+            violations.append(
+                CapabilityViolation(
+                    code="CAP_PATH_NOT_ALLOWED",
+                    category="path",
+                    rule_id="cap_path_no_allowed_roots",
+                    field_path=field_path,
+                    message=(
+                        "File URI access denied: no allowed path roots declared"
+                        if is_file_uri
+                        else "Filesystem path access denied: no allowed path roots declared"
+                    ),
+                )
+            )
+
     def _inspect_string(val: str, field_path: str, key_name: str) -> None:
         nonlocal saw_outbound_url
+        views = _build_normalized_scan_views(val)
 
         if not allow_secret_access:
-            secret_res = scan_text(val)
-            if secret_res.matched and secret_res.matches:
-                first = secret_res.matches[0]
-                violations.append(
-                    CapabilityViolation(
-                        code="CAP_SECRET_EXFIL_DENIED",
-                        category="secret",
-                        rule_id=f"cap_secret_exfil:{first.rule_id}",
-                        field_path=field_path,
-                        message="Secret or credential material detected in tool arguments",
-                    )
-                )
-
-        urls = _extract_urls_linear(val)
-        bare_meta = _has_bare_metadata_host(val)
-        if bare_meta is not None:
-            saw_outbound_url = True
-            if not allow_private_networks:
-                violations.append(
-                    CapabilityViolation(
-                        code="CAP_EGRESS_SSRF_BLOCKED",
-                        category="egress",
-                        rule_id="cap_egress_metadata_endpoint",
-                        field_path=field_path,
-                        message="Cloud metadata endpoint reference blocked by capability contract",
-                    )
-                )
-        trimmed = val.strip()
-        if (
-            not urls
-            and is_url_like_key(key_name)
-            and (
-                trimmed.lower().startswith("http:")
-                or trimmed.lower().startswith("https:")
-            )
-        ):
-            urls.append(trimmed)
-
-        for url_str in urls:
-            if url_str.lower().startswith("file:"):
-                path_res = check_path(
-                    url_str,
-                    allow_roots=active_allow_roots if active_allow_roots else None,
-                    deny_globs=list(EXTRA_CREDENTIAL_DENY_GLOBS),
-                    use_default_deny_globs=True,
-                    base_dir=base_dir,
-                )
-                if not path_res.allowed:
-                    if path_res.reason == "denied_glob" and not allow_secret_access:
-                        violations.append(
-                            CapabilityViolation(
-                                code="CAP_SECRET_PATH_DENIED",
-                                category="secret",
-                                rule_id=f"cap_secret_path:{path_res.rule_id or 'denied_glob'}",
-                                field_path=field_path,
-                                message="Credential or sensitive file URI denied by default",
-                            )
-                        )
-                    else:
-                        violations.append(
-                            CapabilityViolation(
-                                code=(
-                                    "CAP_PATH_OUTSIDE_ROOTS"
-                                    if path_res.reason == "outside_allow_roots"
-                                    else "CAP_PATH_NOT_ALLOWED"
-                                ),
-                                category="path",
-                                rule_id=f"cap_path:{path_res.rule_id or path_res.reason or 'denied'}",
-                                field_path=field_path,
-                                message="File URI is outside permitted capability contract roots",
-                            )
-                        )
-                elif not active_allow_roots:
+            for view in views:
+                secret_res = scan_text(view)
+                if secret_res.matched and secret_res.matches:
+                    first = secret_res.matches[0]
                     violations.append(
                         CapabilityViolation(
-                            code="CAP_PATH_NOT_ALLOWED",
-                            category="path",
-                            rule_id="cap_path_no_allowed_roots",
+                            code="CAP_SECRET_EXFIL_DENIED",
+                            category="secret",
+                            rule_id=f"cap_secret_exfil:{first.rule_id}",
                             field_path=field_path,
-                            message="File URI access denied: no allowed path roots declared",
+                            message="Secret or credential material detected in tool arguments",
                         )
                     )
-                continue
+                    break
 
-            saw_outbound_url = True
-            egress_res = check_outbound_url(url_str, egress_policy)
-            if not egress_res.allowed:
-                code, rule_id = _map_egress_deny_reason(egress_res.reason)
-                if egress_res.reason == "protocol_not_allowed" and url_str.lower().startswith("http:"):
-                    probe = check_outbound_url(url_str, ssrf_probe_policy)
-                    if probe.reason in ("ssrf_blocked", "host_blocked"):
-                        code, rule_id = _map_egress_deny_reason(probe.reason)
-                violations.append(
-                    CapabilityViolation(
-                        code=code,
-                        category="egress",
-                        rule_id=rule_id,
-                        field_path=field_path,
-                        message=f"Outbound URL rejected by capability contract ({egress_res.reason or 'blocked'})",
-                    )
+        checked_urls: set[str] = set()
+        reported_bare_meta = False
+        for view in views:
+            urls = _extract_urls_linear(view)
+            if not reported_bare_meta:
+                bare_meta = _has_bare_metadata_host(view)
+                if bare_meta is not None:
+                    saw_outbound_url = True
+                    reported_bare_meta = True
+                    if not allow_private_networks:
+                        violations.append(
+                            CapabilityViolation(
+                                code="CAP_EGRESS_SSRF_BLOCKED",
+                                category="egress",
+                                rule_id="cap_egress_metadata_endpoint",
+                                field_path=field_path,
+                                message="Cloud metadata endpoint reference blocked by capability contract",
+                            )
+                        )
+            trimmed_view = view.strip()
+            if (
+                not urls
+                and is_url_like_key(key_name)
+                and (
+                    trimmed_view.lower().startswith("http:")
+                    or trimmed_view.lower().startswith("https:")
                 )
-
-        if not allow_secret_access:
-            sensitive_hit = _detect_embedded_sensitive_path_token(val)
-            if sensitive_hit is not None:
-                violations.append(
-                    CapabilityViolation(
-                        code="CAP_SECRET_PATH_DENIED",
-                        category="secret",
-                        rule_id="cap_secret_path_detected",
-                        field_path=field_path,
-                        message="Reference to credential or sensitive file path denied by default",
-                    )
-                )
-
-        if not trimmed.lower().startswith("file:") and (
-            _is_path_like_key(key_name) or _looks_like_filesystem_path(val)
-        ):
-            is_http = trimmed.lower().startswith(("http://", "https://"))
-            if not is_http and (
-                _looks_like_filesystem_path(val) or _is_path_like_key(key_name)
             ):
-                path_res = check_path(
-                    val,
-                    allow_roots=active_allow_roots if active_allow_roots else None,
-                    deny_globs=list(EXTRA_CREDENTIAL_DENY_GLOBS),
-                    use_default_deny_globs=True,
-                    base_dir=base_dir,
-                )
-                if not path_res.allowed:
-                    if path_res.reason == "denied_glob":
-                        if not allow_secret_access:
-                            violations.append(
-                                CapabilityViolation(
-                                    code="CAP_SECRET_PATH_DENIED",
-                                    category="secret",
-                                    rule_id=f"cap_secret_path:{path_res.rule_id or 'denied_glob'}",
-                                    field_path=field_path,
-                                    message="Credential or sensitive file path denied by default",
-                                )
-                            )
-                    else:
-                        violations.append(
-                            CapabilityViolation(
-                                code=(
-                                    "CAP_PATH_OUTSIDE_ROOTS"
-                                    if path_res.reason == "outside_allow_roots"
-                                    else "CAP_PATH_NOT_ALLOWED"
-                                ),
-                                category="path",
-                                rule_id=f"cap_path:{path_res.rule_id or path_res.reason or 'denied'}",
-                                field_path=field_path,
-                                message="Filesystem path rejected by capability contract",
-                            )
-                        )
-                elif not active_allow_roots:
+                urls.append(trimmed_view)
+
+            for url_str in urls:
+                if url_str in checked_urls:
+                    continue
+                checked_urls.add(url_str)
+                if url_str.lower().startswith("file:"):
+                    _enforce_path_candidate(url_str, field_path, True)
+                    continue
+
+                saw_outbound_url = True
+                egress_res = check_outbound_url(url_str, egress_policy)
+                if not egress_res.allowed:
+                    code, rule_id = _map_egress_deny_reason(egress_res.reason)
+                    if (
+                        egress_res.reason == "protocol_not_allowed"
+                        and url_str.lower().startswith("http:")
+                    ):
+                        probe = check_outbound_url(url_str, ssrf_probe_policy)
+                        if probe.reason in ("ssrf_blocked", "host_blocked"):
+                            code, rule_id = _map_egress_deny_reason(probe.reason)
                     violations.append(
                         CapabilityViolation(
-                            code="CAP_PATH_NOT_ALLOWED",
-                            category="path",
-                            rule_id="cap_path_no_allowed_roots",
+                            code=code,
+                            category="egress",
+                            rule_id=rule_id,
                             field_path=field_path,
-                            message="Filesystem path access denied: no allowed path roots declared",
+                            message=(
+                                "Outbound URL rejected by capability contract "
+                                f"({egress_res.reason or 'blocked'})"
+                            ),
                         )
                     )
+
+        if not allow_secret_access:
+            for view in views:
+                sensitive_hit = _detect_embedded_sensitive_path_token(view)
+                if sensitive_hit is not None:
+                    violations.append(
+                        CapabilityViolation(
+                            code="CAP_SECRET_PATH_DENIED",
+                            category="secret",
+                            rule_id="cap_secret_path_detected",
+                            field_path=field_path,
+                            message="Reference to credential or sensitive file path denied by default",
+                        )
+                    )
+                    break
+
+        for vi, view in enumerate(views):
+            trimmed_view = view.strip()
+            lower_trimmed = trimmed_view.lower()
+            if lower_trimmed.startswith("file:"):
+                continue
+            if lower_trimmed.startswith(("http://", "https://")):
+                continue
+            if (vi == 0 and (_is_path_like_key(key_name) or _looks_like_filesystem_path(view))) or (
+                vi > 0 and _looks_like_filesystem_path(view)
+            ):
+                _enforce_path_candidate(view, field_path, False)
+
+    walk_state = [0]
 
     def _walk_args(node: Any, field_path: str, key_name: str, depth: int) -> None:
-        if depth > max_depth:
+        walk_state[0] += 1
+        if walk_state[0] > max_nodes or depth > max_depth:
             return
         if isinstance(node, str):
             _inspect_string(node, field_path, key_name)
@@ -1835,14 +2169,19 @@ def evaluate_tool_call(
             return
         if isinstance(node, dict):
             for k, v in node.items():
+                # Inspect dict key itself (zero-echo placeholder path).
+                _inspect_string(k, f"{field_path}.<key>", "")
                 _walk_args(v, f"{field_path}.{k}", k, depth + 1)
 
     if safe_args is not None:
         _walk_args(safe_args, "args", "", 0)
 
-    # 5. Tainted-payload gating
+    # 5. Tainted-payload gating (includes invocation.download)
+    has_download = "download" in inv
     if tainted:
-        if (action_class == "outbound" or saw_outbound_url) and not allow_tainted_outbound:
+        if (
+            action_class == "outbound" or saw_outbound_url or has_download
+        ) and not allow_tainted_outbound:
             violations.append(
                 CapabilityViolation(
                     code="CAP_TAINTED_OUTBOUND_DENIED",
@@ -1865,8 +2204,8 @@ def evaluate_tool_call(
             )
 
     # 6. Optional download inspection integration
-    raw_download = inv.get("download")
-    if raw_download is not None:
+    if has_download:
+        raw_download = inv["download"]
         checked_categories.append("download")
         if not allow_downloads:
             violations.append(

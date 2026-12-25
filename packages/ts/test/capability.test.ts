@@ -287,4 +287,82 @@ describe('capability contracts (edge cases, zero-echo, audit ledger, prototype p
     expect(d.allowed).toBe(false);
     expect(elapsedMs).toBeLessThan(1500);
   });
+
+  it('B5: fails closed on D=20/D=30 DAG in O(N) time and caps contract.maxDepth', () => {
+    let node: unknown = ['leaf'];
+    for (let i = 0; i < 25; i++) {
+      node = [node, node];
+    }
+    const t0 = Date.now();
+    const dagRes = evaluateToolCall(
+      { toolName: 'search_notes', args: { dag: node } },
+      { allowedTools: ['search_notes'] }
+    );
+    const elapsedMs = Date.now() - t0;
+    expect(dagRes.allowed).toBe(false);
+    expect(dagRes.code).toBe('CAP_DEPTH_LIMIT_EXCEEDED');
+    expect(elapsedMs).toBeLessThan(250);
+
+    const highDepth = evaluateToolCall(
+      { toolName: 'search_notes', args: { query: 'hi' } },
+      { allowedTools: ['search_notes'], maxDepth: 20_000 }
+    );
+    expect(highDepth.allowed).toBe(false);
+    expect(highDepth.code).toBe('CAP_CONTRACT_INVALID');
+  });
+
+  it('B11: inspects non-enumerable own properties in args', () => {
+    const args: Record<string, unknown> = {};
+    Object.defineProperty(args, 'url', {
+      value: 'http://169.254.169.254/latest/meta-data/',
+      enumerable: false,
+    });
+    const d = evaluateToolCall(
+      { toolName: 'search_notes', args },
+      { allowedTools: ['search_notes'], allowedOutboundHosts: ['api.example.com'] }
+    );
+    expect(d.allowed).toBe(false);
+    expect(d.code).toBe('CAP_EGRESS_SSRF_BLOCKED');
+  });
+
+  it('B2: allowSecretAccess=true still denies /etc/shadow when no allowedReadPaths are declared', () => {
+    const d = evaluateToolCall(
+      { toolName: 'read_file', args: { path: '/etc/shadow' } },
+      { allowedTools: ['read_file'], allowSecretAccess: true }
+    );
+    expect(d.allowed).toBe(false);
+    expect(d.code).toBe('CAP_PATH_NOT_ALLOWED');
+  });
+
+  it('B1: blocks IPv6 ULA/link-local/global undeclared URLs while allowing bracketed markdown links to declared hosts', () => {
+    const contract: CapabilityContract = {
+      allowedTools: ['search_notes'],
+      allowedOutboundHosts: ['api.example.com'],
+    };
+    for (const badUrl of [
+      'https://[fc00::1]/internal',
+      'https://[fe80::1]/internal',
+      'https://[2606:4700:4700::1111]/exfil',
+    ]) {
+      const d = evaluateToolCall({ toolName: 'search_notes', args: { text: badUrl } }, contract);
+      expect(d.allowed).toBe(false);
+    }
+    const mdOk = evaluateToolCall(
+      { toolName: 'search_notes', args: { text: '[docs](https://api.example.com/v1)' } },
+      contract
+    );
+    expect(mdOk.allowed).toBe(true);
+  });
+
+  it('M1: aligns strictPlainObjects=false nested non-plain object denial with Python', () => {
+    class Weird {
+      public url = 'http://169.254.169.254/latest/meta-data/';
+    }
+    const d = evaluateToolCall(
+      { toolName: 'search_notes', args: { w: new Weird() } },
+      { allowedTools: ['search_notes'], strictPlainObjects: false }
+    );
+    expect(d.allowed).toBe(false);
+    expect(d.code).toBe('CAP_INVOCATION_INVALID');
+  });
 });

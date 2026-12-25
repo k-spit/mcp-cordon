@@ -228,3 +228,78 @@ def test_large_100k_string_linear_time() -> None:
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     assert d.allowed is False
     assert elapsed_ms < 1500.0
+
+
+def test_b5_dag_node_cap_and_max_depth_upper_bound() -> None:
+    node: Any = ["leaf"]
+    for _ in range(25):
+        node = [node, node]
+    t0 = time.monotonic()
+    dag_res = evaluate_tool_call(
+        {"toolName": "search_notes", "args": {"dag": node}},
+        {"allowedTools": ["search_notes"]},
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert dag_res.allowed is False
+    assert dag_res.code == "CAP_DEPTH_LIMIT_EXCEEDED"
+    assert elapsed_ms < 250.0
+
+    high_depth = evaluate_tool_call(
+        {"toolName": "search_notes", "args": {"query": "hi"}},
+        {"allowedTools": ["search_notes"], "maxDepth": 20_000},
+    )
+    assert high_depth.allowed is False
+    assert high_depth.code == "CAP_CONTRACT_INVALID"
+
+
+def test_b2_allow_secret_access_without_roots_still_denies() -> None:
+    d = evaluate_tool_call(
+        {"toolName": "read_file", "args": {"path": "/etc/shadow"}},
+        {"allowedTools": ["read_file"], "allowSecretAccess": True},
+    )
+    assert d.allowed is False
+    assert d.code == "CAP_PATH_NOT_ALLOWED"
+
+
+def test_b1_ipv6_ssrf_and_markdown_link_control() -> None:
+    contract = {"allowedTools": ["search_notes"], "allowedOutboundHosts": ["api.example.com"]}
+    for bad_url in (
+        "https://[fc00::1]/internal",
+        "https://[fe80::1]/internal",
+        "https://[2606:4700:4700::1111]/exfil",
+    ):
+        d = evaluate_tool_call({"toolName": "search_notes", "args": {"text": bad_url}}, contract)
+        assert d.allowed is False
+
+    md_ok = evaluate_tool_call(
+        {"toolName": "search_notes", "args": {"text": "[docs](https://api.example.com/v1)"}},
+        contract,
+    )
+    assert md_ok.allowed is True
+
+
+def test_m1_strict_plain_objects_false_and_explicit_none_parity() -> None:
+    class Weird:
+        url = "http://169.254.169.254/latest/meta-data/"
+
+    d_weird = evaluate_tool_call(
+        {"toolName": "search_notes", "args": {"w": Weird()}},
+        {"allowedTools": ["search_notes"], "strictPlainObjects": False},
+    )
+    assert d_weird.allowed is False
+    assert d_weird.code == "CAP_INVOCATION_INVALID"
+
+    for inv_key in ("args", "taint", "actionClass", "download", "timestamp"):
+        d_inv = evaluate_tool_call(
+            {"toolName": "search_notes", inv_key: None},
+            {"allowedTools": ["search_notes"]},
+        )
+        assert d_inv.allowed is False, f"expected deny for invocation.{inv_key}=None"
+
+    for cfg_key in ("maxDepth", "allowSecretAccess", "allowedOutboundHosts"):
+        d_cfg = evaluate_tool_call(
+            {"toolName": "search_notes", "args": {"query": "ok"}},
+            {"allowedTools": ["search_notes"], cfg_key: None},
+        )
+        assert d_cfg.allowed is False, f"expected deny for contract.{cfg_key}=None"
+        assert d_cfg.code == "CAP_CONTRACT_INVALID"

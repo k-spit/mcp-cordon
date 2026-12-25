@@ -111,8 +111,10 @@ export interface CapabilityContract {
   allowedArgKeysByTool?: Record<string, readonly string[]>;
   /** Base directory for resolving relative filesystem paths. */
   baseDir?: string;
-  /** Maximum nesting depth when inspecting args/contract objects. Defaults to `64`. */
+  /** Maximum nesting depth when inspecting args/contract objects. Defaults to `64` (capped at `128`). */
   maxDepth?: number;
+  /** Maximum total object/array nodes visited during validation & inspection. Defaults to `10_000` (capped at `100_000`). */
+  maxNodes?: number;
   /** Maximum UTF-8 serialized byte length of args. Defaults to `1_048_576` (1 MiB). */
   maxArgsBytes?: number;
   /** Reject prototype-pollution keys and non-plain objects. Defaults to `true`. */
@@ -179,6 +181,9 @@ export class CapabilityDeniedError extends Error {
 }
 
 export const DEFAULT_CAPABILITY_MAX_DEPTH = 64;
+export const MAX_CAPABILITY_MAX_DEPTH = 128;
+export const DEFAULT_CAPABILITY_MAX_NODES = 10_000;
+export const MAX_CAPABILITY_MAX_NODES = 100_000;
 export const DEFAULT_CAPABILITY_MAX_ARGS_BYTES = 1_048_576;
 
 export const EXTRA_CREDENTIAL_DENY_GLOBS: readonly string[] = [
@@ -472,7 +477,24 @@ function isSchemeChar(code: number): boolean {
   );
 }
 
-function isUrlStopChar(code: number): boolean {
+function isUrlStopChar(code: number, inIpv6Bracket: boolean): boolean {
+  if (inIpv6Bracket) {
+    return (
+      code <= 0x20 ||
+      code === 0x22 || // "
+      code === 0x27 || // '
+      code === 0x3c || // <
+      code === 0x3e || // >
+      code === 0x60 || // `
+      code === 0x7b || // {
+      code === 0x7d || // }
+      code === 0x5c || // \
+      code === 0x28 || // (
+      code === 0x29 || // )
+      code === 0x2c || // ,
+      code === 0x3b // ;
+    );
+  }
   return (
     code <= 0x20 ||
     code === 0x22 || // "
@@ -491,6 +513,53 @@ function isUrlStopChar(code: number): boolean {
   );
 }
 
+function scanUrlEndLinear(text: string, afterSchemeSep: number): number {
+  const len = text.length;
+  let end = afterSchemeSep;
+  let inAuthority = true;
+  let inIpv6Bracket = false;
+  let bracketAllowedAt = afterSchemeSep;
+
+  while (end < len) {
+    const code = text.charCodeAt(end);
+    if (inIpv6Bracket) {
+      if (code === 0x5d /* ] */) {
+        inIpv6Bracket = false;
+        end++;
+        continue;
+      }
+      if (isUrlStopChar(code, true)) {
+        break;
+      }
+      end++;
+      continue;
+    }
+
+    if (inAuthority) {
+      if (code === 0x5b /* [ */ && end === bracketAllowedAt) {
+        inIpv6Bracket = true;
+        end++;
+        continue;
+      }
+      if (code === 0x40 /* @ */) {
+        bracketAllowedAt = end + 1;
+        end++;
+        continue;
+      }
+      if (code === 0x2f /* / */ || code === 0x3f /* ? */ || code === 0x23 /* # */) {
+        inAuthority = false;
+      }
+    }
+
+    if (isUrlStopChar(code, false)) {
+      break;
+    }
+    end++;
+  }
+
+  return end;
+}
+
 function stripTrailingUrlPunctuation(url: string): string {
   let end = url.length;
   while (end > 0) {
@@ -505,7 +574,7 @@ function stripTrailingUrlPunctuation(url: string): string {
 }
 
 /**
- * Strictly O(N) extractor for URLs (`scheme://...`) embedded anywhere in text.
+ * Strictly O(N) extractor for URLs (`scheme://...`), including bracketed IPv6 literals.
  */
 function extractUrlsLinear(text: string): string[] {
   const urls: string[] = [];
@@ -524,10 +593,7 @@ function extractUrlsLinear(text: string): string[] {
         start === 0 ||
         (!isSchemeChar(prevCode) && prevCode !== 0x5f /* _ */);
       if (validBoundary) {
-        let end = pos + 3;
-        while (end < len && !isUrlStopChar(text.charCodeAt(end))) {
-          end++;
-        }
+        const end = scanUrlEndLinear(text, pos + 3);
         const candidate = stripTrailingUrlPunctuation(text.slice(start, end));
         if (candidate.length > pos - start + 3 && !seen.has(candidate)) {
           seen.add(candidate);
@@ -550,7 +616,7 @@ function extractUrlsLinear(text: string): string[] {
       (!isSchemeChar(prev) && prev !== 0x5f && prev !== 0x2f);
     if (okPrev && !lower.startsWith('file://', fpos)) {
       let end = fpos + 6;
-      while (end < len && !isUrlStopChar(text.charCodeAt(end))) {
+      while (end < len && !isUrlStopChar(text.charCodeAt(end), false)) {
         end++;
       }
       const candidate = stripTrailingUrlPunctuation(text.slice(fpos, end));
@@ -565,6 +631,114 @@ function extractUrlsLinear(text: string): string[] {
   }
 
   return urls;
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const UTF8_LENIENT_DECODER = new TextDecoder('utf-8', { fatal: false });
+
+function isInvisibleOrSmuggledCodePoint(cp: number): boolean {
+  return (
+    cp === 0x00ad ||
+    cp === 0x034f ||
+    cp === 0x061c ||
+    cp === 0x180e ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x2064) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0000 && cp <= 0xe007f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  );
+}
+
+function stripAnsiAndInvisible(input: string): string {
+  const noAnsi = input.includes('\x1b') ? input.replace(ANSI_ESCAPE_RE, '') : input;
+  let changed = false;
+  for (let i = 0; i < noAnsi.length; ) {
+    const cp = noAnsi.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (isInvisibleOrSmuggledCodePoint(cp)) {
+      changed = true;
+      break;
+    }
+    i += step;
+  }
+  if (!changed) return noAnsi;
+  let out = '';
+  for (let i = 0; i < noAnsi.length; ) {
+    const cp = noAnsi.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (!isInvisibleOrSmuggledCodePoint(cp)) {
+      out += noAnsi.slice(i, i + step);
+    }
+    i += step;
+  }
+  return out;
+}
+
+function hexDigitVal(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x37;
+  if (code >= 0x61 && code <= 0x66) return code - 0x57;
+  return -1;
+}
+
+function percentDecodeOnceLinear(input: string): string {
+  if (!input.includes('%')) return input;
+  const len = input.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    if (input.charCodeAt(i) === 0x25 /* % */ && i + 2 < len) {
+      const h1 = hexDigitVal(input.charCodeAt(i + 1));
+      const h2 = hexDigitVal(input.charCodeAt(i + 2));
+      if (h1 !== -1 && h2 !== -1) {
+        const bytes: number[] = [];
+        let j = i;
+        while (j + 2 < len && input.charCodeAt(j) === 0x25) {
+          const a = hexDigitVal(input.charCodeAt(j + 1));
+          const b = hexDigitVal(input.charCodeAt(j + 2));
+          if (a === -1 || b === -1) break;
+          bytes.push((a << 4) | b);
+          j += 3;
+        }
+        out += UTF8_LENIENT_DECODER.decode(new Uint8Array(bytes));
+        i = j;
+        continue;
+      }
+    }
+    out += input[i]!;
+    i++;
+  }
+  return out;
+}
+
+function buildNormalizedScanViews(raw: string): string[] {
+  const views: string[] = [raw];
+  const seen = new Set<string>([raw]);
+  const push = (v: string): void => {
+    if (v && !seen.has(v)) {
+      seen.add(v);
+      views.push(v);
+    }
+  };
+  const stripped = stripAnsiAndInvisible(raw);
+  const nfkc = stripped.normalize('NFKC');
+  push(stripped);
+  push(nfkc);
+
+  let decoded = nfkc;
+  for (let pass = 0; pass < 2; pass++) {
+    if (!decoded.includes('%')) break;
+    const next = percentDecodeOnceLinear(decoded);
+    if (next === decoded) break;
+    decoded = next;
+    const decNorm = stripAnsiAndInvisible(decoded).normalize('NFKC');
+    push(decNorm);
+  }
+  return views;
 }
 
 function hasBareMetadataHost(text: string): string | undefined {
@@ -739,11 +913,30 @@ function inferToolActionClass(toolName: string): ToolActionClass {
   return 'other';
 }
 
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+function isValidIsoTimestamp(raw: string): boolean {
+  if (!ISO_8601_TIMESTAMP_RE.test(raw)) return false;
+  const year = Number(raw.slice(0, 4));
+  const month = Number(raw.slice(5, 7));
+  const day = Number(raw.slice(8, 10));
+  if (month < 1 || month > 12) return false;
+  return day >= 1 && day <= daysInMonth(year, month);
+}
+
 function resolveTimestamp(raw: unknown): { ok: true; value: string } | { ok: false } {
   if (raw === undefined) {
     return { ok: true, value: new Date().toISOString() };
   }
-  if (typeof raw === 'string' && ISO_8601_TIMESTAMP_RE.test(raw.trim())) {
+  if (typeof raw === 'string' && isValidIsoTimestamp(raw.trim())) {
     return { ok: true, value: raw.trim() };
   }
   return { ok: false };
@@ -764,10 +957,21 @@ function validateValueShape(
   value: unknown,
   strictPlainObjects: boolean,
   maxDepth: number,
+  maxNodes: number,
   depth: number,
+  state: { visited: number },
   ancestors: WeakSet<object>,
   fieldPath: string
 ): { code: CapabilityDenyCode; ruleId: string; fieldPath: string; message: string } | null {
+  state.visited++;
+  if (state.visited > maxNodes) {
+    return {
+      code: 'CAP_DEPTH_LIMIT_EXCEEDED',
+      ruleId: 'cap_node_limit_exceeded',
+      fieldPath,
+      message: `Total visited node count exceeds maximum limit of ${maxNodes}`,
+    };
+  }
   if (depth > maxDepth) {
     return {
       code: 'CAP_DEPTH_LIMIT_EXCEEDED',
@@ -812,12 +1016,20 @@ function validateValueShape(
         message: 'Circular reference detected in object graph',
       };
     }
-    if (strictPlainObjects && !Array.isArray(value) && !isPlainRecord(value)) {
+    if (!Array.isArray(value) && !isPlainRecord(value)) {
+      if (strictPlainObjects) {
+        return {
+          code: 'CAP_PROTOTYPE_POLLUTION_DENIED',
+          ruleId: 'cap_non_plain_object_denied',
+          fieldPath,
+          message: 'Non-plain object instance is rejected fail-closed',
+        };
+      }
       return {
-        code: 'CAP_PROTOTYPE_POLLUTION_DENIED',
-        ruleId: 'cap_non_plain_object_denied',
+        code: 'CAP_INVOCATION_INVALID',
+        ruleId: 'cap_unsupported_value_type',
         fieldPath,
-        message: 'Non-plain object instance is rejected fail-closed',
+        message: 'Unsupported non-plain object value is not permitted',
       };
     }
     if (Array.isArray(value)) {
@@ -827,7 +1039,9 @@ function validateValueShape(
           value[i],
           strictPlainObjects,
           maxDepth,
+          maxNodes,
           depth + 1,
+          state,
           ancestors,
           `${fieldPath}[${i}]`
         );
@@ -856,7 +1070,9 @@ function validateValueShape(
         rec[key],
         strictPlainObjects,
         maxDepth,
+        maxNodes,
         depth + 1,
+        state,
         ancestors,
         nextPath
       );
@@ -1079,16 +1295,118 @@ function validateContract(raw: unknown):
       },
     };
   }
-  if (raw.maxDepth !== undefined && !isPositiveSafeInt(raw.maxDepth)) {
+  if (
+    raw.maxDepth !== undefined &&
+    (!isPositiveSafeInt(raw.maxDepth) || raw.maxDepth > MAX_CAPABILITY_MAX_DEPTH)
+  ) {
     return {
       ok: false,
       violation: {
         code: 'CAP_CONTRACT_INVALID',
         category: 'tool',
         ruleId: 'cap_contract_invalid_max_depth',
-        message: 'contract.maxDepth must be a positive integer',
+        message: `contract.maxDepth must be an integer between 1 and ${MAX_CAPABILITY_MAX_DEPTH}`,
       },
     };
+  }
+  if (
+    raw.maxNodes !== undefined &&
+    (!isPositiveSafeInt(raw.maxNodes) || raw.maxNodes > MAX_CAPABILITY_MAX_NODES)
+  ) {
+    return {
+      ok: false,
+      violation: {
+        code: 'CAP_CONTRACT_INVALID',
+        category: 'tool',
+        ruleId: 'cap_contract_invalid_max_nodes',
+        message: `contract.maxNodes must be an integer between 1 and ${MAX_CAPABILITY_MAX_NODES}`,
+      },
+    };
+  }
+  if (raw.downloadPolicy !== undefined) {
+    if (!isPlainRecord(raw.downloadPolicy)) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_CONTRACT_INVALID',
+          category: 'download',
+          ruleId: 'cap_contract_invalid_download_policy',
+          message: 'contract.downloadPolicy must be a plain object',
+        },
+      };
+    }
+    const badDlKey = hasDangerousOwnKey(raw.downloadPolicy);
+    if (badDlKey) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_PROTOTYPE_POLLUTION_DENIED',
+          category: 'download',
+          ruleId: `cap_prototype_pollution_key:${badDlKey}`,
+          message: `contract.downloadPolicy contains forbidden key "${badDlKey}"`,
+        },
+      };
+    }
+    const dp = raw.downloadPolicy;
+    const validVerdicts = new Set(['allow', 'quarantine', 'block']);
+    if (
+      dp.maxBytes !== undefined &&
+      (typeof dp.maxBytes !== 'number' || !Number.isFinite(dp.maxBytes) || dp.maxBytes < 0)
+    ) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_CONTRACT_INVALID',
+          category: 'download',
+          ruleId: 'cap_contract_invalid_download_policy',
+          message: 'contract.downloadPolicy.maxBytes must be a finite non-negative number',
+        },
+      };
+    }
+    if (dp.allowedContentTypes !== undefined && !isNonEmptyStringArray(dp.allowedContentTypes)) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_CONTRACT_INVALID',
+          category: 'download',
+          ruleId: 'cap_contract_invalid_download_policy',
+          message: 'contract.downloadPolicy.allowedContentTypes must be an array of non-empty strings',
+        },
+      };
+    }
+    if (dp.allowedExtensions !== undefined && !isNonEmptyStringArray(dp.allowedExtensions)) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_CONTRACT_INVALID',
+          category: 'download',
+          ruleId: 'cap_contract_invalid_download_policy',
+          message: 'contract.downloadPolicy.allowedExtensions must be an array of non-empty strings',
+        },
+      };
+    }
+    if (dp.archiveAction !== undefined && (typeof dp.archiveAction !== 'string' || !validVerdicts.has(dp.archiveAction))) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_CONTRACT_INVALID',
+          category: 'download',
+          ruleId: 'cap_contract_invalid_download_policy',
+          message: 'contract.downloadPolicy.archiveAction must be allow, quarantine, or block',
+        },
+      };
+    }
+    if (dp.oleAction !== undefined && (typeof dp.oleAction !== 'string' || !validVerdicts.has(dp.oleAction))) {
+      return {
+        ok: false,
+        violation: {
+          code: 'CAP_CONTRACT_INVALID',
+          category: 'download',
+          ruleId: 'cap_contract_invalid_download_policy',
+          message: 'contract.downloadPolicy.oleAction must be allow, quarantine, or block',
+        },
+      };
+    }
   }
   if (raw.maxArgsBytes !== undefined && !isPositiveSafeInt(raw.maxArgsBytes)) {
     return {
@@ -1209,6 +1527,7 @@ export function evaluateToolCall(
   const contractId = contractCheck.contractId;
   const strictPlainObjects = cfg.strictPlainObjects ?? true;
   const maxDepth = cfg.maxDepth ?? DEFAULT_CAPABILITY_MAX_DEPTH;
+  const maxNodes = cfg.maxNodes ?? DEFAULT_CAPABILITY_MAX_NODES;
   const maxArgsBytes = cfg.maxArgsBytes ?? DEFAULT_CAPABILITY_MAX_ARGS_BYTES;
   const allowSecretAccess = cfg.allowSecretAccess ?? false;
   const allowTaintedOutbound = cfg.allowTaintedOutbound ?? false;
@@ -1376,7 +1695,9 @@ export function evaluateToolCall(
       args,
       strictPlainObjects,
       maxDepth,
+      maxNodes,
       0,
+      { visited: 0 },
       new WeakSet<object>(),
       'args'
     );
@@ -1512,168 +1833,207 @@ export function evaluateToolCall(
     ? cfg.allowedWritePaths
     : cfg.allowedReadPaths;
 
+  const enforcePathCandidate = (
+    candidate: string,
+    fieldPath: string,
+    isFileUri: boolean
+  ): void => {
+    const pathRes = checkPath(candidate, {
+      ...(activeAllowRoots && activeAllowRoots.length > 0
+        ? { allowRoots: [...activeAllowRoots] }
+        : {}),
+      denyGlobs: [...EXTRA_CREDENTIAL_DENY_GLOBS],
+      useDefaultDenyGlobs: true,
+      ...(cfg.baseDir ? { baseDir: cfg.baseDir } : {}),
+    });
+    if (!pathRes.allowed) {
+      if (pathRes.reason === 'denied_glob') {
+        if (!allowSecretAccess) {
+          violations.push({
+            code: 'CAP_SECRET_PATH_DENIED',
+            category: 'secret',
+            ruleId: `cap_secret_path:${pathRes.ruleId ?? 'denied_glob'}`,
+            fieldPath,
+            message: isFileUri
+              ? 'Credential or sensitive file URI denied by default'
+              : 'Credential or sensitive file path denied by default',
+          });
+          return;
+        }
+        // allowSecretAccess: true MUST still enforce allowRoots confinement!
+        if (!activeAllowRoots || activeAllowRoots.length === 0) {
+          violations.push({
+            code: 'CAP_PATH_NOT_ALLOWED',
+            category: 'path',
+            ruleId: 'cap_path_no_allowed_roots',
+            fieldPath,
+            message: isFileUri
+              ? 'File URI access denied: no allowed path roots declared'
+              : 'Filesystem path access denied: no allowed path roots declared',
+          });
+          return;
+        }
+        const rootCheck = checkPath(candidate, {
+          allowRoots: [...activeAllowRoots],
+          denyGlobs: [],
+          useDefaultDenyGlobs: false,
+          ...(cfg.baseDir ? { baseDir: cfg.baseDir } : {}),
+        });
+        if (!rootCheck.allowed) {
+          violations.push({
+            code:
+              rootCheck.reason === 'outside_allow_roots'
+                ? 'CAP_PATH_OUTSIDE_ROOTS'
+                : 'CAP_PATH_NOT_ALLOWED',
+            category: 'path',
+            ruleId: `cap_path:${rootCheck.ruleId ?? rootCheck.reason ?? 'denied'}`,
+            fieldPath,
+            message: isFileUri
+              ? 'File URI is outside permitted capability contract roots'
+              : 'Filesystem path rejected by capability contract',
+          });
+        }
+        return;
+      }
+      violations.push({
+        code:
+          pathRes.reason === 'outside_allow_roots'
+            ? 'CAP_PATH_OUTSIDE_ROOTS'
+            : 'CAP_PATH_NOT_ALLOWED',
+        category: 'path',
+        ruleId: `cap_path:${pathRes.ruleId ?? pathRes.reason ?? 'denied'}`,
+        fieldPath,
+        message: isFileUri
+          ? 'File URI is outside permitted capability contract roots'
+          : 'Filesystem path rejected by capability contract',
+      });
+    } else if (!activeAllowRoots || activeAllowRoots.length === 0) {
+      violations.push({
+        code: 'CAP_PATH_NOT_ALLOWED',
+        category: 'path',
+        ruleId: 'cap_path_no_allowed_roots',
+        fieldPath,
+        message: isFileUri
+          ? 'File URI access denied: no allowed path roots declared'
+          : 'Filesystem path access denied: no allowed path roots declared',
+      });
+    }
+  };
+
   const inspectStringValue = (val: string, fieldPath: string, keyName: string): void => {
-    // 4a. Secret-exfil scanning
-    if (!allowSecretAccess) {
-      const secretRes = scanText(val);
-      if (secretRes.matched && secretRes.matches.length > 0) {
-        const first = secretRes.matches[0]!;
-        violations.push({
-          code: 'CAP_SECRET_EXFIL_DENIED',
-          category: 'secret',
-          ruleId: `cap_secret_exfil:${first.ruleId}`,
-          fieldPath,
-          message: 'Secret or credential material detected in tool arguments',
-        });
-      }
-    }
+    const views = buildNormalizedScanViews(val);
 
-    // 4b. Outbound URL & SSRF / metadata checks (linear scan)
-    const urls = extractUrlsLinear(val);
-    const bareMeta = hasBareMetadataHost(val);
-    if (bareMeta !== undefined) {
-      sawOutboundUrl = true;
-      if (!allowPrivateNetworks) {
-        violations.push({
-          code: 'CAP_EGRESS_SSRF_BLOCKED',
-          category: 'egress',
-          ruleId: 'cap_egress_metadata_endpoint',
-          fieldPath,
-          message: 'Cloud metadata endpoint reference blocked by capability contract',
-        });
-      }
-    }
-    if (urls.length === 0 && isUrlLikeKey(keyName) && /^https?:/i.test(val.trim())) {
-      urls.push(val.trim());
-    }
-    for (const urlStr of urls) {
-      if (/^file:/i.test(urlStr)) {
-        // Handled via path confinement below rather than egress.
-        const pathRes = checkPath(urlStr, {
-          ...(activeAllowRoots && activeAllowRoots.length > 0
-            ? { allowRoots: [...activeAllowRoots] }
-            : {}),
-          denyGlobs: [...EXTRA_CREDENTIAL_DENY_GLOBS],
-          useDefaultDenyGlobs: true,
-          ...(cfg.baseDir ? { baseDir: cfg.baseDir } : {}),
-        });
-        if (!pathRes.allowed) {
-          if (pathRes.reason === 'denied_glob' && !allowSecretAccess) {
-            violations.push({
-              code: 'CAP_SECRET_PATH_DENIED',
-              category: 'secret',
-              ruleId: `cap_secret_path:${pathRes.ruleId ?? 'denied_glob'}`,
-              fieldPath,
-              message: 'Credential or sensitive file URI denied by default',
-            });
-          } else {
-            violations.push({
-              code:
-                pathRes.reason === 'outside_allow_roots'
-                  ? 'CAP_PATH_OUTSIDE_ROOTS'
-                  : 'CAP_PATH_NOT_ALLOWED',
-              category: 'path',
-              ruleId: `cap_path:${pathRes.ruleId ?? pathRes.reason ?? 'denied'}`,
-              fieldPath,
-              message: 'File URI is outside permitted capability contract roots',
-            });
-          }
-        } else if (!activeAllowRoots || activeAllowRoots.length === 0) {
+    // 4a. Secret-exfil scanning across raw & normalized views
+    if (!allowSecretAccess) {
+      for (const view of views) {
+        const secretRes = scanText(view);
+        if (secretRes.matched && secretRes.matches.length > 0) {
+          const first = secretRes.matches[0]!;
           violations.push({
-            code: 'CAP_PATH_NOT_ALLOWED',
-            category: 'path',
-            ruleId: 'cap_path_no_allowed_roots',
+            code: 'CAP_SECRET_EXFIL_DENIED',
+            category: 'secret',
+            ruleId: `cap_secret_exfil:${first.ruleId}`,
             fieldPath,
-            message: 'File URI access denied: no allowed path roots declared',
+            message: 'Secret or credential material detected in tool arguments',
           });
+          break;
         }
-        continue;
       }
+    }
 
-      sawOutboundUrl = true;
-      const egressRes = checkOutboundUrl(urlStr, egressPolicy);
-      if (!egressRes.allowed) {
-        let mapped = mapEgressDenyReason(egressRes.reason);
-        if (egressRes.reason === 'protocol_not_allowed' && /^http:/i.test(urlStr)) {
-          const probe = checkOutboundUrl(urlStr, ssrfProbePolicy);
-          if (probe.reason === 'ssrf_blocked' || probe.reason === 'host_blocked') {
-            mapped = mapEgressDenyReason(probe.reason);
+    // 4b. Outbound URL & SSRF / metadata checks across raw & normalized views
+    const checkedUrls = new Set<string>();
+    let reportedBareMeta = false;
+    for (let vi = 0; vi < views.length; vi++) {
+      const view = views[vi]!;
+      const urls = extractUrlsLinear(view);
+      if (!reportedBareMeta) {
+        const bareMeta = hasBareMetadataHost(view);
+        if (bareMeta !== undefined) {
+          sawOutboundUrl = true;
+          reportedBareMeta = true;
+          if (!allowPrivateNetworks) {
+            violations.push({
+              code: 'CAP_EGRESS_SSRF_BLOCKED',
+              category: 'egress',
+              ruleId: 'cap_egress_metadata_endpoint',
+              fieldPath,
+              message: 'Cloud metadata endpoint reference blocked by capability contract',
+            });
           }
         }
-        violations.push({
-          code: mapped.code,
-          category: 'egress',
-          ruleId: mapped.ruleId,
-          fieldPath,
-          message: `Outbound URL rejected by capability contract (${egressRes.reason ?? 'blocked'})`,
-        });
       }
-    }
-
-    // 4c. Sensitive path tokens anywhere in text
-    if (!allowSecretAccess) {
-      const sensitiveHit = detectEmbeddedSensitivePathToken(val);
-      if (sensitiveHit !== undefined) {
-        violations.push({
-          code: 'CAP_SECRET_PATH_DENIED',
-          category: 'secret',
-          ruleId: 'cap_secret_path_detected',
-          fieldPath,
-          message: 'Reference to credential or sensitive file path denied by default',
-        });
+      if (urls.length === 0 && isUrlLikeKey(keyName) && /^https?:/i.test(view.trim())) {
+        urls.push(view.trim());
       }
-    }
+      for (const urlStr of urls) {
+        if (checkedUrls.has(urlStr)) continue;
+        checkedUrls.add(urlStr);
+        if (/^file:/i.test(urlStr)) {
+          enforcePathCandidate(urlStr, fieldPath, true);
+          continue;
+        }
 
-    // 4d. Path confinement for path-like keys or filesystem-path-shaped strings
-    if (!/^file:/i.test(val.trim()) && (isPathLikeKey(keyName) || looksLikeFilesystemPath(val))) {
-      const isHttp = /^https?:\/\//i.test(val.trim());
-      if (!isHttp && (looksLikeFilesystemPath(val) || isPathLikeKey(keyName))) {
-        const pathRes = checkPath(val, {
-          ...(activeAllowRoots && activeAllowRoots.length > 0
-            ? { allowRoots: [...activeAllowRoots] }
-            : {}),
-          denyGlobs: [...EXTRA_CREDENTIAL_DENY_GLOBS],
-          useDefaultDenyGlobs: true,
-          ...(cfg.baseDir ? { baseDir: cfg.baseDir } : {}),
-        });
-        if (!pathRes.allowed) {
-          if (pathRes.reason === 'denied_glob') {
-            if (!allowSecretAccess) {
-              violations.push({
-                code: 'CAP_SECRET_PATH_DENIED',
-                category: 'secret',
-                ruleId: `cap_secret_path:${pathRes.ruleId ?? 'denied_glob'}`,
-                fieldPath,
-                message: 'Credential or sensitive file path denied by default',
-              });
+        sawOutboundUrl = true;
+        const egressRes = checkOutboundUrl(urlStr, egressPolicy);
+        if (!egressRes.allowed) {
+          let mapped = mapEgressDenyReason(egressRes.reason);
+          if (egressRes.reason === 'protocol_not_allowed' && /^http:/i.test(urlStr)) {
+            const probe = checkOutboundUrl(urlStr, ssrfProbePolicy);
+            if (probe.reason === 'ssrf_blocked' || probe.reason === 'host_blocked') {
+              mapped = mapEgressDenyReason(probe.reason);
             }
-          } else {
-            violations.push({
-              code:
-                pathRes.reason === 'outside_allow_roots'
-                  ? 'CAP_PATH_OUTSIDE_ROOTS'
-                  : 'CAP_PATH_NOT_ALLOWED',
-              category: 'path',
-              ruleId: `cap_path:${pathRes.ruleId ?? pathRes.reason ?? 'denied'}`,
-              fieldPath,
-              message: 'Filesystem path rejected by capability contract',
-            });
           }
-        } else if (!activeAllowRoots || activeAllowRoots.length === 0) {
           violations.push({
-            code: 'CAP_PATH_NOT_ALLOWED',
-            category: 'path',
-            ruleId: 'cap_path_no_allowed_roots',
+            code: mapped.code,
+            category: 'egress',
+            ruleId: mapped.ruleId,
             fieldPath,
-            message: 'Filesystem path access denied: no allowed path roots declared',
+            message: `Outbound URL rejected by capability contract (${egressRes.reason ?? 'blocked'})`,
           });
         }
+      }
+    }
+
+    // 4c. Sensitive path tokens anywhere in raw & normalized views
+    if (!allowSecretAccess) {
+      for (const view of views) {
+        const sensitiveHit = detectEmbeddedSensitivePathToken(view);
+        if (sensitiveHit !== undefined) {
+          violations.push({
+            code: 'CAP_SECRET_PATH_DENIED',
+            category: 'secret',
+            ruleId: 'cap_secret_path_detected',
+            fieldPath,
+            message: 'Reference to credential or sensitive file path denied by default',
+          });
+          break;
+        }
+      }
+    }
+
+    // 4d. Path confinement for path-like keys or filesystem-path-shaped strings (raw & normalized)
+    for (let vi = 0; vi < views.length; vi++) {
+      const view = views[vi]!;
+      const trimmedView = view.trim();
+      if (/^file:/i.test(trimmedView)) continue;
+      const isHttp = /^https?:\/\//i.test(trimmedView);
+      if (isHttp) continue;
+      if (
+        (vi === 0 && (isPathLikeKey(keyName) || looksLikeFilesystemPath(view))) ||
+        (vi > 0 && looksLikeFilesystemPath(view))
+      ) {
+        enforcePathCandidate(view, fieldPath, false);
       }
     }
   };
 
+  const walkState = { visited: 0 };
   const walkArgs = (node: unknown, fieldPath: string, keyName: string, depth: number): void => {
-    if (depth > maxDepth) return;
+    walkState.visited++;
+    if (walkState.visited > maxNodes || depth > maxDepth) {
+      return;
+    }
     if (typeof node === 'string') {
       inspectStringValue(node, fieldPath, keyName);
       return;
@@ -1685,7 +2045,9 @@ export function evaluateToolCall(
       return;
     }
     if (isPlainRecord(node)) {
-      for (const key of Object.keys(node)) {
+      for (const key of Object.getOwnPropertyNames(node)) {
+        // Inspect object key itself (zero-echo placeholder path).
+        inspectStringValue(key, `${fieldPath}.<key>`, '');
         walkArgs(node[key], `${fieldPath}.${key}`, key, depth + 1);
       }
     }
@@ -1695,9 +2057,10 @@ export function evaluateToolCall(
     walkArgs(safeArgs, 'args', '', 0);
   }
 
-  // 5. Tainted-payload gating for outbound and privileged/exec/write/secret actions
+  // 5. Tainted-payload gating for outbound (including download) and privileged/exec/write/secret actions
+  const hasDownload = invocation.download !== undefined;
   if (tainted) {
-    if ((actionClass === 'outbound' || sawOutboundUrl) && !allowTaintedOutbound) {
+    if ((actionClass === 'outbound' || sawOutboundUrl || hasDownload) && !allowTaintedOutbound) {
       violations.push({
         code: 'CAP_TAINTED_OUTBOUND_DENIED',
         category: 'egress',
