@@ -33,6 +33,11 @@ from .lanes import (
 )
 from .policy import ViolationDirection, create_blocked_jsonrpc_error
 from .secrets import SecretActionMode, SecretMatch, redact_text, scan_text
+from .skill_audit import (
+    SKILL_AUDIT_FAILED_EXIT_CODE,
+    SKILL_AUDIT_OK_EXIT_CODE,
+    audit_skill_path,
+)
 
 DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB
 _MAX_PENDING_MIXED_BATCHES = 1000
@@ -46,6 +51,7 @@ Usage:
   mcp-cordon check [options] [--] [file | -]
   mcp-cordon check-lane --sink <name> [options]
   mcp-cordon verify-audit [--hmac-key-env <ENV_VAR>] [--json] <ledger.jsonl>
+  mcp-cordon skill-audit <path> [--strict] [--json] [--allow-domain <domain>] [--max-bytes <n>] [--max-files <n>]
 
 Wrap options:
   --mode <redact|block|audit>     Secret handling mode (default: redact)
@@ -106,6 +112,13 @@ Verify-audit options:
   --hmac-key-env <ENV_VAR>        Verify HMAC-SHA256 record signatures using key from <ENV_VAR>
   --allow-empty                   Treat a 0-byte empty ledger file as intact (0 records)
   --json                          Emit machine-readable JSON verification report (exit 0 intact, exit 1 tampered/truncated/bad-HMAC, exit 2 usage/IO error)
+
+Skill-audit options:
+  --strict                        Fail on any finding (including low/medium warnings)
+  --allow-domain <domain>         Caller-approved outbound HTTPS domain/pattern (repeatable)
+  --max-bytes <n>                 Maximum bytes scanned per individual file
+  --max-files <n>                 Maximum number of files scanned in a directory
+  --json                          Emit JSON report (exit 0 pass, exit 1 findings, exit 2 error)
 
 General options:
   -h, --help                      Show this help message
@@ -1456,6 +1469,92 @@ def _run_verify_audit(argv: Sequence[str]) -> int:
     )
 
 
+def _run_skill_audit(argv: Sequence[str]) -> int:
+    strict = False
+    json_mode = False
+    target_path: str | None = None
+    max_file_bytes: int | None = None
+    max_files: int | None = None
+    allowed_outbound_hosts: list[str] = []
+
+    i = 0
+    while i < len(argv):
+        raw_arg = argv[i]
+        flag, inline_val = _split_long_flag(raw_arg)
+        if flag == "--strict":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            strict = True
+        elif flag == "--json":
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            json_mode = True
+        elif flag == "--allow-domain":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            allowed_outbound_hosts.append(val)
+        elif flag == "--max-bytes":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            max_file_bytes = _parse_strict_positive_int(val, "--max-bytes")
+        elif flag == "--max-files":
+            val, i = _consume_option_value(argv, i, flag, inline_val)
+            max_files = _parse_strict_positive_int(val, "--max-files")
+        elif flag in ("-h", "--help"):
+            if inline_val is not None:
+                raise ValueError(f"Option {flag} does not accept a value.")
+            _print_help()
+            return 0
+        else:
+            if raw_arg.startswith("-"):
+                raise ValueError(f"Unknown skill-audit option: {raw_arg}")
+            if target_path is not None:
+                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+            target_path = raw_arg
+        i += 1
+
+    if not target_path or not target_path.strip():
+        raise ValueError(
+            "Missing required <path>. Usage: mcp-cordon skill-audit <path> [--strict] [--json]"
+        )
+
+    opts: dict[str, Any] = {"mode": "strict" if strict else "warn"}
+    if allowed_outbound_hosts:
+        opts["allowedOutboundHosts"] = allowed_outbound_hosts
+    if max_file_bytes is not None:
+        opts["maxFileBytes"] = max_file_bytes
+    if max_files is not None:
+        opts["maxFiles"] = max_files
+
+    res = audit_skill_path(target_path, opts)
+
+    if json_mode:
+        sys.stdout.write(json.dumps(res.to_dict(), indent=2) + "\n")
+        sys.stdout.flush()
+    elif res.passed:
+        warn_suffix = (
+            f" ({res.finding_count} warning(s))" if res.finding_count > 0 else ""
+        )
+        sys.stdout.write(
+            f"OK: skill audit passed ({res.files_scanned} file(s), mode={res.mode}){warn_suffix}.\n"
+        )
+        for f in res.findings:
+            sys.stdout.write(
+                f"  [{f.severity}] {f.file}:{f.line}:{f.column} {f.rule_id}: {f.message}\n"
+            )
+        sys.stdout.flush()
+    else:
+        sys.stderr.write(
+            f"FAIL: skill audit found {res.finding_count} finding(s) "
+            f"(highest={res.highest_severity}, mode={res.mode}).\n"
+        )
+        for f in res.findings:
+            sys.stderr.write(
+                f"  [{f.severity}] {f.file}:{f.line}:{f.column} {f.rule_id}: {f.message}\n"
+            )
+        sys.stderr.flush()
+
+    return SKILL_AUDIT_OK_EXIT_CODE if res.passed else SKILL_AUDIT_FAILED_EXIT_CODE
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     """Programmatic entry point returning an integer exit code (raises on invalid args)."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -1482,6 +1581,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
     if cmd == "verify-audit":
         return _run_verify_audit(rest)
+
+    if cmd == "skill-audit":
+        return _run_skill_audit(rest)
 
     raise ValueError(
         f'Unknown command "{cmd}". Run "mcp-cordon --help" for usage.'

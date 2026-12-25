@@ -29,6 +29,11 @@ import {
   type SecretScanOptions,
 } from './secrets.js';
 import {
+  auditSkillPath,
+  SKILL_AUDIT_FAILED_EXIT_CODE,
+  SKILL_AUDIT_OK_EXIT_CODE,
+} from './skill-audit.js';
+import {
   createMessageGuard,
   type JsonRpcMessageLike,
   type JsonRpcPayload,
@@ -49,6 +54,7 @@ Usage:
   mcp-cordon check [options] [--] [file | -]
   mcp-cordon check-lane --sink <name> [options]
   mcp-cordon verify-audit [--hmac-key-env <ENV_VAR>] [--json] <ledger.jsonl>
+  mcp-cordon skill-audit <path> [--strict] [--json] [--allow-domain <domain>] [--max-bytes <n>] [--max-files <n>]
 
 Wrap options:
   --mode <redact|block|audit>     Secret handling mode (default: redact)
@@ -109,6 +115,13 @@ Verify-audit options:
   --hmac-key-env <ENV_VAR>        Verify HMAC-SHA256 record signatures using key from <ENV_VAR>
   --allow-empty                   Treat a 0-byte empty ledger file as intact (0 records)
   --json                          Emit machine-readable JSON verification report (exit 0 intact, exit 1 tampered/truncated/bad-HMAC, exit 2 usage/IO error)
+
+Skill-audit options:
+  --strict                        Fail on any finding (including low/medium warnings)
+  --allow-domain <domain>         Caller-approved outbound HTTPS domain/pattern (repeatable)
+  --max-bytes <n>                 Maximum bytes scanned per individual file
+  --max-files <n>                 Maximum number of files scanned in a directory
+  --json                          Emit machine-readable JSON audit report (exit 0 pass, exit 1 findings, exit 2 usage/IO error)
 
 General options:
   -h, --help                      Show this help message
@@ -1588,6 +1601,108 @@ async function runVerifyAudit(argv: string[]): Promise<number> {
     : AUDIT_VERIFY_FAILED_EXIT_CODE;
 }
 
+async function runSkillAudit(argv: string[]): Promise<number> {
+  let strict = false;
+  let jsonMode = false;
+  let targetPath: string | undefined;
+  let maxFileBytes: number | undefined;
+  let maxFiles: number | undefined;
+  const allowedOutboundHosts: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const rawArg = argv[i]!;
+    const { flag, inlineValue } = splitLongFlag(rawArg);
+
+    switch (flag) {
+      case '--strict':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        strict = true;
+        break;
+      case '--json':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        jsonMode = true;
+        break;
+      case '--allow-domain': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        allowedOutboundHosts.push(res.value);
+        i = res.nextIndex;
+        break;
+      }
+      case '--max-bytes': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        maxFileBytes = parseStrictPositiveInt(res.value, '--max-bytes');
+        i = res.nextIndex;
+        break;
+      }
+      case '--max-files': {
+        const res = consumeOptionValue(argv, i, flag, inlineValue);
+        maxFiles = parseStrictPositiveInt(res.value, '--max-files');
+        i = res.nextIndex;
+        break;
+      }
+      case '-h':
+      case '--help':
+        if (inlineValue !== undefined) {
+          throw new Error(`Option ${flag} does not accept a value.`);
+        }
+        printHelp();
+        return 0;
+      default:
+        if (rawArg.startsWith('-')) {
+          throw new Error(`Unknown skill-audit option: ${rawArg}`);
+        }
+        if (targetPath !== undefined) {
+          throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+        }
+        targetPath = rawArg;
+        break;
+    }
+  }
+
+  if (!targetPath || !targetPath.trim()) {
+    throw new Error(
+      'Missing required <path>. Usage: mcp-cordon skill-audit <path> [--strict] [--json]'
+    );
+  }
+
+  const result = auditSkillPath(targetPath, {
+    mode: strict ? 'strict' : 'warn',
+    ...(allowedOutboundHosts.length > 0 ? { allowedOutboundHosts } : {}),
+    ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+    ...(maxFiles !== undefined ? { maxFiles } : {}),
+  });
+
+  if (jsonMode) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else if (result.passed) {
+    const warnSuffix =
+      result.findingCount > 0 ? ` (${result.findingCount} warning(s))` : '';
+    process.stdout.write(
+      `OK: skill audit passed (${result.filesScanned} file(s), mode=${result.mode})${warnSuffix}.\n`
+    );
+    for (const f of result.findings) {
+      process.stdout.write(
+        `  [${f.severity}] ${f.file}:${f.line}:${f.column} ${f.ruleId}: ${f.message}\n`
+      );
+    }
+  } else {
+    process.stderr.write(
+      `FAIL: skill audit found ${result.findingCount} finding(s) (highest=${result.highestSeverity}, mode=${result.mode}).\n`
+    );
+    for (const f of result.findings) {
+      process.stderr.write(
+        `  [${f.severity}] ${f.file}:${f.line}:${f.column} ${f.ruleId}: ${f.message}\n`
+      );
+    }
+  }
+
+  return result.passed ? SKILL_AUDIT_OK_EXIT_CODE : SKILL_AUDIT_FAILED_EXIT_CODE;
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const [command, ...rest] = argv;
 
@@ -1615,6 +1730,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   if (command === 'verify-audit') {
     return runVerifyAudit(rest);
+  }
+
+  if (command === 'skill-audit') {
+    return runSkillAudit(rest);
   }
 
   throw new Error(`Unknown command "${command}". Run "mcp-cordon --help" for usage.`);

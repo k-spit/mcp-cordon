@@ -290,3 +290,39 @@ export {
   type TaintVerificationResult,
   type VerifyTaintOptions,
 } from './taint.js';
+
+export {
+  assertToolCallAllowed,
+  CapabilityDeniedError,
+  DEFAULT_CAPABILITY_MAX_ARGS_BYTES,
+  DEFAULT_CAPABILITY_MAX_DEPTH,
+  evaluateToolCall,
+  EXTRA_CREDENTIAL_DENY_GLOBS,
+  type CapabilityContract,
+  type CapabilityDecision,
+  type CapabilityDenyCode,
+  type CapabilityViolation,
+  type ToolActionClass,
+  type ToolCallInvocation,
+} from './capability.js';
+
+export {
+  auditSkillPath,
+  DEFAULT_MAX_SKILL_DIR_DEPTH,
+  DEFAULT_MAX_SKILL_FILE_BYTES,
+  DEFAULT_MAX_SKILL_FILES,
+  DEFAULT_MAX_SKILL_FINDINGS,
+  DEFAULT_MAX_SKILL_TOTAL_BYTES,
+  scanSkillContent,
+  SKILL_AUDIT_ERROR_EXIT_CODE,
+  SKILL_AUDIT_FAILED_EXIT_CODE,
+  SKILL_AUDIT_OK_EXIT_CODE,
+  type SkillAuditCategory,
+  type SkillAuditCountsBySeverity,
+  type SkillAuditFinding,
+  type SkillAuditHighestSeverity,
+  type SkillAuditMode,
+  type SkillAuditOptions,
+  type SkillAuditResult,
+  type SkillAuditSeverity,
+} from './skill-audit.js';
