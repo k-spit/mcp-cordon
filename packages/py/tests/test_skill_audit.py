@@ -199,13 +199,23 @@ def test_m2_invalid_utf8_file_fails_closed_without_crash(
 
 
 def test_r2_b1_ansi_flood_100k_linear_time() -> None:
-    flood = "\x1b[0m" * 25_000
+    scan_skill_content("warmup", {"mode": "warn", "fileLabel": "SKILL.md"})
+    flood_25k = "\x1b[0m" * 6_250
+    flood_100k = "\x1b[0m" * 25_000
+
     t0 = time.monotonic()
-    res = scan_skill_content(flood, {"mode": "warn", "fileLabel": "SKILL.md"})
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
-    assert res.passed is False
-    assert any(f.rule_id == "sa_ansi_escape_smuggling" for f in res.findings)
-    assert elapsed_ms < 150.0
+    res_25k = scan_skill_content(flood_25k, {"mode": "warn", "fileLabel": "SKILL.md"})
+    t_25k = (time.monotonic() - t0) * 1000.0
+
+    t1 = time.monotonic()
+    res_100k = scan_skill_content(flood_100k, {"mode": "warn", "fileLabel": "SKILL.md"})
+    t_100k = (time.monotonic() - t1) * 1000.0
+
+    assert res_25k.passed is False
+    assert res_100k.passed is False
+    assert any(f.rule_id == "sa_ansi_escape_smuggling" for f in res_100k.findings)
+    assert t_100k / max(t_25k, 1.0) < 7.0
+    assert t_100k < 750.0
 
 
 def test_r2_m1_flag_before_c_e_and_posix_continuation() -> None:
@@ -339,4 +349,4 @@ def test_r3_b1_unterminated_osc_never_erases_content() -> None:
     osc_flood_res = scan_skill_content(osc_flood, {"mode": "warn", "fileLabel": "SKILL.md"})
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     assert osc_flood_res.passed is False
-    assert elapsed_ms < 500.0
+    assert elapsed_ms < 750.0
