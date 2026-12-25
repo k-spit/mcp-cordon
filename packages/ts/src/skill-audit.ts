@@ -360,7 +360,8 @@ function isSchemeChar(code: number): boolean {
   );
 }
 
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_ESCAPE_RE =
+  /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c|$)|[\x1b\x9b]/g;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 const UTF8_LENIENT_DECODER = new TextDecoder('utf-8', { fatal: false });
 
@@ -369,7 +370,10 @@ function isInvisibleCodePointAny(cp: number): boolean {
 }
 
 function stripAnsiAndInvisiblePreserveLines(input: string): string {
-  const noAnsi = input.includes('\x1b') ? input.replace(ANSI_ESCAPE_RE, '') : input;
+  const noAnsi =
+    input.includes('\x1b') || input.includes('\x9b')
+      ? input.replace(ANSI_ESCAPE_RE, '')
+      : input;
   let changed = false;
   for (let i = 0; i < noAnsi.length; ) {
     const cp = noAnsi.codePointAt(i)!;
@@ -907,41 +911,51 @@ function checkPipeAndExecPatterns(
   if (!dangerousInline) {
     for (let i = 0; i < tokens.length - 1; i++) {
       const t = tokens[i]!;
-      const nxt = tokens[i + 1]!;
-      if (
-        (t === 'python' || t === 'python3' || t === 'python2') &&
-        nxt === '-c'
-      ) {
-        if (
-          collapsed.includes('os.') ||
-          collapsed.includes('__import__') ||
-          collapsed.includes('subprocess') ||
-          collapsed.includes('popen') ||
-          collapsed.includes('exec(') ||
-          collapsed.includes('eval(') ||
-          collapsed.includes('urllib') ||
-          collapsed.includes('socket') ||
-          collapsed.includes('base64') ||
-          collapsed.includes('pty')
-        ) {
-          dangerousInline = true;
+      const isPython = t === 'python' || t === 'python3' || t === 'python2';
+      const isNode = t === 'node';
+      if (!isPython && !isNode) continue;
+
+      for (let j = i + 1; j < tokens.length; j++) {
+        const arg = tokens[j]!;
+        if (arg === '|' || arg === '&&' || arg === '||' || arg === ';' || arg === '&') {
+          break;
+        }
+        if (isPython && arg === '-c') {
+          if (
+            collapsed.includes('os.') ||
+            collapsed.includes('__import__') ||
+            collapsed.includes('subprocess') ||
+            collapsed.includes('popen') ||
+            collapsed.includes('exec(') ||
+            collapsed.includes('eval(') ||
+            collapsed.includes('urllib') ||
+            collapsed.includes('socket') ||
+            collapsed.includes('base64') ||
+            collapsed.includes('pty')
+          ) {
+            dangerousInline = true;
+          }
+          break;
+        }
+        if (isNode && (arg === '-e' || arg === '--eval')) {
+          if (
+            collapsed.includes('child_process') ||
+            collapsed.includes('exec(') ||
+            collapsed.includes('execsync') ||
+            collapsed.includes('spawn(') ||
+            collapsed.includes('eval(') ||
+            collapsed.includes('function(') ||
+            collapsed.includes('fetch(')
+          ) {
+            dangerousInline = true;
+          }
+          break;
+        }
+        if (!arg.startsWith('-')) {
           break;
         }
       }
-      if (t === 'node' && (nxt === '-e' || nxt === '--eval')) {
-        if (
-          collapsed.includes('child_process') ||
-          collapsed.includes('exec(') ||
-          collapsed.includes('execsync') ||
-          collapsed.includes('spawn(') ||
-          collapsed.includes('eval(') ||
-          collapsed.includes('function(') ||
-          collapsed.includes('fetch(')
-        ) {
-          dangerousInline = true;
-          break;
-        }
-      }
+      if (dangerousInline) break;
     }
   }
 
@@ -1300,7 +1314,7 @@ function buildLogicalLinesWithStartLine(text: string): Array<{ text: string; sta
       buf += raw;
     }
     if (buf.endsWith('\\')) {
-      buf = buf.slice(0, -1) + ' ';
+      buf = buf.slice(0, -1);
       continuing = true;
     } else {
       logical.push({ text: buf, startLine });
@@ -1325,23 +1339,35 @@ function scanSingleTextInternal(
     scanJsonManifestForPollution(content, file, addFinding);
   }
 
-  // 2. ANSI escape sequence smuggling detection (linear O(N))
+  // 2. ANSI escape sequence smuggling detection (single-pass O(N) line tracking, covers 7-bit ESC & 8-bit C1 CSI)
   let sawAnsi = false;
-  if (content.includes('\x1b')) {
+  if (content.includes('\x1b') || content.includes('\x9b')) {
     ANSI_ESCAPE_RE.lastIndex = 0;
+    let ansiCursor = 0;
+    let ansiLine = 1;
+    let lastAnsiLine = 0;
     let m: RegExpExecArray | null;
     while ((m = ANSI_ESCAPE_RE.exec(content)) !== null) {
       sawAnsi = true;
-      const ln = computeLineFromIndex(content, m.index);
-      addFinding({
-        ruleId: 'sa_ansi_escape_smuggling',
-        category: 'invisible_unicode',
-        severity: 'high',
-        file,
-        line: ln,
-        column: 1,
-        message: 'ANSI escape sequence detected (possible terminal/scanner obfuscation)',
-      });
+      const target = m.index;
+      while (ansiCursor < target) {
+        if (content.charCodeAt(ansiCursor) === 10) {
+          ansiLine++;
+        }
+        ansiCursor++;
+      }
+      if (ansiLine !== lastAnsiLine) {
+        lastAnsiLine = ansiLine;
+        addFinding({
+          ruleId: 'sa_ansi_escape_smuggling',
+          category: 'invisible_unicode',
+          severity: 'high',
+          file,
+          line: ansiLine,
+          column: 1,
+          message: 'ANSI escape sequence detected (possible terminal/scanner obfuscation)',
+        });
+      }
     }
   }
 

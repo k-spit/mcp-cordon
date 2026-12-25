@@ -384,7 +384,7 @@ def _is_scheme_char(code: int) -> bool:
 
 
 _ANSI_ESCAPE_RE = re.compile(
-    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c|$)|[\x1b\x9b]"
 )
 
 
@@ -393,7 +393,11 @@ def _is_invisible_cp_any(cp: int) -> bool:
 
 
 def _strip_ansi_and_invisible_preserve_lines(raw: str) -> str:
-    no_ansi = _ANSI_ESCAPE_RE.sub("", raw) if "\x1b" in raw else raw
+    no_ansi = (
+        _ANSI_ESCAPE_RE.sub("", raw)
+        if ("\x1b" in raw or "\x9b" in raw)
+        else raw
+    )
     if not any(_is_invisible_cp_any(ord(ch)) for ch in no_ansi):
         return no_ansi
     return "".join(ch for ch in no_ansi if not _is_invisible_cp_any(ord(ch)))
@@ -818,40 +822,51 @@ def _check_pipe_and_exec_patterns(
     if not dangerous_inline:
         for i in range(len(tokens) - 1):
             t = tokens[i]
-            nxt = tokens[i + 1]
-            if t in ("python", "python3", "python2") and nxt == "-c":
-                if any(
-                    kw in collapsed
-                    for kw in (
-                        "os.",
-                        "__import__",
-                        "subprocess",
-                        "popen",
-                        "exec(",
-                        "eval(",
-                        "urllib",
-                        "socket",
-                        "base64",
-                        "pty",
-                    )
-                ):
-                    dangerous_inline = True
+            is_python = t in ("python", "python3", "python2")
+            is_node = t == "node"
+            if not is_python and not is_node:
+                continue
+            for j in range(i + 1, len(tokens)):
+                arg = tokens[j]
+                if arg in ("|", "&&", "||", ";", "&"):
                     break
-            if t == "node" and nxt in ("-e", "--eval"):
-                if any(
-                    kw in collapsed
-                    for kw in (
-                        "child_process",
-                        "exec(",
-                        "execsync",
-                        "spawn(",
-                        "eval(",
-                        "function(",
-                        "fetch(",
-                    )
-                ):
-                    dangerous_inline = True
+                if is_python and arg == "-c":
+                    if any(
+                        kw in collapsed
+                        for kw in (
+                            "os.",
+                            "__import__",
+                            "subprocess",
+                            "popen",
+                            "exec(",
+                            "eval(",
+                            "urllib",
+                            "socket",
+                            "base64",
+                            "pty",
+                        )
+                    ):
+                        dangerous_inline = True
                     break
+                if is_node and arg in ("-e", "--eval"):
+                    if any(
+                        kw in collapsed
+                        for kw in (
+                            "child_process",
+                            "exec(",
+                            "execsync",
+                            "spawn(",
+                            "eval(",
+                            "function(",
+                            "fetch(",
+                        )
+                    ):
+                        dangerous_inline = True
+                    break
+                if not arg.startswith("-"):
+                    break
+            if dangerous_inline:
+                break
     if not dangerous_inline and _find_token_with_boundary(collapsed, "eval") != -1:
         if any(
             pat in collapsed
@@ -1147,7 +1162,7 @@ def _build_logical_lines_with_start_line(text: str) -> list[tuple[str, int]]:
         else:
             buf += raw
         if buf.endswith("\\"):
-            buf = buf[:-1] + " "
+            buf = buf[:-1]
             continuing = True
         else:
             logical.append((buf, start_line))
@@ -1168,23 +1183,31 @@ def _scan_single_text(
     if file_label.lower().endswith(".json"):
         _scan_json_manifest(content, file_label, add_finding)
 
-    # 2. ANSI escape sequence smuggling detection
+    # 2. ANSI escape sequence smuggling detection (single-pass O(N) line tracking, ESC & C1 CSI)
     saw_ansi = False
-    if "\x1b" in content:
+    if "\x1b" in content or "\x9b" in content:
+        ansi_cursor = 0
+        ansi_line = 1
+        last_ansi_line = 0
         for m in _ANSI_ESCAPE_RE.finditer(content):
             saw_ansi = True
-            ln = _compute_line_from_index(content, m.start())
-            add_finding(
-                SkillAuditFinding(
-                    rule_id="sa_ansi_escape_smuggling",
-                    category="invisible_unicode",
-                    severity="high",
-                    file=file_label,
-                    line=ln,
-                    column=1,
-                    message="ANSI escape sequence detected (possible terminal/scanner obfuscation)",
+            target = m.start()
+            if target > ansi_cursor:
+                ansi_line += content.count("\n", ansi_cursor, target)
+                ansi_cursor = target
+            if ansi_line != last_ansi_line:
+                last_ansi_line = ansi_line
+                add_finding(
+                    SkillAuditFinding(
+                        rule_id="sa_ansi_escape_smuggling",
+                        category="invisible_unicode",
+                        severity="high",
+                        file=file_label,
+                        line=ansi_line,
+                        column=1,
+                        message="ANSI escape sequence detected (possible terminal/scanner obfuscation)",
+                    )
                 )
-            )
 
     # 3. Invisible / bidi / Unicode-tag / zero-width smuggling
     line = 1

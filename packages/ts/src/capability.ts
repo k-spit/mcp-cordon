@@ -633,7 +633,8 @@ function extractUrlsLinear(text: string): string[] {
   return urls;
 }
 
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_ESCAPE_RE =
+  /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c|$)|[\x1b\x9b]/g;
 const UTF8_LENIENT_DECODER = new TextDecoder('utf-8', { fatal: false });
 
 function isInvisibleOrSmuggledCodePoint(cp: number): boolean {
@@ -654,7 +655,10 @@ function isInvisibleOrSmuggledCodePoint(cp: number): boolean {
 }
 
 function stripAnsiAndInvisible(input: string): string {
-  const noAnsi = input.includes('\x1b') ? input.replace(ANSI_ESCAPE_RE, '') : input;
+  const noAnsi =
+    input.includes('\x1b') || input.includes('\x9b')
+      ? input.replace(ANSI_ESCAPE_RE, '')
+      : input;
   let changed = false;
   for (let i = 0; i < noAnsi.length; ) {
     const cp = noAnsi.codePointAt(i)!;

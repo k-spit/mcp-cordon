@@ -645,7 +645,7 @@ def _extract_urls_linear(text: str) -> list[str]:
 
 
 _ANSI_ESCAPE_RE = re.compile(
-    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c|$)|[\x1b\x9b]"
 )
 
 
@@ -663,7 +663,11 @@ def _is_invisible_cp(cp: int) -> bool:
 
 
 def _strip_ansi_and_invisible(raw: str) -> str:
-    no_ansi = _ANSI_ESCAPE_RE.sub("", raw) if "\x1b" in raw else raw
+    no_ansi = (
+        _ANSI_ESCAPE_RE.sub("", raw)
+        if ("\x1b" in raw or "\x9b" in raw)
+        else raw
+    )
     if not any(_is_invisible_cp(ord(ch)) for ch in no_ansi):
         return no_ansi
     return "".join(ch for ch in no_ansi if not _is_invisible_cp(ord(ch)))
