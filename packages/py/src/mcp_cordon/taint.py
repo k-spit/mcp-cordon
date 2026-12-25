@@ -1099,107 +1099,117 @@ def scan_nested_taint(
 
     def check_inner_wrapper(
         verified: TaintMetadata, inner_payload: Any, depth: int
-    ) -> None:
-        nonlocal found_untrusted_envelope, max_tier
-        inner_res = _verify_taint_metadata_core(
-            verified.to_dict(),
-            resolved,
-            has_payload=True,
-            payload=inner_payload,
-        )
-        if not inner_res.valid:
-            set_invalid(
-                inner_res.code or "TAINT_METADATA_INVALID",
-                f"nested taint metadata invalid ({inner_res.code}): {inner_res.reason}",
-                is_limit=inner_res.code == "TAINT_LIMIT_EXCEEDED",
-            )
-            return
+    ) -> tuple[bool, TaintTrustTier | None]:
+        # Step 1: metadata was already validated with has_payload=False (no double recursion).
+        # Step 2: if payload_digest is bound, verify directly with shared visiting set & depth + 1.
+        if verified.payload_digest is not None:
+            try:
+                canonical = _serialize_canonical_json_value(
+                    inner_payload, depth + 1, resolved.max_depth, visiting
+                )
+            except TaintVerificationError as exc:
+                set_invalid(
+                    exc.code,
+                    exc.reason,
+                    is_limit=exc.code == "TAINT_LIMIT_EXCEEDED",
+                )
+                return False, None
+            computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if computed != verified.payload_digest:
+                set_invalid(
+                    "TAINT_DIGEST_MISMATCH",
+                    "nested payloadDigest does not match actual payload contents",
+                )
+                return False, None
+
         record_verified(verified)
-        remaining_depth = resolved.max_depth - depth - 1
-        if remaining_depth < 0:
-            inner_scan = NestedTaintScanResult(
-                found_untrusted_envelope=False,
-                tainted_nodes=(),
-                max_trust_tier=None,
-                invalid_node_reason=f"payload nesting depth exceeds limit of {resolved.max_depth}",
-                invalid_node_code="TAINT_LIMIT_EXCEEDED",
-                limit_exceeded=True,
-            )
-        else:
-            inner_scan = scan_nested_taint(inner_payload, limits=resolved, max_depth=remaining_depth)
-        if inner_scan.invalid_node_reason is not None:
-            set_invalid(
-                inner_scan.invalid_node_code or "TAINT_METADATA_INVALID",
-                inner_scan.invalid_node_reason,
-                is_limit=inner_scan.limit_exceeded,
-            )
-            return
-        for inner_node in inner_scan.tainted_nodes:
-            record_verified(inner_node)
-        if inner_scan.found_untrusted_envelope:
+
+        # Step 3: traverse inner payload ONCE with shared visiting set & depth + 1.
+        inner_found, inner_max_tier = visit(inner_payload, depth + 1)
+        if invalid_node_reason is not None or limit_exceeded:
+            return False, None
+
+        local_found = False
+        local_max_tier: TaintTrustTier | None = verified.trust_tier
+        if inner_found:
             if verified.trust_tier != "untrusted":
                 set_invalid(
                     "TAINT_TRUST_FORGERY_DENIED",
                     f'nested payload claiming trustTier "{verified.trust_tier}" '
                     "contains untrusted envelope markers",
                 )
-                return
-            found_untrusted_envelope = True
-            max_tier = (
-                _max_trust_tier(max_tier, "untrusted")
-                if max_tier is not None
-                else "untrusted"
-            )
-        if inner_scan.max_trust_tier is not None and _trust_rank(
-            inner_scan.max_trust_tier
+                return False, None
+            local_found = True
+            local_max_tier = "untrusted"
+        if inner_max_tier is not None and _trust_rank(
+            inner_max_tier
         ) > _trust_rank(verified.trust_tier):
             set_invalid(
                 "TAINT_TRUST_FORGERY_DENIED",
                 f'nested payload claiming trustTier "{verified.trust_tier}" '
-                f'embeds "{inner_scan.max_trust_tier}" tainted content',
+                f'embeds "{inner_max_tier}" tainted content',
             )
+            return False, None
+        if inner_max_tier is not None:
+            local_max_tier = _max_trust_tier(local_max_tier, inner_max_tier)
+        return local_found, local_max_tier
 
-    def visit(node: Any, depth: int) -> None:
-        nonlocal found_untrusted_envelope, max_tier
+    def visit(node: Any, depth: int) -> tuple[bool, TaintTrustTier | None]:
         if limit_exceeded or invalid_node_reason is not None:
-            return
+            return False, None
         if depth > resolved.max_depth:
             set_invalid(
                 "TAINT_LIMIT_EXCEEDED",
                 f"payload nesting depth exceeds limit of {resolved.max_depth}",
                 is_limit=True,
             )
-            return
+            return False, None
         if isinstance(node, str):
             if _has_untrusted_envelope_marker(node):
-                found_untrusted_envelope = True
-                max_tier = (
-                    _max_trust_tier(max_tier, "untrusted")
-                    if max_tier is not None
-                    else "untrusted"
-                )
-            return
+                return True, "untrusted"
+            return False, None
         if node is None or isinstance(node, (bool, int, float)):
-            return
+            return False, None
         if isinstance(node, UntrustedContentEnvelope):
-            found_untrusted_envelope = True
-            max_tier = (
-                _max_trust_tier(max_tier, "untrusted")
-                if max_tier is not None
-                else "untrusted"
-            )
-            return
-        if isinstance(node, TaintedPayload):
-            verified, res = _coerce_verified_metadata(node.taint, resolved)
-            if verified is None:
-                set_invalid(
-                    res.code or "TAINT_METADATA_INVALID",
-                    f"nested taint metadata invalid ({res.code}): {res.reason}",
-                    is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
+            return True, "untrusted"
+
+        local_found = False
+        local_max_tier: TaintTrustTier | None = None
+
+        def merge_local(found: bool, tier: TaintTrustTier | None) -> None:
+            nonlocal local_found, local_max_tier
+            if found:
+                local_found = True
+            if tier is not None:
+                local_max_tier = (
+                    _max_trust_tier(local_max_tier, tier)
+                    if local_max_tier is not None
+                    else tier
                 )
-                return
-            check_inner_wrapper(verified, node.payload, depth)
-            return
+
+        if isinstance(node, TaintedPayload):
+            obj_id = id(node)
+            if obj_id in visiting:
+                set_invalid(
+                    "TAINT_LIMIT_EXCEEDED",
+                    "payload contains circular reference",
+                    is_limit=True,
+                )
+                return False, None
+            visiting.add(obj_id)
+            try:
+                verified, res = _coerce_verified_metadata(node.taint, resolved)
+                if verified is None:
+                    set_invalid(
+                        res.code or "TAINT_METADATA_INVALID",
+                        f"nested taint metadata invalid ({res.code}): {res.reason}",
+                        is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
+                    )
+                    return False, None
+                return check_inner_wrapper(verified, node.payload, depth)
+            finally:
+                visiting.remove(obj_id)
+
         if isinstance(node, TaintMetadata):
             verified, res = _coerce_verified_metadata(node, resolved)
             if verified is None:
@@ -1208,9 +1218,10 @@ def scan_nested_taint(
                     f"nested taint metadata invalid ({res.code}): {res.reason}",
                     is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                 )
-                return
+                return False, None
             record_verified(verified)
-            return
+            return False, verified.trust_tier
+
         if isinstance(node, (list, tuple)):
             obj_id = id(node)
             if obj_id in visiting:
@@ -1219,14 +1230,18 @@ def scan_nested_taint(
                     "payload contains circular reference",
                     is_limit=True,
                 )
-                return
+                return False, None
             visiting.add(obj_id)
             try:
                 for item in node:
-                    visit(item, depth + 1)
+                    sub_found, sub_tier = visit(item, depth + 1)
+                    merge_local(sub_found, sub_tier)
+                    if limit_exceeded or invalid_node_reason is not None:
+                        break
             finally:
                 visiting.remove(obj_id)
-            return
+            return local_found, local_max_tier
+
         if isinstance(node, Mapping):
             obj_id = id(node)
             if obj_id in visiting:
@@ -1235,7 +1250,7 @@ def scan_nested_taint(
                     "payload contains circular reference",
                     is_limit=True,
                 )
-                return
+                return False, None
             visiting.add(obj_id)
             try:
                 raw_taint = node.get("taint")
@@ -1249,13 +1264,13 @@ def scan_nested_taint(
                                 "TAINT_METADATA_INVALID",
                                 f'unexpected nested wrapper field "{key}"',
                             )
-                            return
+                            return False, None
                     if "payload" not in node:
                         set_invalid(
                             "TAINT_METADATA_INVALID",
                             "nested tainted wrapper is missing payload field",
                         )
-                        return
+                        return False, None
                     verified, res = _coerce_verified_metadata(raw_taint, resolved)
                     if verified is None:
                         set_invalid(
@@ -1263,9 +1278,8 @@ def scan_nested_taint(
                             f"nested taint metadata invalid ({res.code}): {res.reason}",
                             is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                         )
-                        return
-                    check_inner_wrapper(verified, node["payload"], depth)
-                    return
+                        return False, None
+                    return check_inner_wrapper(verified, node["payload"], depth)
 
                 if _is_exact_taint_metadata_shape(node):
                     verified, res = _coerce_verified_metadata(node, resolved)
@@ -1275,17 +1289,12 @@ def scan_nested_taint(
                             f"nested taint metadata invalid ({res.code}): {res.reason}",
                             is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                         )
-                        return
+                        return False, None
                     record_verified(verified)
-                    return
+                    return False, verified.trust_tier
 
                 if _has_untrusted_taint_hint(node):
-                    found_untrusted_envelope = True
-                    max_tier = (
-                        _max_trust_tier(max_tier, "untrusted")
-                        if max_tier is not None
-                        else "untrusted"
-                    )
+                    merge_local(True, "untrusted")
 
                 for key, val in node.items():
                     if not isinstance(key, str):
@@ -1293,25 +1302,29 @@ def scan_nested_taint(
                             "TAINT_METADATA_INVALID",
                             f"payload object key must be a string, got {type(key).__name__}",
                         )
-                        return
+                        return False, None
                     if _has_untrusted_envelope_marker(key):
-                        found_untrusted_envelope = True
-                        max_tier = (
-                            _max_trust_tier(max_tier, "untrusted")
-                            if max_tier is not None
-                            else "untrusted"
-                        )
-                    visit(val, depth + 1)
+                        merge_local(True, "untrusted")
+                    sub_found, sub_tier = visit(val, depth + 1)
+                    merge_local(sub_found, sub_tier)
+                    if limit_exceeded or invalid_node_reason is not None:
+                        break
             finally:
                 visiting.remove(obj_id)
-            return
+            return local_found, local_max_tier
 
         set_invalid(
             "TAINT_METADATA_INVALID",
             f"unsupported non-plain payload type: {type(node).__name__}",
         )
+        return False, None
 
-    visit(value, 0)
+    root_found, root_tier = visit(value, 0)
+    found_untrusted_envelope = root_found
+    if root_tier is not None:
+        max_tier = (
+            _max_trust_tier(max_tier, root_tier) if max_tier is not None else root_tier
+        )
 
     return NestedTaintScanResult(
         found_untrusted_envelope=found_untrusted_envelope,

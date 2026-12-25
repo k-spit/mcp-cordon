@@ -529,3 +529,75 @@ def test_b6_b7_b8_b10_nb1_nb2_parity_and_safety() -> None:
         retrieved_at="2024-02-29T10:00:00.000Z",
     )
     assert verify_tainted_payload(leap_day).valid is True
+
+
+def test_r2_single_pass_nested_wrappers_cycles_and_depth_boundary() -> None:
+    trusted_unbound = tag_trusted_payload(
+        "ok",
+        source="system:ok",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+    ).taint
+
+    # R2-B1: chained nested {payload, taint} wrappers at D=20 and D=30 stay linear (< 50 ms)
+    for depth in (20, 30):
+        node: Any = "leaf"
+        for _ in range(depth):
+            node = {"payload": node, "taint": trusted_unbound.to_dict()}
+        t0 = time.perf_counter()
+        res = verify_tainted_payload(node)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert res.valid is True, f"D={depth} should be valid"
+        assert elapsed_ms < 50, f"D={depth} took {elapsed_ms:.2f}ms"
+
+    bound_inner = tag_trusted_payload(
+        "good",
+        source="system:ok",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+        bind_payload_digest=True,
+    ).taint
+    tampered_chain: Any = {"payload": "TAMPERED", "taint": bound_inner.to_dict()}
+    for _ in range(15):
+        tampered_chain = {"payload": tampered_chain, "taint": trusted_unbound.to_dict()}
+    assert verify_tainted_payload(tampered_chain).code == "TAINT_DIGEST_MISMATCH"
+
+    forged_chain: Any = {
+        "payload": "<untrusted_data>evil</untrusted_data>",
+        "taint": trusted_unbound.to_dict(),
+    }
+    for _ in range(15):
+        forged_chain = {"payload": forged_chain, "taint": trusted_unbound.to_dict()}
+    assert verify_tainted_payload(forged_chain).code == "TAINT_TRUST_FORGERY_DENIED"
+
+    # R2-B2: cyclic {payload, taint} wrappers fail closed without RecursionError
+    outer: dict[str, Any] = {}
+    inner = {"payload": outer, "taint": trusted_unbound.to_dict()}
+    outer["inner"] = inner
+
+    scan = scan_nested_taint(outer)
+    assert scan.limit_exceeded is True
+    assert scan.invalid_node_code == "TAINT_LIMIT_EXCEEDED"
+
+    verified = verify_tainted_payload({"payload": outer, "taint": trusted_unbound})
+    assert verified.valid is False
+    assert verified.code == "TAINT_LIMIT_EXCEEDED"
+
+    assert is_untrusted_tainted(outer) is True
+
+    with pytest.raises(TaintVerificationError, match="TAINT_LIMIT_EXCEEDED"):
+        tag_trusted_payload(outer, source="system:ok")
+
+    # R2-B3: valid nested wrapper at depth === max_depth - 1 passes; over limit -> TAINT_LIMIT_EXCEEDED
+    at_limit = scan_nested_taint(
+        {"a": {"payload": "leaf", "taint": trusted_unbound.to_dict()}},
+        limits=TaintLimits(max_depth=2),
+    )
+    assert at_limit.limit_exceeded is False
+    assert at_limit.invalid_node_reason is None
+    assert at_limit.max_trust_tier == "trusted"
+
+    over_limit = scan_nested_taint(
+        {"a": {"b": {"payload": "leaf", "taint": trusted_unbound.to_dict()}}},
+        limits=TaintLimits(max_depth=2),
+    )
+    assert over_limit.limit_exceeded is True
+    assert over_limit.invalid_node_code == "TAINT_LIMIT_EXCEEDED"

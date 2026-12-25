@@ -672,3 +672,91 @@ describe('blind review remediation regressions (B1-B10, NB2)', () => {
     expect(verifyTaintedPayload(leapDay).valid).toBe(true);
   });
 });
+
+describe('R2 single-pass scanNestedTaint regressions (R2-B1, R2-B2, R2-B3)', () => {
+  it('R2-B1: chained nested { payload, taint } wrappers at D=20 and D=30 stay linear (< 50 ms)', () => {
+    const trustedUnbound = tagTrustedPayload('ok', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    }).taint;
+
+    for (const depth of [20, 30]) {
+      let node: unknown = 'leaf';
+      for (let i = 0; i < depth; i++) {
+        node = { payload: node, taint: trustedUnbound };
+      }
+      const start = performance.now();
+      const res = verifyTaintedPayload(node);
+      const elapsedMs = performance.now() - start;
+      expect(res.valid, `D=${depth} should be valid`).toBe(true);
+      expect(elapsedMs, `D=${depth} took ${elapsedMs.toFixed(2)}ms`).toBeLessThan(50);
+    }
+
+    // Tampered inner bound digest & inner trust forgery still caught cleanly inside deep chain
+    const boundInner = tagTrustedPayload('good', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+      bindPayloadDigest: true,
+    }).taint;
+    let tamperedChain: unknown = { payload: 'TAMPERED', taint: boundInner };
+    for (let i = 0; i < 15; i++) {
+      tamperedChain = { payload: tamperedChain, taint: trustedUnbound };
+    }
+    expect(verifyTaintedPayload(tamperedChain).code).toBe('TAINT_DIGEST_MISMATCH');
+
+    let forgedChain: unknown = {
+      payload: '<untrusted_data>evil</untrusted_data>',
+      taint: trustedUnbound,
+    };
+    for (let i = 0; i < 15; i++) {
+      forgedChain = { payload: forgedChain, taint: trustedUnbound };
+    }
+    expect(verifyTaintedPayload(forgedChain).code).toBe('TAINT_TRUST_FORGERY_DENIED');
+  });
+
+  it('R2-B2: cyclic { payload, taint } wrappers fail closed without RangeError', () => {
+    const trustedUnbound = tagTrustedPayload('ok', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    }).taint;
+    const outer: Record<string, unknown> = {};
+    const inner = { payload: outer, taint: trustedUnbound };
+    outer.inner = inner;
+
+    const scan = scanNestedTaint(outer);
+    expect(scan.limitExceeded).toBe(true);
+    expect(scan.invalidNodeCode).toBe('TAINT_LIMIT_EXCEEDED');
+
+    const verified = verifyTaintedPayload({ payload: outer, taint: trustedUnbound });
+    expect(verified.valid).toBe(false);
+    expect(verified.code).toBe('TAINT_LIMIT_EXCEEDED');
+
+    expect(isUntrustedTainted(outer)).toBe(true);
+
+    expect(() =>
+      tagTrustedPayload(outer, { source: 'system:ok' })
+    ).toThrowError(/TAINT_LIMIT_EXCEEDED/);
+  });
+
+  it('R2-B3: valid nested wrapper at depth === maxDepth - 1 passes; depth > maxDepth returns TAINT_LIMIT_EXCEEDED', () => {
+    const trustedUnbound = tagTrustedPayload('ok', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    }).taint;
+
+    const atLimit = scanNestedTaint(
+      { a: { payload: 'leaf', taint: trustedUnbound } },
+      { maxDepth: 2 }
+    );
+    expect(atLimit.limitExceeded).toBeUndefined();
+    expect(atLimit.invalidNodeReason).toBeUndefined();
+    expect(atLimit.maxTrustTier).toBe('trusted');
+
+    const overLimit = scanNestedTaint(
+      { a: { b: { payload: 'leaf', taint: trustedUnbound } } },
+      { maxDepth: 2 }
+    );
+    expect(overLimit.limitExceeded).toBe(true);
+    expect(overLimit.invalidNodeCode).toBe('TAINT_LIMIT_EXCEEDED');
+  });
+});

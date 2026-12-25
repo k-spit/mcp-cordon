@@ -1079,9 +1079,12 @@ export function scanNestedTaint(
       : verified.trustTier;
   };
 
-  const visit = (node: unknown, depth: number): void => {
+  const visit = (
+    node: unknown,
+    depth: number
+  ): { found: boolean; maxTier: TaintTrustTier | null } => {
     if (limitExceeded || invalidNodeReason) {
-      return;
+      return { found: false, maxTier: null };
     }
     if (depth > resolved.maxDepth) {
       setInvalid(
@@ -1089,14 +1092,13 @@ export function scanNestedTaint(
         `payload nesting depth exceeds limit of ${resolved.maxDepth}`,
         true
       );
-      return;
+      return { found: false, maxTier: null };
     }
     if (typeof node === 'string') {
       if (hasUntrustedEnvelopeMarker(node)) {
-        foundUntrustedEnvelope = true;
-        maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
+        return { found: true, maxTier: 'untrusted' };
       }
-      return;
+      return { found: false, maxTier: null };
     }
     if (
       node === null ||
@@ -1105,14 +1107,14 @@ export function scanNestedTaint(
       typeof node === 'number' ||
       typeof node === 'bigint'
     ) {
-      return;
+      return { found: false, maxTier: null };
     }
     if (typeof node !== 'object') {
       setInvalid(
         'TAINT_METADATA_INVALID',
         `unsupported payload type "${typeof node}"`
       );
-      return;
+      return { found: false, maxTier: null };
     }
     if (visiting.has(node)) {
       setInvalid(
@@ -1120,16 +1122,31 @@ export function scanNestedTaint(
         'payload contains circular reference',
         true
       );
-      return;
+      return { found: false, maxTier: null };
     }
+
+    let localFound = false;
+    let localMaxTier: TaintTrustTier | null = null;
+    const mergeLocal = (found: boolean, tier: TaintTrustTier | null): void => {
+      if (found) {
+        localFound = true;
+      }
+      if (tier !== null) {
+        localMaxTier = localMaxTier ? maxTrustTier(localMaxTier, tier) : tier;
+      }
+    };
 
     if (Array.isArray(node)) {
       visiting.add(node);
       for (const item of node) {
-        visit(item, depth + 1);
+        const sub = visit(item, depth + 1);
+        mergeLocal(sub.found, sub.maxTier);
+        if (limitExceeded || invalidNodeReason) {
+          break;
+        }
       }
       visiting.delete(node);
-      return;
+      return { found: localFound, maxTier: localMaxTier };
     }
 
     if (!isPlainRecord(node)) {
@@ -1137,23 +1154,22 @@ export function scanNestedTaint(
         'TAINT_METADATA_INVALID',
         `unsupported non-plain container type "${Object.prototype.toString.call(node)}"`
       );
-      return;
+      return { found: false, maxTier: null };
     }
 
     visiting.add(node);
 
-    // Case 1: nested `{ payload, taint }` wrapper.
+    // Case 1: nested `{ payload, taint }` wrapper (single-pass: R2-B1, R2-B2, R2-B3).
     const ownTaint = hasOwn(node, 'taint') ? node.taint : undefined;
     if (isPlainRecord(ownTaint) && isExactTaintMetadataShape(ownTaint)) {
-      const ownKeys = Object.keys(node);
-      for (const key of ownKeys) {
+      for (const key of Object.keys(node)) {
         if (!EXPECTED_WRAPPER_KEYS.has(key)) {
           setInvalid(
             'TAINT_METADATA_INVALID',
             `unexpected nested wrapper field "${key}"`
           );
           visiting.delete(node);
-          return;
+          return { found: false, maxTier: null };
         }
       }
       if (!hasOwn(node, 'payload')) {
@@ -1162,11 +1178,11 @@ export function scanNestedTaint(
           'nested tainted wrapper is missing payload field'
         );
         visiting.delete(node);
-        return;
+        return { found: false, maxTier: null };
       }
+      // Step 1: validate metadata ONLY (hasPayload: false) — no double recursion.
       const check = verifyTaintMetadataCore(ownTaint, resolved, {
-        hasPayload: true,
-        payload: node.payload,
+        hasPayload: false,
       });
       if (!check.valid) {
         setInvalid(
@@ -1175,64 +1191,88 @@ export function scanNestedTaint(
           check.code === 'TAINT_LIMIT_EXCEEDED'
         );
         visiting.delete(node);
-        return;
+        return { found: false, maxTier: null };
       }
       const verified = ownTaint as unknown as TaintMetadata;
-      recordVerifiedMeta(verified);
 
-      // Recursively scan inner payload to catch nested forgery/tampering even inside untrusted outer wrappers.
-      const remainingDepth = resolved.maxDepth - depth - 1;
-      const innerScan: NestedTaintScanResult =
-        remainingDepth < 0
-          ? {
-              foundUntrustedEnvelope: false,
-              taintedNodes: [],
-              maxTrustTier: null,
-              invalidNodeReason: `payload nesting depth exceeds limit of ${resolved.maxDepth}`,
-              invalidNodeCode: 'TAINT_LIMIT_EXCEEDED',
-              limitExceeded: true,
-            }
-          : scanNestedTaint(node.payload, {
-              ...resolved,
-              maxDepth: remainingDepth,
-            });
-      if (innerScan.invalidNodeReason) {
-        setInvalid(
-          innerScan.invalidNodeCode ?? 'TAINT_METADATA_INVALID',
-          innerScan.invalidNodeReason,
-          innerScan.limitExceeded === true
-        );
+      // Step 2: if payloadDigest is bound, verify directly with shared visiting set & depth + 1.
+      if (verified.payloadDigest !== null) {
+        if (node.payload === undefined) {
+          setInvalid(
+            'TAINT_DIGEST_MISMATCH',
+            'bound payloadDigest cannot be verified against undefined payload'
+          );
+          visiting.delete(node);
+          return { found: false, maxTier: null };
+        }
+        let canonical: string;
+        try {
+          canonical = serializeCanonicalJsonValue(
+            node.payload,
+            depth + 1,
+            resolved.maxDepth,
+            visiting
+          );
+        } catch (err) {
+          if (err instanceof TaintVerificationError) {
+            setInvalid(
+              err.code,
+              err.reason,
+              err.code === 'TAINT_LIMIT_EXCEEDED'
+            );
+          } else {
+            setInvalid('TAINT_METADATA_INVALID', 'failed to digest nested payload');
+          }
+          visiting.delete(node);
+          return { found: false, maxTier: null };
+        }
+        const computed = createHash('sha256')
+          .update(canonical, 'utf8')
+          .digest('hex');
+        if (computed !== verified.payloadDigest) {
+          setInvalid(
+            'TAINT_DIGEST_MISMATCH',
+            'nested payloadDigest does not match actual payload contents'
+          );
+          visiting.delete(node);
+          return { found: false, maxTier: null };
+        }
+      }
+
+      recordVerifiedMeta(verified);
+      mergeLocal(false, verified.trustTier);
+
+      // Step 3: traverse inner payload ONCE using the shared visiting set & depth + 1.
+      const inner = visit(node.payload, depth + 1);
+      if (invalidNodeReason || limitExceeded) {
         visiting.delete(node);
-        return;
+        return { found: false, maxTier: null };
       }
-      for (const innerNode of innerScan.taintedNodes) {
-        recordVerifiedMeta(innerNode);
-      }
-      if (innerScan.foundUntrustedEnvelope) {
+      if (inner.found) {
         if (verified.trustTier !== 'untrusted') {
           setInvalid(
             'TAINT_TRUST_FORGERY_DENIED',
             `nested payload claiming trustTier "${verified.trustTier}" contains untrusted envelope markers`
           );
           visiting.delete(node);
-          return;
+          return { found: false, maxTier: null };
         }
-        foundUntrustedEnvelope = true;
-        maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
+        mergeLocal(true, 'untrusted');
       }
       if (
-        innerScan.maxTrustTier !== null &&
-        trustRank(innerScan.maxTrustTier) > trustRank(verified.trustTier)
+        inner.maxTier !== null &&
+        trustRank(inner.maxTier) > trustRank(verified.trustTier)
       ) {
         setInvalid(
           'TAINT_TRUST_FORGERY_DENIED',
-          `nested payload claiming trustTier "${verified.trustTier}" embeds "${innerScan.maxTrustTier}" tainted content`
+          `nested payload claiming trustTier "${verified.trustTier}" embeds "${inner.maxTier}" tainted content`
         );
         visiting.delete(node);
-        return;
+        return { found: false, maxTier: null };
       }
+      mergeLocal(false, inner.maxTier);
       visiting.delete(node);
-      return;
+      return { found: localFound, maxTier: localMaxTier };
     }
 
     // Case 2: raw TaintMetadata object directly embedded (B7(1): return immediately so origins aren't rescanned).
@@ -1245,31 +1285,39 @@ export function scanNestedTaint(
           check.code === 'TAINT_LIMIT_EXCEEDED'
         );
         visiting.delete(node);
-        return;
+        return { found: false, maxTier: null };
       }
-      recordVerifiedMeta(node as unknown as TaintMetadata);
+      const verified = node as unknown as TaintMetadata;
+      recordVerifiedMeta(verified);
       visiting.delete(node);
-      return;
+      return { found: false, maxTier: verified.trustTier };
     }
 
     // Case 3: heuristic untrusted taint hint on plain object.
     if (hasUntrustedTaintHint(node)) {
-      foundUntrustedEnvelope = true;
-      maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
+      mergeLocal(true, 'untrusted');
     }
 
     // Scan BOTH keys and values (B3(1)).
     for (const key of Object.keys(node)) {
       if (hasUntrustedEnvelopeMarker(key)) {
-        foundUntrustedEnvelope = true;
-        maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
+        mergeLocal(true, 'untrusted');
       }
-      visit(node[key], depth + 1);
+      const sub = visit(node[key], depth + 1);
+      mergeLocal(sub.found, sub.maxTier);
+      if (limitExceeded || invalidNodeReason) {
+        break;
+      }
     }
     visiting.delete(node);
+    return { found: localFound, maxTier: localMaxTier };
   };
 
-  visit(value, 0);
+  const root = visit(value, 0);
+  foundUntrustedEnvelope = root.found;
+  if (root.maxTier !== null) {
+    maxTier = maxTier ? maxTrustTier(maxTier, root.maxTier) : root.maxTier;
+  }
 
   return {
     foundUntrustedEnvelope,
