@@ -634,7 +634,7 @@ function extractUrlsLinear(text: string): string[] {
 }
 
 const ANSI_ESCAPE_RE =
-  /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c|$)|[\x1b\x9b]/g;
+  /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c)|[\x1b\x9b]/g;
 const UTF8_LENIENT_DECODER = new TextDecoder('utf-8', { fatal: false });
 
 function isInvisibleOrSmuggledCodePoint(cp: number): boolean {

@@ -384,7 +384,7 @@ def _is_scheme_char(code: int) -> bool:
 
 
 _ANSI_ESCAPE_RE = re.compile(
-    r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c|$)|[\x1b\x9b]"
+    r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c)|[\x1b\x9b]"
 )
 
 
