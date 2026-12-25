@@ -150,7 +150,7 @@ export interface HandoffTaintedPayloadOptions extends TaintLimits {
 export interface VerifyTaintOptions extends TaintLimits {
   /** Optional payload value checked against `payloadDigest` and inspected for embedded trust forgery. */
   payload?: unknown;
-  /** Optional previous taint metadata to enforce monotonic transition (no downgrade, dropped tags/origins/hops). */
+  /** Optional previous taint metadata to enforce monotonic transition (no downgrade, dropped tags/origins/hops, or replay). */
   previous?: TaintMetadata;
   /** Require `payloadDigest` to be present on verified metadata. Defaults to `false`. */
   requirePayloadDigest?: boolean;
@@ -175,6 +175,7 @@ export interface NestedTaintScanResult {
   readonly taintedNodes: readonly TaintMetadata[];
   readonly maxTrustTier: TaintTrustTier | null;
   readonly invalidNodeReason?: string;
+  readonly invalidNodeCode?: TaintDenyCode;
   readonly limitExceeded?: boolean;
 }
 
@@ -203,9 +204,10 @@ export class TaintVerificationError extends Error {
 
 const HEX64_LOWER_RE = /^[0-9a-f]{64}$/;
 const ISO_8601_TIMESTAMP_RE =
-  /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60)(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+  /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):([0-5]\d):([0-5]\d|60)(?:\.(\d{1,9}))?(Z|([+-])([01]\d|2[0-3]):([0-5]\d))$/;
 const VALID_TAINT_TAG_RE = /^[a-z][a-z0-9_.:-]{0,63}$/;
-const UNTRUSTED_DATA_TAG_RE = /<\s*\/?\s*untrusted_data(?=[\s/>\x00-\x1f\x7f]|$)/i;
+const ENVELOPE_HEADER_PREFIX = '[UNTRUSTED EXTERNAL DATA';
+const UNTRUSTED_DATA_TOKEN = 'untrusted_data';
 
 const VALID_TRUST_TIERS = new Set<string>(['trusted', 'internal', 'untrusted']);
 const VALID_ORIGIN_KINDS = new Set<string>([
@@ -253,6 +255,8 @@ const EXPECTED_HOP_KEYS = new Set<string>([
   'prevDigest',
 ]);
 
+const EXPECTED_WRAPPER_KEYS = new Set<string>(['payload', 'taint']);
+
 interface ResolvedLimits {
   maxDepth: number;
   maxHops: number;
@@ -263,20 +267,75 @@ interface ResolvedLimits {
   maxNonceLength: number;
 }
 
-function resolveLimits(limits?: TaintLimits): ResolvedLimits {
+function hasOwn(obj: object, key: string): boolean {
+  return Object.hasOwn(obj, key);
+}
+
+function fail(
+  code: TaintDenyCode,
+  reason: string,
+  extra?: { trustTier?: TaintTrustTier; untrustedOrigin?: boolean }
+): TaintVerificationResult {
   return {
-    maxDepth: limits?.maxDepth ?? DEFAULT_MAX_TAINT_DEPTH,
-    maxHops: limits?.maxHops ?? DEFAULT_MAX_TAINT_HOPS,
-    maxOrigins: limits?.maxOrigins ?? DEFAULT_MAX_TAINT_ORIGINS,
-    maxTags: limits?.maxTags ?? DEFAULT_MAX_TAINT_TAGS,
-    maxFieldLength: limits?.maxFieldLength ?? DEFAULT_MAX_TAINT_FIELD_LENGTH,
-    maxTagLength: limits?.maxTagLength ?? DEFAULT_MAX_TAG_LENGTH,
-    maxNonceLength: limits?.maxNonceLength ?? DEFAULT_MAX_NONCE_LENGTH,
+    valid: false,
+    code,
+    reason,
+    ...(extra?.trustTier !== undefined ? { trustTier: extra.trustTier } : {}),
+    ...(extra?.untrustedOrigin !== undefined
+      ? { untrustedOrigin: extra.untrustedOrigin }
+      : {}),
   };
 }
 
-function compareAscii(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+function resolveLimits(
+  limits?: TaintLimits
+): { ok: true; value: ResolvedLimits } | { ok: false; result: TaintVerificationResult } {
+  const entries: [keyof ResolvedLimits, unknown][] = [
+    ['maxDepth', limits?.maxDepth ?? DEFAULT_MAX_TAINT_DEPTH],
+    ['maxHops', limits?.maxHops ?? DEFAULT_MAX_TAINT_HOPS],
+    ['maxOrigins', limits?.maxOrigins ?? DEFAULT_MAX_TAINT_ORIGINS],
+    ['maxTags', limits?.maxTags ?? DEFAULT_MAX_TAINT_TAGS],
+    ['maxFieldLength', limits?.maxFieldLength ?? DEFAULT_MAX_TAINT_FIELD_LENGTH],
+    ['maxTagLength', limits?.maxTagLength ?? DEFAULT_MAX_TAG_LENGTH],
+    ['maxNonceLength', limits?.maxNonceLength ?? DEFAULT_MAX_NONCE_LENGTH],
+  ];
+  const out = {} as ResolvedLimits;
+  for (const [name, raw] of entries) {
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
+      return {
+        ok: false,
+        result: fail(
+          'TAINT_METADATA_INVALID',
+          `limit "${name}" must be a finite positive integer`
+        ),
+      };
+    }
+    out[name] = raw;
+  }
+  return { ok: true, value: out };
+}
+
+function resolveLimitsOrThrow(limits?: TaintLimits): ResolvedLimits {
+  const resolved = resolveLimits(limits);
+  if (!resolved.ok) {
+    throw new TaintVerificationError(resolved.result);
+  }
+  return resolved.value;
+}
+
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const cpA = a.codePointAt(i)!;
+    const cpB = b.codePointAt(j)!;
+    if (cpA !== cpB) {
+      return cpA < cpB ? -1 : 1;
+    }
+    i += cpA > 0xffff ? 2 : 1;
+    j += cpB > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
 }
 
 function trustRank(tier: TaintTrustTier): number {
@@ -295,28 +354,164 @@ function maxTrustTier(a: TaintTrustTier, b: TaintTrustTier): TaintTrustTier {
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
+function isBidiOrInvisibleOrVariationCodePoint(cp: number): boolean {
+  return (
+    cp === 0x00ad ||
+    cp === 0x034f ||
+    cp === 0x061c ||
+    cp === 0x180e ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x2064) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0000 && cp <= 0xe007f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  );
+}
+
+function isControlOrSeparatorCodePoint(cp: number): boolean {
+  return (
+    cp < 0x20 ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x2028 ||
+    cp === 0x2029
+  );
+}
+
+function isNonWhitespaceStripCodePoint(cp: number): boolean {
+  if (isBidiOrInvisibleOrVariationCodePoint(cp)) {
+    return true;
   }
-  return false;
+  if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
+    return false;
+  }
+  return isControlOrSeparatorCodePoint(cp);
+}
+
+function stripSmuggledCharsForMarkerScan(input: string): string {
+  let out = '';
+  let changed = false;
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (isNonWhitespaceStripCodePoint(cp)) {
+      changed = true;
+    } else if (changed) {
+      out += input.slice(i, i + step);
+    }
+    i += step;
+  }
+  if (!changed) {
+    return input;
+  }
+  // Rebuild from start if we delayed buffering before the first stripped char.
+  out = '';
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (!isNonWhitespaceStripCodePoint(cp)) {
+      out += input.slice(i, i + step);
+    }
+    i += step;
+  }
+  return out;
 }
 
 function hasSpoofCharacters(value: string): boolean {
-  if (hasControlChar(value) || hasInvisibleCharacters(value)) {
+  if (hasInvisibleCharacters(value)) {
     return true;
+  }
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (
+      isControlOrSeparatorCodePoint(cp) ||
+      isBidiOrInvisibleOrVariationCodePoint(cp)
+    ) {
+      return true;
+    }
+    i += step;
   }
   if (value.includes('<') || value.includes('>')) {
     return true;
   }
   if (value.includes(UNTRUSTED_ENVELOPE_HEADER)) {
     return true;
+  }
+  const stripped = stripSmuggledCharsForMarkerScan(value);
+  if (stripped.toUpperCase().includes(ENVELOPE_HEADER_PREFIX)) {
+    return true;
+  }
+  return false;
+}
+
+function isWhitespaceCharCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/**
+ * Strictly O(N) linear-time scanner for `<untrusted_data` / `</untrusted_data` tags.
+ * Completely avoids regex backtracking on adversarial inputs like `"<" + " ".repeat(N) + "x"`.
+ */
+function hasUntrustedDataTagLinear(text: string): boolean {
+  const len = text.length;
+  let pos = text.indexOf('<');
+  while (pos !== -1) {
+    let i = pos + 1;
+    while (i < len && isWhitespaceCharCode(text.charCodeAt(i))) {
+      i++;
+    }
+    if (i < len && text.charCodeAt(i) === 0x2f /* '/' */) {
+      i++;
+      while (i < len && isWhitespaceCharCode(text.charCodeAt(i))) {
+        i++;
+      }
+    }
+    if (i + UNTRUSTED_DATA_TOKEN.length <= len) {
+      const candidate = text.slice(i, i + UNTRUSTED_DATA_TOKEN.length).toLowerCase();
+      if (candidate === UNTRUSTED_DATA_TOKEN) {
+        const afterIdx = i + UNTRUSTED_DATA_TOKEN.length;
+        if (afterIdx === len) {
+          return true;
+        }
+        const nextCode = text.charCodeAt(afterIdx);
+        if (
+          isWhitespaceCharCode(nextCode) ||
+          nextCode === 0x2f /* '/' */ ||
+          nextCode === 0x3e /* '>' */ ||
+          nextCode < 0x20 ||
+          nextCode === 0x7f
+        ) {
+          return true;
+        }
+      }
+    }
+    pos = text.indexOf('<', pos + 1);
   }
   return false;
 }
@@ -325,29 +520,28 @@ function hasUntrustedEnvelopeMarker(text: string): boolean {
   if (!text) {
     return false;
   }
-  if (text.includes(UNTRUSTED_ENVELOPE_HEADER)) {
+  if (
+    text.includes(UNTRUSTED_ENVELOPE_HEADER) ||
+    text.toUpperCase().includes(ENVELOPE_HEADER_PREFIX)
+  ) {
     return true;
   }
-  if (text.includes('<') && UNTRUSTED_DATA_TAG_RE.test(text)) {
+  if (text.includes('<') && hasUntrustedDataTagLinear(text)) {
     return true;
+  }
+  const stripped = stripSmuggledCharsForMarkerScan(text);
+  if (stripped !== text) {
+    if (
+      stripped.includes(UNTRUSTED_ENVELOPE_HEADER) ||
+      stripped.toUpperCase().includes(ENVELOPE_HEADER_PREFIX)
+    ) {
+      return true;
+    }
+    if (stripped.includes('<') && hasUntrustedDataTagLinear(stripped)) {
+      return true;
+    }
   }
   return false;
-}
-
-function fail(
-  code: TaintDenyCode,
-  reason: string,
-  extra?: { trustTier?: TaintTrustTier; untrustedOrigin?: boolean }
-): TaintVerificationResult {
-  return {
-    valid: false,
-    code,
-    reason,
-    ...(extra?.trustTier !== undefined ? { trustTier: extra.trustTier } : {}),
-    ...(extra?.untrustedOrigin !== undefined
-      ? { untrustedOrigin: extra.untrustedOrigin }
-      : {}),
-  };
 }
 
 function validateProvenanceString(
@@ -385,6 +579,15 @@ function validateProvenanceString(
       ),
     };
   }
+  if (raw.trim() !== raw) {
+    return {
+      ok: false,
+      result: fail(
+        'TAINT_SPOOF_DETECTED',
+        `${fieldName} must not contain leading or trailing whitespace`
+      ),
+    };
+  }
   return { ok: true, value: raw };
 }
 
@@ -417,11 +620,63 @@ function validateOptionalHexDigest(
   return { ok: true, value: raw };
 }
 
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    default:
+      return 31;
+  }
+}
+
+function parseIsoTimestampToUtcNanos(raw: string): bigint | null {
+  const m = ISO_8601_TIMESTAMP_RE.exec(raw);
+  if (!m) {
+    return null;
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const fracStr = (m[7] ?? '').padEnd(9, '0');
+  const fracNanos = BigInt(fracStr);
+
+  if (day < 1 || day > daysInMonth(year, month)) {
+    return null;
+  }
+
+  let offsetSeconds = 0;
+  if (m[8] !== 'Z') {
+    const sign = m[9] === '-' ? -1 : 1;
+    const offH = Number(m[10]);
+    const offM = Number(m[11]);
+    offsetSeconds = sign * (offH * 3600 + offM * 60);
+  }
+
+  // Convert date/time (handling leap second :60 safely) to UTC epoch nanoseconds.
+  const baseSecond = second === 60 ? 59 : second;
+  const leapBonus = second === 60 ? 1_000_000_000n : 0n;
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, baseSecond, 0);
+  const utcSeconds = BigInt(Math.floor(utcMs / 1000)) - BigInt(offsetSeconds);
+  return utcSeconds * 1_000_000_000n + fracNanos + leapBonus;
+}
+
 function validateTimestamp(
   raw: unknown,
   fieldName: string
 ): { ok: true; value: string } | { ok: false; result: TaintVerificationResult } {
-  if (typeof raw !== 'string' || !ISO_8601_TIMESTAMP_RE.test(raw)) {
+  if (typeof raw !== 'string' || parseIsoTimestampToUtcNanos(raw) === null) {
     return {
       ok: false,
       result: fail(
@@ -485,7 +740,12 @@ function normalizeTags(
   limits: ResolvedLimits
 ): string[] {
   const seen = new Set<string>();
-  if (rawTags) {
+  if (rawTags !== undefined) {
+    if (!Array.isArray(rawTags)) {
+      throw new TaintVerificationError(
+        fail('TAINT_METADATA_INVALID', 'tags must be an array of strings')
+      );
+    }
     for (const rawTag of rawTags) {
       const checked = validateTag(rawTag, limits.maxTagLength);
       if (!checked.ok) {
@@ -505,7 +765,7 @@ function normalizeTags(
       )
     );
   }
-  const sorted = Array.from(seen).sort(compareAscii);
+  const sorted = Array.from(seen).sort(compareCodePoints);
   if (sorted.length > limits.maxTags) {
     throw new TaintVerificationError(
       fail(
@@ -564,21 +824,20 @@ function serializeCanonicalJsonValue(
     seen.delete(value);
     return `[${items.join(',')}]`;
   }
-  if (typeof value === 'object') {
+  if (isPlainRecord(value)) {
     if (seen.has(value)) {
       throw new TaintVerificationError(
         fail('TAINT_LIMIT_EXCEEDED', 'payload contains circular reference')
       );
     }
     seen.add(value);
-    const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec)
-      .filter((k) => rec[k] !== undefined && typeof rec[k] !== 'function')
-      .sort(compareAscii);
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined && typeof value[k] !== 'function')
+      .sort(compareCodePoints);
     const entries = keys.map(
       (k) =>
         `${encodeCanonicalJsonString(k)}:${serializeCanonicalJsonValue(
-          rec[k],
+          value[k],
           depth + 1,
           maxDepth,
           seen
@@ -588,23 +847,28 @@ function serializeCanonicalJsonValue(
     return `{${entries.join(',')}}`;
   }
   throw new TaintVerificationError(
-    fail('TAINT_METADATA_INVALID', `unsupported payload type: ${typeof value}`)
+    fail(
+      'TAINT_METADATA_INVALID',
+      `unsupported non-plain payload type: ${
+        typeof value === 'object' ? Object.prototype.toString.call(value) : typeof value
+      }`
+    )
   );
 }
 
 /**
  * Computes a deterministic 64-hex lowercase SHA-256 digest over a JSON-serializable payload.
- * Fails closed on circular references, non-finite floats, or depth overflow.
+ * Fails closed on circular references, non-finite floats, non-plain containers, or depth overflow.
  */
 export function computePayloadDigest(
   payload: unknown,
   limits?: Pick<TaintLimits, 'maxDepth'>
 ): string {
-  const maxDepth = limits?.maxDepth ?? DEFAULT_MAX_TAINT_DEPTH;
+  const resolved = resolveLimitsOrThrow(limits);
   const canonical = serializeCanonicalJsonValue(
     payload,
     0,
-    maxDepth,
+    resolved.maxDepth,
     new WeakSet<object>()
   );
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -680,9 +944,7 @@ export function computeTaintDigest(metadata: Omit<TaintMetadata, 'digest'>): str
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
-function buildFinalMetadata(
-  base: Omit<TaintMetadata, 'digest'>
-): TaintMetadata {
+function buildFinalMetadata(base: Omit<TaintMetadata, 'digest'>): TaintMetadata {
   return {
     schemaVersion: base.schemaVersion,
     trustTier: base.trustTier,
@@ -707,7 +969,7 @@ function deduplicateAndSortOrigins(
     }
   }
   const sorted = Array.from(map.entries())
-    .sort(([a], [b]) => compareAscii(a, b))
+    .sort(([a], [b]) => compareCodePoints(a, b))
     .map(([, val]) => val);
   if (sorted.length > maxOrigins) {
     throw new TaintVerificationError(
@@ -722,56 +984,111 @@ function deduplicateAndSortOrigins(
 
 function isExactTaintMetadataShape(value: Record<string, unknown>): boolean {
   return (
-    'schemaVersion' in value &&
-    'trustTier' in value &&
-    'untrustedOrigin' in value &&
-    'tags' in value &&
-    'origins' in value &&
-    'hops' in value &&
-    'digest' in value
+    hasOwn(value, 'schemaVersion') &&
+    hasOwn(value, 'trustTier') &&
+    hasOwn(value, 'untrustedOrigin') &&
+    hasOwn(value, 'tags') &&
+    hasOwn(value, 'origins') &&
+    hasOwn(value, 'hops') &&
+    hasOwn(value, 'digest')
   );
 }
 
 function hasUntrustedTaintHint(value: Record<string, unknown>): boolean {
-  if (value.untrustedOrigin === true || value.untrusted_origin === true) {
+  const uo = hasOwn(value, 'untrustedOrigin')
+    ? value.untrustedOrigin
+    : hasOwn(value, 'untrusted_origin')
+      ? value.untrusted_origin
+      : undefined;
+  if (uo === true) {
     return true;
   }
-  if (value.trustTier === 'untrusted' || value.trust_tier === 'untrusted') {
+  if (typeof uo === 'string' && uo.trim().toLowerCase() === 'true') {
     return true;
   }
-  if (value.trust === 'untrusted') {
-    return true;
+
+  for (const key of ['trustTier', 'trust_tier', 'trust'] as const) {
+    if (hasOwn(value, key)) {
+      const val = value[key];
+      if (typeof val === 'string' && val.trim().toLowerCase() === 'untrusted') {
+        return true;
+      }
+    }
   }
-  if (Array.isArray(value.tags) && value.tags.includes(UNTRUSTED_ORIGIN_TAG)) {
-    return true;
+
+  if (hasOwn(value, 'tags') && Array.isArray(value.tags)) {
+    for (const tag of value.tags) {
+      if (typeof tag === 'string' && tag.trim().toLowerCase() === UNTRUSTED_ORIGIN_TAG) {
+        return true;
+      }
+    }
   }
   return false;
 }
 
 /**
- * Recursively scans a payload value (bounded depth, cycle-safe) for nested tainted objects
- * or untrusted envelope markers (`UNTRUSTED_ENVELOPE_HEADER` / `<untrusted_data>`).
+ * Recursively scans a payload value (bounded depth, cycle-safe) for nested tainted objects,
+ * object keys, non-plain container smuggling, or untrusted envelope markers.
  */
 export function scanNestedTaint(
   value: unknown,
   limits?: Pick<TaintLimits, 'maxDepth'> & TaintLimits
 ): NestedTaintScanResult {
-  const resolved = resolveLimits(limits);
+  const resolvedRes = resolveLimits(limits);
+  if (!resolvedRes.ok) {
+    return {
+      foundUntrustedEnvelope: false,
+      taintedNodes: [],
+      maxTrustTier: null,
+      invalidNodeReason: resolvedRes.result.reason,
+      invalidNodeCode: resolvedRes.result.code,
+      limitExceeded: true,
+    };
+  }
+  const resolved = resolvedRes.value;
   const taintedNodes: TaintMetadata[] = [];
   const seenDigest = new Set<string>();
   const visiting = new WeakSet<object>();
   let foundUntrustedEnvelope = false;
   let maxTier: TaintTrustTier | null = null;
   let invalidNodeReason: string | undefined;
+  let invalidNodeCode: TaintDenyCode | undefined;
   let limitExceeded = false;
+
+  const setInvalid = (
+    code: TaintDenyCode,
+    reason: string,
+    isLimit = false
+  ): void => {
+    if (!invalidNodeReason) {
+      invalidNodeCode = code;
+      invalidNodeReason = reason;
+    }
+    if (isLimit) {
+      limitExceeded = true;
+    }
+  };
+
+  const recordVerifiedMeta = (verified: TaintMetadata): void => {
+    if (!seenDigest.has(verified.digest)) {
+      seenDigest.add(verified.digest);
+      taintedNodes.push(verified);
+    }
+    maxTier = maxTier
+      ? maxTrustTier(maxTier, verified.trustTier)
+      : verified.trustTier;
+  };
 
   const visit = (node: unknown, depth: number): void => {
     if (limitExceeded || invalidNodeReason) {
       return;
     }
     if (depth > resolved.maxDepth) {
-      limitExceeded = true;
-      invalidNodeReason = `payload nesting depth exceeds limit of ${resolved.maxDepth}`;
+      setInvalid(
+        'TAINT_LIMIT_EXCEEDED',
+        `payload nesting depth exceeds limit of ${resolved.maxDepth}`,
+        true
+      );
       return;
     }
     if (typeof node === 'string') {
@@ -781,17 +1098,33 @@ export function scanNestedTaint(
       }
       return;
     }
-    if (node === null || typeof node !== 'object') {
+    if (
+      node === null ||
+      node === undefined ||
+      typeof node === 'boolean' ||
+      typeof node === 'number' ||
+      typeof node === 'bigint'
+    ) {
+      return;
+    }
+    if (typeof node !== 'object') {
+      setInvalid(
+        'TAINT_METADATA_INVALID',
+        `unsupported payload type "${typeof node}"`
+      );
       return;
     }
     if (visiting.has(node)) {
-      limitExceeded = true;
-      invalidNodeReason = 'payload contains circular reference';
+      setInvalid(
+        'TAINT_LIMIT_EXCEEDED',
+        'payload contains circular reference',
+        true
+      );
       return;
     }
-    visiting.add(node);
 
     if (Array.isArray(node)) {
+      visiting.add(node);
       for (const item of node) {
         visit(item, depth + 1);
       }
@@ -799,47 +1132,139 @@ export function scanNestedTaint(
       return;
     }
 
-    const rec = node as Record<string, unknown>;
-    if (isPlainRecord(rec.taint) && isExactTaintMetadataShape(rec.taint)) {
-      const check = verifyTaintMetadata(rec.taint, resolved);
-      if (!check.valid) {
-        invalidNodeReason = `nested taint metadata invalid (${check.code}): ${check.reason}`;
+    if (!isPlainRecord(node)) {
+      setInvalid(
+        'TAINT_METADATA_INVALID',
+        `unsupported non-plain container type "${Object.prototype.toString.call(node)}"`
+      );
+      return;
+    }
+
+    visiting.add(node);
+
+    // Case 1: nested `{ payload, taint }` wrapper.
+    const ownTaint = hasOwn(node, 'taint') ? node.taint : undefined;
+    if (isPlainRecord(ownTaint) && isExactTaintMetadataShape(ownTaint)) {
+      const ownKeys = Object.keys(node);
+      for (const key of ownKeys) {
+        if (!EXPECTED_WRAPPER_KEYS.has(key)) {
+          setInvalid(
+            'TAINT_METADATA_INVALID',
+            `unexpected nested wrapper field "${key}"`
+          );
+          visiting.delete(node);
+          return;
+        }
+      }
+      if (!hasOwn(node, 'payload')) {
+        setInvalid(
+          'TAINT_METADATA_INVALID',
+          'nested tainted wrapper is missing payload field'
+        );
         visiting.delete(node);
         return;
       }
-      const verified = rec.taint as unknown as TaintMetadata;
-      if (!seenDigest.has(verified.digest)) {
-        seenDigest.add(verified.digest);
-        taintedNodes.push(verified);
-      }
-      maxTier = maxTier
-        ? maxTrustTier(maxTier, verified.trustTier)
-        : verified.trustTier;
-    } else if (isExactTaintMetadataShape(rec)) {
-      const check = verifyTaintMetadata(rec, resolved);
+      const check = verifyTaintMetadataCore(ownTaint, resolved, {
+        hasPayload: true,
+        payload: node.payload,
+      });
       if (!check.valid) {
-        invalidNodeReason = `nested taint metadata invalid (${check.code}): ${check.reason}`;
+        setInvalid(
+          check.code ?? 'TAINT_METADATA_INVALID',
+          `nested taint metadata invalid (${check.code}): ${check.reason}`,
+          check.code === 'TAINT_LIMIT_EXCEEDED'
+        );
         visiting.delete(node);
         return;
       }
-      const verified = rec as unknown as TaintMetadata;
-      if (!seenDigest.has(verified.digest)) {
-        seenDigest.add(verified.digest);
-        taintedNodes.push(verified);
+      const verified = ownTaint as unknown as TaintMetadata;
+      recordVerifiedMeta(verified);
+
+      // Recursively scan inner payload to catch nested forgery/tampering even inside untrusted outer wrappers.
+      const remainingDepth = resolved.maxDepth - depth - 1;
+      const innerScan: NestedTaintScanResult =
+        remainingDepth < 0
+          ? {
+              foundUntrustedEnvelope: false,
+              taintedNodes: [],
+              maxTrustTier: null,
+              invalidNodeReason: `payload nesting depth exceeds limit of ${resolved.maxDepth}`,
+              invalidNodeCode: 'TAINT_LIMIT_EXCEEDED',
+              limitExceeded: true,
+            }
+          : scanNestedTaint(node.payload, {
+              ...resolved,
+              maxDepth: remainingDepth,
+            });
+      if (innerScan.invalidNodeReason) {
+        setInvalid(
+          innerScan.invalidNodeCode ?? 'TAINT_METADATA_INVALID',
+          innerScan.invalidNodeReason,
+          innerScan.limitExceeded === true
+        );
+        visiting.delete(node);
+        return;
       }
-      maxTier = maxTier
-        ? maxTrustTier(maxTier, verified.trustTier)
-        : verified.trustTier;
-    } else if (hasUntrustedTaintHint(rec)) {
+      for (const innerNode of innerScan.taintedNodes) {
+        recordVerifiedMeta(innerNode);
+      }
+      if (innerScan.foundUntrustedEnvelope) {
+        if (verified.trustTier !== 'untrusted') {
+          setInvalid(
+            'TAINT_TRUST_FORGERY_DENIED',
+            `nested payload claiming trustTier "${verified.trustTier}" contains untrusted envelope markers`
+          );
+          visiting.delete(node);
+          return;
+        }
+        foundUntrustedEnvelope = true;
+        maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
+      }
+      if (
+        innerScan.maxTrustTier !== null &&
+        trustRank(innerScan.maxTrustTier) > trustRank(verified.trustTier)
+      ) {
+        setInvalid(
+          'TAINT_TRUST_FORGERY_DENIED',
+          `nested payload claiming trustTier "${verified.trustTier}" embeds "${innerScan.maxTrustTier}" tainted content`
+        );
+        visiting.delete(node);
+        return;
+      }
+      visiting.delete(node);
+      return;
+    }
+
+    // Case 2: raw TaintMetadata object directly embedded (B7(1): return immediately so origins aren't rescanned).
+    if (isExactTaintMetadataShape(node)) {
+      const check = verifyTaintMetadataCore(node, resolved, { hasPayload: false });
+      if (!check.valid) {
+        setInvalid(
+          check.code ?? 'TAINT_METADATA_INVALID',
+          `nested taint metadata invalid (${check.code}): ${check.reason}`,
+          check.code === 'TAINT_LIMIT_EXCEEDED'
+        );
+        visiting.delete(node);
+        return;
+      }
+      recordVerifiedMeta(node as unknown as TaintMetadata);
+      visiting.delete(node);
+      return;
+    }
+
+    // Case 3: heuristic untrusted taint hint on plain object.
+    if (hasUntrustedTaintHint(node)) {
       foundUntrustedEnvelope = true;
       maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
     }
 
-    for (const key of Object.keys(rec)) {
-      if (key === 'taint' && isPlainRecord(rec.taint) && isExactTaintMetadataShape(rec.taint)) {
-        continue;
+    // Scan BOTH keys and values (B3(1)).
+    for (const key of Object.keys(node)) {
+      if (hasUntrustedEnvelopeMarker(key)) {
+        foundUntrustedEnvelope = true;
+        maxTier = maxTier ? maxTrustTier(maxTier, 'untrusted') : 'untrusted';
       }
-      visit(rec[key], depth + 1);
+      visit(node[key], depth + 1);
     }
     visiting.delete(node);
   };
@@ -851,6 +1276,7 @@ export function scanNestedTaint(
     taintedNodes,
     maxTrustTier: maxTier,
     ...(invalidNodeReason !== undefined ? { invalidNodeReason } : {}),
+    ...(invalidNodeCode !== undefined ? { invalidNodeCode } : {}),
     ...(limitExceeded ? { limitExceeded: true } : {}),
   };
 }
@@ -863,7 +1289,7 @@ export function tagUntrustedOrigin<T>(
   payload: T,
   options: TagUntrustedOriginOptions
 ): TaintedPayload<T> {
-  const limits = resolveLimits(options);
+  const limits = resolveLimitsOrThrow(options);
   const source = validateProvenanceString(
     options.source,
     'source',
@@ -873,7 +1299,10 @@ export function tagUntrustedOrigin<T>(
 
   if (!VALID_ORIGIN_KINDS.has(options.channel)) {
     throw new TaintVerificationError(
-      fail('TAINT_METADATA_INVALID', `invalid origin channel "${String(options.channel)}"`)
+      fail(
+        'TAINT_METADATA_INVALID',
+        `invalid origin channel "${String(options.channel)}"`
+      )
     );
   }
 
@@ -977,7 +1406,7 @@ export function tagTrustedPayload<T>(
   payload: T,
   options: TagTrustedPayloadOptions
 ): TaintedPayload<T> {
-  const limits = resolveLimits(options);
+  const limits = resolveLimitsOrThrow(options);
   const trustTier: 'trusted' | 'internal' = options.trustTier ?? 'trusted';
   if (trustTier !== 'trusted' && trustTier !== 'internal') {
     throw new TaintVerificationError(
@@ -998,7 +1427,10 @@ export function tagTrustedPayload<T>(
   const channel: 'system' | 'user' | 'agent' = options.channel ?? 'system';
   if (channel !== 'system' && channel !== 'user' && channel !== 'agent') {
     throw new TaintVerificationError(
-      fail('TAINT_METADATA_INVALID', `invalid trusted origin channel "${String(channel)}"`)
+      fail(
+        'TAINT_METADATA_INVALID',
+        `invalid trusted origin channel "${String(channel)}"`
+      )
     );
   }
 
@@ -1026,14 +1458,13 @@ export function tagTrustedPayload<T>(
   if (!nonce.ok) throw new TaintVerificationError(nonce.result);
 
   const scan = scanNestedTaint(payload, limits);
-  if (scan.limitExceeded) {
-    throw new TaintVerificationError(
-      fail('TAINT_LIMIT_EXCEEDED', scan.invalidNodeReason ?? 'payload limit exceeded')
-    );
-  }
   if (scan.invalidNodeReason) {
     throw new TaintVerificationError(
-      fail('TAINT_METADATA_INVALID', scan.invalidNodeReason)
+      fail(
+        scan.invalidNodeCode ??
+          (scan.limitExceeded ? 'TAINT_LIMIT_EXCEEDED' : 'TAINT_METADATA_INVALID'),
+        scan.invalidNodeReason
+      )
     );
   }
   if (
@@ -1088,7 +1519,7 @@ function unwrapTaintInput(
   input: TaintMetadata | TaintedPayload<unknown>,
   limits: ResolvedLimits
 ): TaintMetadata {
-  if (isPlainRecord(input) && 'taint' in input && 'payload' in input) {
+  if (isPlainRecord(input) && hasOwn(input, 'taint') && hasOwn(input, 'payload')) {
     const res = verifyTaintedPayload(input, limits);
     if (!res.valid) {
       throw new TaintVerificationError(res);
@@ -1106,7 +1537,7 @@ function computeParentPrevDigest(inputs: readonly TaintMetadata[]): string {
   if (inputs.length === 1) {
     return inputs[0]!.digest;
   }
-  const sortedDigests = inputs.map((item) => item.digest).sort(compareAscii);
+  const sortedDigests = inputs.map((item) => item.digest).sort(compareCodePoints);
   const canonical = `[${sortedDigests.map(encodeCanonicalJsonString).join(',')}]`;
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -1124,7 +1555,7 @@ export function mergeTaintMetadata(
   inputs: readonly (TaintMetadata | TaintedPayload<unknown>)[],
   options: MergeTaintOptions
 ): TaintMetadata {
-  const limits = resolveLimits(options);
+  const limits = resolveLimitsOrThrow(options);
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new TaintVerificationError(
       fail('TAINT_METADATA_MISSING', 'mergeTaintMetadata requires at least one input')
@@ -1184,7 +1615,12 @@ export function mergeTaintMetadata(
     }
   }
 
-  if (options.extraTags) {
+  if (options.extraTags !== undefined) {
+    if (!Array.isArray(options.extraTags)) {
+      throw new TaintVerificationError(
+        fail('TAINT_METADATA_INVALID', 'extraTags must be an array of strings')
+      );
+    }
     for (const rawTag of options.extraTags) {
       const checked = validateTag(rawTag, limits.maxTagLength);
       if (!checked.ok) {
@@ -1204,7 +1640,7 @@ export function mergeTaintMetadata(
     tagSet.add(UNTRUSTED_ORIGIN_TAG);
   }
 
-  const tags = Array.from(tagSet).sort(compareAscii);
+  const tags = Array.from(tagSet).sort(compareCodePoints);
   if (tags.length > limits.maxTags) {
     throw new TaintVerificationError(
       fail(
@@ -1217,7 +1653,7 @@ export function mergeTaintMetadata(
   const origins = deduplicateAndSortOrigins(allOrigins, limits.maxOrigins);
 
   const ancestorHops = Array.from(hopMap.entries())
-    .sort(([a], [b]) => compareAscii(a, b))
+    .sort(([a], [b]) => compareCodePoints(a, b))
     .map(([, hop], idx): TaintHop => ({
       hop: idx + 1,
       actor: hop.actor,
@@ -1268,34 +1704,33 @@ export function propagateTaint<T>(
   nextPayload: T,
   options: PropagateTaintOptions
 ): TaintedPayload<T> {
-  const limits = resolveLimits(options);
+  const limits = resolveLimitsOrThrow(options);
   const collected: (TaintMetadata | TaintedPayload<unknown>)[] = [...inputs];
   let extraTags: string[] = options.extraTags ? [...options.extraTags] : [];
-  let syntheticUntrustedPayload: TaintMetadata | null = null;
 
   if (options.scanPayload ?? true) {
     const scan = scanNestedTaint(nextPayload, limits);
-    if (scan.limitExceeded) {
-      throw new TaintVerificationError(
-        fail('TAINT_LIMIT_EXCEEDED', scan.invalidNodeReason ?? 'payload limit exceeded')
-      );
-    }
     if (scan.invalidNodeReason) {
       throw new TaintVerificationError(
-        fail('TAINT_METADATA_INVALID', scan.invalidNodeReason)
+        fail(
+          scan.invalidNodeCode ??
+            (scan.limitExceeded ? 'TAINT_LIMIT_EXCEEDED' : 'TAINT_METADATA_INVALID'),
+          scan.invalidNodeReason
+        )
       );
     }
     for (const node of scan.taintedNodes) {
       collected.push(node);
     }
-    if (scan.foundUntrustedEnvelope && !collected.some((c) => {
-      if (isPlainRecord(c) && 'taint' in c && isPlainRecord(c.taint)) {
-        return c.taint.untrustedOrigin === true;
+    const alreadyUntrusted = collected.some((c) => {
+      if (isPlainRecord(c) && hasOwn(c, 'taint') && isPlainRecord(c.taint)) {
+        return hasOwn(c.taint, 'untrustedOrigin') && c.taint.untrustedOrigin === true;
       }
-      return isPlainRecord(c) && c.untrustedOrigin === true;
-    })) {
+      return isPlainRecord(c) && hasOwn(c, 'untrustedOrigin') && c.untrustedOrigin === true;
+    });
+    if (scan.foundUntrustedEnvelope && !alreadyUntrusted) {
       const ts = options.timestamp ?? new Date().toISOString();
-      syntheticUntrustedPayload = tagUntrustedOrigin(null, {
+      const synthetic = tagUntrustedOrigin(null, {
         source: `embedded:${options.actor}`,
         channel: 'other',
         actor: options.actor,
@@ -1303,7 +1738,7 @@ export function propagateTaint<T>(
         retrievedAt: ts,
         ...limits,
       }).taint;
-      collected.push(syntheticUntrustedPayload);
+      collected.push(synthetic);
       if (!extraTags.includes(UNTRUSTED_ORIGIN_TAG)) {
         extraTags = [...extraTags, UNTRUSTED_ORIGIN_TAG];
       }
@@ -1334,7 +1769,7 @@ export function handoffTaintedPayload<T>(
   tainted: TaintedPayload<T>,
   options: HandoffTaintedPayloadOptions
 ): TaintedPayload<T> {
-  const limits = resolveLimits(options);
+  const limits = resolveLimitsOrThrow(options);
   const check = verifyTaintedPayload(tainted, {
     ...limits,
     allowUntrusted: options.allowUntrusted ?? true,
@@ -1369,11 +1804,10 @@ function verifyOriginRecord(
   if (!isPlainRecord(raw)) {
     return {
       ok: false,
-      result: fail('TAINT_METADATA_INVALID', 'origin record must be an object'),
+      result: fail('TAINT_METADATA_INVALID', 'origin record must be a plain object'),
     };
   }
-  const keys = Object.keys(raw);
-  for (const key of keys) {
+  for (const key of Object.keys(raw)) {
     if (!EXPECTED_ORIGIN_KEYS.has(key)) {
       return {
         ok: false,
@@ -1381,36 +1815,51 @@ function verifyOriginRecord(
       };
     }
   }
-  const source = validateProvenanceString(raw.source, 'origin.source', limits.maxFieldLength);
+  const source = validateProvenanceString(
+    hasOwn(raw, 'source') ? raw.source : undefined,
+    'origin.source',
+    limits.maxFieldLength
+  );
   if (!source.ok) return source;
 
-  if (typeof raw.channel !== 'string' || !VALID_ORIGIN_KINDS.has(raw.channel)) {
+  const channelVal = hasOwn(raw, 'channel') ? raw.channel : undefined;
+  if (typeof channelVal !== 'string' || !VALID_ORIGIN_KINDS.has(channelVal)) {
     return {
       ok: false,
       result: fail('TAINT_METADATA_INVALID', 'invalid origin.channel'),
     };
   }
-  if (typeof raw.trustTier !== 'string' || !VALID_TRUST_TIERS.has(raw.trustTier)) {
+  const tierVal = hasOwn(raw, 'trustTier') ? raw.trustTier : undefined;
+  if (typeof tierVal !== 'string' || !VALID_TRUST_TIERS.has(tierVal)) {
     return {
       ok: false,
       result: fail('TAINT_METADATA_INVALID', 'invalid origin.trustTier'),
     };
   }
-  const retrievedAt = validateTimestamp(raw.retrievedAt, 'origin.retrievedAt');
+  const retrievedAt = validateTimestamp(
+    hasOwn(raw, 'retrievedAt') ? raw.retrievedAt : undefined,
+    'origin.retrievedAt'
+  );
   if (!retrievedAt.ok) return retrievedAt;
 
-  const nonce = validateOptionalNonce(raw.nonce, limits.maxNonceLength);
+  const nonce = validateOptionalNonce(
+    hasOwn(raw, 'nonce') ? raw.nonce : undefined,
+    limits.maxNonceLength
+  );
   if (!nonce.ok) return nonce;
 
-  const digest = validateOptionalHexDigest(raw.digest, 'origin.digest');
+  const digest = validateOptionalHexDigest(
+    hasOwn(raw, 'digest') ? raw.digest : undefined,
+    'origin.digest'
+  );
   if (!digest.ok) return digest;
 
   return {
     ok: true,
     value: {
       source: source.value,
-      channel: raw.channel as TaintOriginKind,
-      trustTier: raw.trustTier as TaintTrustTier,
+      channel: channelVal as TaintOriginKind,
+      trustTier: tierVal as TaintTrustTier,
       retrievedAt: retrievedAt.value,
       nonce: nonce.value,
       digest: digest.value,
@@ -1426,7 +1875,7 @@ function verifyHopRecord(
   if (!isPlainRecord(raw)) {
     return {
       ok: false,
-      result: fail('TAINT_HOP_CHAIN_INVALID', 'hop entry must be an object'),
+      result: fail('TAINT_HOP_CHAIN_INVALID', 'hop entry must be a plain object'),
     };
   }
   for (const key of Object.keys(raw)) {
@@ -1437,39 +1886,57 @@ function verifyHopRecord(
       };
     }
   }
-  if (!Number.isSafeInteger(raw.hop) || raw.hop !== expectedHopNumber) {
+  const hopVal = hasOwn(raw, 'hop') ? raw.hop : undefined;
+  if (!Number.isSafeInteger(hopVal) || hopVal !== expectedHopNumber) {
     return {
       ok: false,
       result: fail(
         'TAINT_HOP_CHAIN_INVALID',
-        `hop number mismatch: expected ${expectedHopNumber}, got ${String(raw.hop)}`
+        `hop number mismatch: expected ${expectedHopNumber}, got ${String(hopVal)}`
       ),
     };
   }
-  const actor = validateProvenanceString(raw.actor, 'hop.actor', limits.maxFieldLength);
+  const actor = validateProvenanceString(
+    hasOwn(raw, 'actor') ? raw.actor : undefined,
+    'hop.actor',
+    limits.maxFieldLength
+  );
   if (!actor.ok) return actor;
 
   const operation = validateProvenanceString(
-    raw.operation,
+    hasOwn(raw, 'operation') ? raw.operation : undefined,
     'hop.operation',
     limits.maxFieldLength
   );
   if (!operation.ok) return operation;
 
-  const timestamp = validateTimestamp(raw.timestamp, 'hop.timestamp');
+  const timestamp = validateTimestamp(
+    hasOwn(raw, 'timestamp') ? raw.timestamp : undefined,
+    'hop.timestamp'
+  );
   if (!timestamp.ok) return timestamp;
 
-  if (!Number.isSafeInteger(raw.inputCount) || (raw.inputCount as number) < 1) {
+  const inputCountVal = hasOwn(raw, 'inputCount') ? raw.inputCount : undefined;
+  if (!Number.isSafeInteger(inputCountVal) || (inputCountVal as number) < 1) {
     return {
       ok: false,
-      result: fail('TAINT_HOP_CHAIN_INVALID', 'hop.inputCount must be a positive integer'),
+      result: fail(
+        'TAINT_HOP_CHAIN_INVALID',
+        'hop.inputCount must be a positive integer'
+      ),
     };
   }
-  const prevDigest = validateOptionalHexDigest(raw.prevDigest, 'hop.prevDigest');
+  const prevDigest = validateOptionalHexDigest(
+    hasOwn(raw, 'prevDigest') ? raw.prevDigest : undefined,
+    'hop.prevDigest'
+  );
   if (!prevDigest.ok) {
     return {
       ok: false,
-      result: fail('TAINT_HOP_CHAIN_INVALID', 'hop.prevDigest must be a 64-hex SHA-256 string or null'),
+      result: fail(
+        'TAINT_HOP_CHAIN_INVALID',
+        'hop.prevDigest must be a 64-hex SHA-256 string or null'
+      ),
     };
   }
 
@@ -1480,7 +1947,7 @@ function verifyHopRecord(
       actor: actor.value,
       operation: operation.value,
       timestamp: timestamp.value,
-      inputCount: raw.inputCount as number,
+      inputCount: inputCountVal as number,
       prevDigest: prevDigest.value,
     },
   };
@@ -1541,17 +2008,67 @@ function checkMonotonicTransition(
       );
     }
   }
+  // Reject replay / non-advancing transitions (B9(1)).
+  if (next.digest === previous.digest || next.hops.length === previous.hops.length) {
+    return fail(
+      'TAINT_HOP_CHAIN_INVALID',
+      'transition replay rejected: hop chain did not advance',
+      { trustTier: next.trustTier, untrustedOrigin: next.untrustedOrigin }
+    );
+  }
+
+  // Require linked non-null prevDigest & non-decreasing timestamp on transition hop (B9(2)).
+  const lastHop = next.hops[next.hops.length - 1]!;
+  if (lastHop.prevDigest === null) {
+    return fail(
+      'TAINT_HOP_CHAIN_INVALID',
+      'transition hop must link a non-null prevDigest',
+      { trustTier: next.trustTier, untrustedOrigin: next.untrustedOrigin }
+    );
+  }
+  if (
+    next.hops.length === previous.hops.length + 1 &&
+    lastHop.inputCount === 1 &&
+    lastHop.prevDigest !== previous.digest
+  ) {
+    return fail(
+      'TAINT_HOP_CHAIN_INVALID',
+      'linear transition hop prevDigest does not match previous metadata digest',
+      { trustTier: next.trustTier, untrustedOrigin: next.untrustedOrigin }
+    );
+  }
+
+  let maxPrevTs = 0n;
+  for (const prevHop of previous.hops) {
+    const nanos = parseIsoTimestampToUtcNanos(prevHop.timestamp);
+    if (nanos !== null && nanos > maxPrevTs) {
+      maxPrevTs = nanos;
+    }
+  }
+  const lastTs = parseIsoTimestampToUtcNanos(lastHop.timestamp);
+  if (lastTs !== null && lastTs < maxPrevTs) {
+    return fail(
+      'TAINT_HOP_CHAIN_INVALID',
+      'transition hop timestamp cannot be earlier than prior hop timestamps',
+      { trustTier: next.trustTier, untrustedOrigin: next.untrustedOrigin }
+    );
+  }
+
   return null;
 }
 
-/**
- * Fail-closed verifier for `TaintMetadata`.
- * Validates schema, invariants, anti-spoofing rules, canonical digest, limits, and
- * optional monotonic transition / policy gates.
- */
-export function verifyTaintMetadata(
+function verifyTaintMetadataCore(
   metadata: unknown,
-  options?: VerifyTaintOptions
+  limits: ResolvedLimits,
+  options?: {
+    hasPayload: boolean;
+    payload?: unknown;
+    previous?: TaintMetadata;
+    requirePayloadDigest?: boolean;
+    requireUntrustedOrigin?: boolean;
+    allowUntrusted?: boolean;
+    requiredTags?: readonly string[];
+  }
 ): TaintVerificationResult {
   if (metadata === undefined || metadata === null) {
     return fail('TAINT_METADATA_MISSING', 'taint metadata is missing');
@@ -1564,37 +2081,43 @@ export function verifyTaintMetadata(
       return fail('TAINT_METADATA_INVALID', `unexpected taint field "${key}"`);
     }
   }
-  if (metadata.schemaVersion !== TAINT_SCHEMA_VERSION) {
+  const schemaVersion = hasOwn(metadata, 'schemaVersion')
+    ? metadata.schemaVersion
+    : undefined;
+  if (schemaVersion !== TAINT_SCHEMA_VERSION) {
     return fail(
       'TAINT_METADATA_INVALID',
-      `unsupported taint schemaVersion: ${String(metadata.schemaVersion)}`
+      `unsupported taint schemaVersion: ${String(schemaVersion)}`
     );
   }
 
-  const limits = resolveLimits(options);
-
-  if (typeof metadata.trustTier !== 'string' || !VALID_TRUST_TIERS.has(metadata.trustTier)) {
+  const tierVal = hasOwn(metadata, 'trustTier') ? metadata.trustTier : undefined;
+  if (typeof tierVal !== 'string' || !VALID_TRUST_TIERS.has(tierVal)) {
     return fail('TAINT_METADATA_INVALID', 'invalid trustTier');
   }
-  const trustTier = metadata.trustTier as TaintTrustTier;
+  const trustTier = tierVal as TaintTrustTier;
 
-  if (typeof metadata.untrustedOrigin !== 'boolean') {
+  const untrustedVal = hasOwn(metadata, 'untrustedOrigin')
+    ? metadata.untrustedOrigin
+    : undefined;
+  if (typeof untrustedVal !== 'boolean') {
     return fail('TAINT_METADATA_INVALID', 'untrustedOrigin must be a boolean');
   }
-  const untrustedOrigin = metadata.untrustedOrigin;
+  const untrustedOrigin = untrustedVal;
 
-  if (!Array.isArray(metadata.tags)) {
+  const rawTags = hasOwn(metadata, 'tags') ? metadata.tags : undefined;
+  if (!Array.isArray(rawTags)) {
     return fail('TAINT_METADATA_INVALID', 'tags must be an array');
   }
-  if (metadata.tags.length > limits.maxTags) {
+  if (rawTags.length > limits.maxTags) {
     return fail(
       'TAINT_LIMIT_EXCEEDED',
-      `tags length ${metadata.tags.length} exceeds limit of ${limits.maxTags}`
+      `tags length ${rawTags.length} exceeds limit of ${limits.maxTags}`
     );
   }
   const tags: string[] = [];
   const tagSet = new Set<string>();
-  for (const rawTag of metadata.tags) {
+  for (const rawTag of rawTags) {
     const checked = validateTag(rawTag, limits.maxTagLength);
     if (!checked.ok) return checked.result;
     if (tagSet.has(checked.value)) {
@@ -1604,47 +2127,63 @@ export function verifyTaintMetadata(
     tags.push(checked.value);
   }
 
-  if (!Array.isArray(metadata.origins)) {
+  const rawOrigins = hasOwn(metadata, 'origins') ? metadata.origins : undefined;
+  if (!Array.isArray(rawOrigins)) {
     return fail('TAINT_METADATA_INVALID', 'origins must be an array');
   }
-  if (metadata.origins.length > limits.maxOrigins) {
+  if (rawOrigins.length > limits.maxOrigins) {
     return fail(
       'TAINT_LIMIT_EXCEEDED',
-      `origins length ${metadata.origins.length} exceeds limit of ${limits.maxOrigins}`
+      `origins length ${rawOrigins.length} exceeds limit of ${limits.maxOrigins}`
     );
   }
   const origins: TaintOriginRecord[] = [];
+  const seenOrigins = new Set<string>();
   let maxOriginTier: TaintTrustTier | null = null;
-  for (const rawOrigin of metadata.origins) {
+  for (const rawOrigin of rawOrigins) {
     const checked = verifyOriginRecord(rawOrigin, limits);
     if (!checked.ok) return checked.result;
+    const originKey = serializeOriginCanonical(checked.value);
+    if (seenOrigins.has(originKey)) {
+      return fail('TAINT_METADATA_INVALID', 'duplicate origin provenance record');
+    }
+    seenOrigins.add(originKey);
     origins.push(checked.value);
     maxOriginTier = maxOriginTier
       ? maxTrustTier(maxOriginTier, checked.value.trustTier)
       : checked.value.trustTier;
   }
 
-  if (!Array.isArray(metadata.hops) || metadata.hops.length === 0) {
+  const rawHops = hasOwn(metadata, 'hops') ? metadata.hops : undefined;
+  if (!Array.isArray(rawHops) || rawHops.length === 0) {
     return fail('TAINT_HOP_CHAIN_INVALID', 'hops must be a non-empty array');
   }
-  if (metadata.hops.length > limits.maxHops) {
+  if (rawHops.length > limits.maxHops) {
     return fail(
       'TAINT_LIMIT_EXCEEDED',
-      `hops length ${metadata.hops.length} exceeds limit of ${limits.maxHops}`
+      `hops length ${rawHops.length} exceeds limit of ${limits.maxHops}`
     );
   }
   const hops: TaintHop[] = [];
-  for (let i = 0; i < metadata.hops.length; i++) {
-    const checked = verifyHopRecord(metadata.hops[i], i + 1, limits);
+  for (let i = 0; i < rawHops.length; i++) {
+    const checked = verifyHopRecord(rawHops[i], i + 1, limits);
     if (!checked.ok) return checked.result;
     hops.push(checked.value);
   }
-
-  if (origins.length === 0) {
-    return fail('TAINT_METADATA_MISSING', 'origins must contain at least one provenance entry');
+  if (hops.length > 1 && hops[hops.length - 1]!.prevDigest === null) {
+    return fail(
+      'TAINT_HOP_CHAIN_INVALID',
+      'latest hop in multi-hop chain must link a non-null prevDigest'
+    );
   }
 
-  // Enforce trust/taint invariants (anti-forgery and anti-downgrade).
+  if (origins.length === 0) {
+    return fail(
+      'TAINT_METADATA_MISSING',
+      'origins must contain at least one provenance entry'
+    );
+  }
+
   const hasUntrustedTag = tagSet.has(UNTRUSTED_ORIGIN_TAG);
   if (trustTier !== 'untrusted' && (untrustedOrigin || hasUntrustedTag)) {
     return fail(
@@ -1669,13 +2208,16 @@ export function verifyTaintMetadata(
   }
 
   const payloadDigestCheck = validateOptionalHexDigest(
-    metadata.payloadDigest,
+    hasOwn(metadata, 'payloadDigest') ? metadata.payloadDigest : undefined,
     'payloadDigest'
   );
   if (!payloadDigestCheck.ok) return payloadDigestCheck.result;
   const payloadDigest = payloadDigestCheck.value;
 
-  const actualDigestCheck = validateOptionalHexDigest(metadata.digest, 'digest');
+  const actualDigestCheck = validateOptionalHexDigest(
+    hasOwn(metadata, 'digest') ? metadata.digest : undefined,
+    'digest'
+  );
   if (!actualDigestCheck.ok || actualDigestCheck.value === null) {
     return fail(
       'TAINT_METADATA_INVALID',
@@ -1708,27 +2250,67 @@ export function verifyTaintMetadata(
     );
   }
 
-  if (options && 'payload' in options && options.payload !== undefined && payloadDigest !== null) {
-    let computedPayload: string;
-    try {
-      computedPayload = computePayloadDigest(options.payload, limits);
-    } catch (err) {
-      if (err instanceof TaintVerificationError) {
-        return err.result;
+  if (options?.hasPayload) {
+    if (payloadDigest !== null) {
+      if (options.payload === undefined) {
+        return fail(
+          'TAINT_DIGEST_MISMATCH',
+          'bound payloadDigest cannot be verified against undefined payload',
+          { trustTier, untrustedOrigin }
+        );
       }
-      return fail('TAINT_METADATA_INVALID', 'failed to digest payload');
+      let computedPayload: string;
+      try {
+        computedPayload = computePayloadDigest(options.payload, limits);
+      } catch (err) {
+        if (err instanceof TaintVerificationError) {
+          return err.result;
+        }
+        return fail('TAINT_METADATA_INVALID', 'failed to digest payload');
+      }
+      if (computedPayload !== payloadDigest) {
+        return fail(
+          'TAINT_DIGEST_MISMATCH',
+          'payloadDigest does not match actual payload contents',
+          { trustTier, untrustedOrigin }
+        );
+      }
     }
-    if (computedPayload !== payloadDigest) {
+
+    // Always inspect provided payload for embedded trust forgery (B4).
+    const scan = scanNestedTaint(options.payload, limits);
+    if (scan.invalidNodeReason) {
       return fail(
-        'TAINT_DIGEST_MISMATCH',
-        'payloadDigest does not match actual payload contents',
-        { trustTier, untrustedOrigin }
+        scan.invalidNodeCode ??
+          (scan.limitExceeded ? 'TAINT_LIMIT_EXCEEDED' : 'TAINT_METADATA_INVALID'),
+        scan.invalidNodeReason
       );
+    }
+    if (trustTier !== 'untrusted') {
+      if (scan.foundUntrustedEnvelope) {
+        return fail(
+          'TAINT_TRUST_FORGERY_DENIED',
+          `payload claiming trustTier "${trustTier}" contains untrusted envelope markers`,
+          { trustTier, untrustedOrigin: false }
+        );
+      }
+      if (
+        scan.maxTrustTier !== null &&
+        trustRank(scan.maxTrustTier) > trustRank(trustTier)
+      ) {
+        return fail(
+          'TAINT_TRUST_FORGERY_DENIED',
+          `payload claiming trustTier "${trustTier}" embeds "${scan.maxTrustTier}" tainted content`,
+          { trustTier, untrustedOrigin: false }
+        );
+      }
     }
   }
 
-  if (options?.previous) {
-    const prevCheck = verifyTaintMetadata(options.previous, limits);
+  if (options?.previous !== undefined) {
+    const prevCheck = verifyTaintMetadataCore(options.previous, limits, {
+      hasPayload: false,
+    });
     if (!prevCheck.valid) {
       return fail(
         prevCheck.code ?? 'TAINT_METADATA_INVALID',
@@ -1766,7 +2348,13 @@ export function verifyTaintMetadata(
     );
   }
 
-  if (options?.requiredTags) {
+  if (options?.requiredTags !== undefined) {
+    if (!Array.isArray(options.requiredTags)) {
+      return fail(
+        'TAINT_METADATA_INVALID',
+        'requiredTags must be an array of strings'
+      );
+    }
     for (const reqTag of options.requiredTags) {
       if (!tagSet.has(reqTag)) {
         return fail(
@@ -1786,60 +2374,78 @@ export function verifyTaintMetadata(
 }
 
 /**
+ * Fail-closed verifier for `TaintMetadata`.
+ * Validates schema, invariants, anti-spoofing rules, canonical digest, limits, and
+ * optional monotonic transition / payload forgery / policy gates.
+ */
+export function verifyTaintMetadata(
+  metadata: unknown,
+  options?: VerifyTaintOptions
+): TaintVerificationResult {
+  const limitsRes = resolveLimits(options);
+  if (!limitsRes.ok) {
+    return limitsRes.result;
+  }
+  const hasPayload = Boolean(options && hasOwn(options, 'payload'));
+  return verifyTaintMetadataCore(metadata, limitsRes.value, {
+    hasPayload,
+    payload: hasPayload ? options!.payload : undefined,
+    previous: options?.previous,
+    requirePayloadDigest: options?.requirePayloadDigest,
+    requireUntrustedOrigin: options?.requireUntrustedOrigin,
+    allowUntrusted: options?.allowUntrusted,
+    requiredTags: options?.requiredTags,
+  });
+}
+
+/**
  * Fail-closed verifier for a `{ payload, taint }` envelope.
- * Verifies metadata integrity AND checks `payload` for embedded trust forgery
- * (untrusted envelope markers or higher-tainted nested objects inside a claimed trusted payload).
+ * Rejects extra wrapper fields, prototype-inherited fields, digest mismatches, and embedded trust forgery.
  */
 export function verifyTaintedPayload(
   value: unknown,
   options?: VerifyTaintOptions
 ): TaintVerificationResult {
+  const limitsRes = resolveLimits(options);
+  if (!limitsRes.ok) {
+    return limitsRes.result;
+  }
   if (!isPlainRecord(value)) {
-    return fail('TAINT_METADATA_MISSING', 'tainted payload must be an object with payload and taint');
+    return fail(
+      'TAINT_METADATA_MISSING',
+      'tainted payload must be a plain object with payload and taint'
+    );
   }
-  if (!('taint' in value) || value.taint === undefined || value.taint === null) {
-    return fail('TAINT_METADATA_MISSING', 'tainted payload is missing required taint metadata');
+  for (const key of Object.keys(value)) {
+    if (!EXPECTED_WRAPPER_KEYS.has(key)) {
+      return fail(
+        'TAINT_METADATA_INVALID',
+        `unexpected wrapper field "${key}" on tainted payload`
+      );
+    }
   }
-  if (!('payload' in value)) {
-    return fail('TAINT_METADATA_INVALID', 'tainted payload is missing payload field');
+  if (!hasOwn(value, 'taint') || value.taint === undefined || value.taint === null) {
+    return fail(
+      'TAINT_METADATA_MISSING',
+      'tainted payload is missing required taint metadata'
+    );
+  }
+  if (!hasOwn(value, 'payload')) {
+    return fail(
+      'TAINT_METADATA_INVALID',
+      'tainted payload is missing payload field'
+    );
   }
 
-  const limits = resolveLimits(options);
-  const metaCheck = verifyTaintMetadata(value.taint, {
-    ...options,
+  return verifyTaintMetadataCore(value.taint, limitsRes.value, {
+    hasPayload: true,
     payload: value.payload,
+    previous: options?.previous,
+    requirePayloadDigest: options?.requirePayloadDigest,
+    requireUntrustedOrigin: options?.requireUntrustedOrigin,
+    allowUntrusted: options?.allowUntrusted,
+    requiredTags: options?.requiredTags,
   });
-  if (!metaCheck.valid) {
-    return metaCheck;
-  }
-
-  const scan = scanNestedTaint(value.payload, limits);
-  if (scan.limitExceeded) {
-    return fail('TAINT_LIMIT_EXCEEDED', scan.invalidNodeReason ?? 'payload limit exceeded');
-  }
-  if (scan.invalidNodeReason) {
-    return fail('TAINT_METADATA_INVALID', scan.invalidNodeReason);
-  }
-
-  const outerTier = metaCheck.trustTier!;
-  if (outerTier !== 'untrusted') {
-    if (scan.foundUntrustedEnvelope) {
-      return fail(
-        'TAINT_TRUST_FORGERY_DENIED',
-        `payload claiming trustTier "${outerTier}" contains untrusted envelope markers`,
-        { trustTier: outerTier, untrustedOrigin: false }
-      );
-    }
-    if (scan.maxTrustTier !== null && trustRank(scan.maxTrustTier) > trustRank(outerTier)) {
-      return fail(
-        'TAINT_TRUST_FORGERY_DENIED',
-        `payload claiming trustTier "${outerTier}" embeds "${scan.maxTrustTier}" tainted content`,
-        { trustTier: outerTier, untrustedOrigin: false }
-      );
-    }
-  }
-
-  return metaCheck;
 }
 
 /**
@@ -1889,32 +2495,64 @@ export function assertTaintTransition(
 }
 
 /**
- * Convenience predicate returning `true` when `value` carries valid or hinted `untrusted_origin` taint.
- * Fails closed (`true`) when an object looks like a tainted payload with untrusted markers.
+ * Convenience predicate returning `true` when `value` carries valid or hinted `untrusted_origin` taint
+ * anywhere inside it, or fails closed (`true`) on depth overflow, circular refs, or invalid nested taint.
  */
 export function isUntrustedTainted(value: unknown): boolean {
   if (typeof value === 'string') {
     return hasUntrustedEnvelopeMarker(value);
   }
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'boolean' ||
+    typeof value === 'number' ||
+    typeof value === 'bigint'
+  ) {
+    return false;
+  }
+  if (typeof value !== 'object') {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    const scan = scanNestedTaint(value);
+    return (
+      scan.limitExceeded === true ||
+      scan.invalidNodeReason !== undefined ||
+      scan.foundUntrustedEnvelope ||
+      scan.maxTrustTier === 'untrusted'
+    );
+  }
   if (!isPlainRecord(value)) {
-    return false;
+    return true;
   }
-  if (isPlainRecord(value.taint)) {
-    const taint = value.taint;
-    if (
-      taint.untrustedOrigin === true ||
-      taint.trustTier === 'untrusted' ||
-      (Array.isArray(taint.tags) && taint.tags.includes(UNTRUSTED_ORIGIN_TAG))
-    ) {
+  if (hasOwn(value, 'taint') && isPlainRecord(value.taint)) {
+    for (const key of Object.keys(value)) {
+      if (!EXPECTED_WRAPPER_KEYS.has(key)) {
+        return true;
+      }
+    }
+    if (hasUntrustedTaintHint(value.taint)) {
       return true;
     }
-    const scan = scanNestedTaint(value.payload);
-    if (scan.foundUntrustedEnvelope || scan.maxTrustTier === 'untrusted') {
-      return true;
-    }
-    return false;
+    const scan = scanNestedTaint(hasOwn(value, 'payload') ? value.payload : undefined);
+    return (
+      scan.limitExceeded === true ||
+      scan.invalidNodeReason !== undefined ||
+      scan.foundUntrustedEnvelope ||
+      scan.maxTrustTier === 'untrusted'
+    );
   }
-  return hasUntrustedTaintHint(value);
+  if (hasUntrustedTaintHint(value)) {
+    return true;
+  }
+  const scan = scanNestedTaint(value);
+  return (
+    scan.limitExceeded === true ||
+    scan.invalidNodeReason !== undefined ||
+    scan.foundUntrustedEnvelope ||
+    scan.maxTrustTier === 'untrusted'
+  );
 }
 
 /**

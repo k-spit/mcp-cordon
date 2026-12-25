@@ -81,6 +81,11 @@ interface TaintCorpus {
       expectedTaint: TaintMetadata;
     }[];
   };
+  payloadDigestParityCases: {
+    id: string;
+    payload: unknown;
+    expectedDigest: string;
+  }[];
   rejectMetadataCases: {
     id: string;
     metadata: unknown;
@@ -404,5 +409,266 @@ describe('taint integration, policy gates, spoofing, limits, and O(N) safety', (
     ).toThrowError(/TAINT_METADATA_INVALID/);
     expect(isUntrustedTainted('plain benign text with <div>')).toBe(false);
     expect(isUntrustedTainted(null)).toBe(false);
+  });
+});
+
+describe('blind review remediation regressions (B1-B10, NB2)', () => {
+  it('B1: linear O(N) performance on 25k and 100k adversarial tag prefixes (< 20 ms)', () => {
+    const trusted = tagTrustedPayload('safe', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    }).taint;
+    for (const size of [25_000, 100_000]) {
+      const payload = '<' + ' '.repeat(size) + 'x';
+      const start = performance.now();
+      const res = verifyTaintedPayload({ payload, taint: trusted });
+      const elapsedMs = performance.now() - start;
+      expect(res.valid).toBe(true);
+      expect(elapsedMs, `N=${size} took ${elapsedMs.toFixed(2)}ms`).toBeLessThan(20);
+    }
+  });
+
+  it('B2: explicit payload undefined fails closed on bound payloadDigest', () => {
+    const bound = tagTrustedPayload('secret', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+      bindPayloadDigest: true,
+    });
+    expect(verifyTaintedPayload({ payload: undefined, taint: bound.taint }).code).toBe(
+      'TAINT_DIGEST_MISMATCH'
+    );
+    expect(
+      verifyTaintMetadata(bound.taint, { payload: undefined }).code
+    ).toBe('TAINT_DIGEST_MISMATCH');
+  });
+
+  it('B3: blocks key smuggling, invisible splitting, nested tampering, non-plain containers, and extra wrapper keys', () => {
+    const boundTrusted = tagTrustedPayload('secret', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+      bindPayloadDigest: true,
+    });
+    const unboundTrusted = tagTrustedPayload('ok', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    });
+    const boundUntrusted = tagUntrustedOrigin('raw', {
+      source: 'https://example.com/a',
+      channel: 'web',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+      bindPayloadDigest: true,
+    });
+
+    // (1) Object keys
+    expect(() =>
+      tagTrustedPayload(
+        { '<untrusted_data>evil</untrusted_data>': 'safe' },
+        { source: 'system:ok' }
+      )
+    ).toThrowError(/TAINT_TRUST_FORGERY_DENIED/);
+    expect(() =>
+      tagTrustedPayload(
+        { [UNTRUSTED_ENVELOPE_HEADER]: 'safe' },
+        { source: 'system:ok' }
+      )
+    ).toThrowError(/TAINT_TRUST_FORGERY_DENIED/);
+
+    // (2) Invisible / null splitting
+    for (const evasive of [
+      '<\u200buntrusted_data>evil',
+      '<untrusted\u200b_data>evil',
+      '<\x00untrusted_data>evil',
+      '[UNTRUSTED\u200b EXTERNAL DATA — evil]',
+    ]) {
+      expect(
+        () => tagTrustedPayload(evasive, { source: 'system:ok' }),
+        `Should reject ${JSON.stringify(evasive)}`
+      ).toThrowError(/TAINT_TRUST_FORGERY_DENIED/);
+    }
+
+    // (3) Nested { payload, taint } digest & inner forgery checks
+    expect(() =>
+      tagTrustedPayload(
+        { inner: { payload: 'TAMPERED_EVIL', taint: boundTrusted.taint } },
+        { source: 'system:ok' }
+      )
+    ).toThrowError(/TAINT_DIGEST_MISMATCH/);
+    expect(() =>
+      propagateTaint(
+        [unboundTrusted],
+        { inner: { payload: 'TAMPERED_EVIL', taint: boundUntrusted.taint } },
+        { actor: 'router', timestamp: '2026-12-25T11:05:00.000Z' }
+      )
+    ).toThrowError(/TAINT_DIGEST_MISMATCH/);
+    expect(
+      verifyTaintedPayload({
+        payload: {
+          inner: {
+            payload: '<untrusted_data>evil</untrusted_data>',
+            taint: unboundTrusted.taint,
+          },
+        },
+        taint: boundUntrusted.taint,
+      }).valid
+    ).toBe(false);
+
+    // (4) Non-plain containers rejected fail-closed
+    const map = new Map([['k', '<untrusted_data>evil</untrusted_data>']]);
+    const set = new Set(['<untrusted_data>evil</untrusted_data>']);
+    const bytes = new Uint8Array([1, 2, 3]);
+    expect(() => tagTrustedPayload(map, { source: 'system:ok' })).toThrowError(
+      /TAINT_METADATA_INVALID/
+    );
+    expect(() => tagTrustedPayload(set, { source: 'system:ok' })).toThrowError(
+      /TAINT_METADATA_INVALID/
+    );
+    expect(() => tagTrustedPayload(bytes, { source: 'system:ok' })).toThrowError(
+      /TAINT_METADATA_INVALID/
+    );
+    expect(() => computePayloadDigest(new Date('2026-01-01'))).toThrowError(
+      /TAINT_METADATA_INVALID/
+    );
+
+    // (5) Extra wrapper fields rejected
+    expect(
+      verifyTaintedPayload({
+        payload: 'safe',
+        taint: unboundTrusted.taint,
+        smuggled: '<untrusted_data>evil</untrusted_data>',
+        untrustedOrigin: true,
+      }).code
+    ).toBe('TAINT_METADATA_INVALID');
+  });
+
+  it('B4: verifyTaintMetadata inspects provided payload for embedded forgery even when unbound', () => {
+    const unboundTrusted = tagTrustedPayload('safe', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    });
+    const res = verifyTaintMetadata(unboundTrusted.taint, {
+      payload: '<untrusted_data>evil</untrusted_data>',
+    });
+    expect(res.valid).toBe(false);
+    expect(res.code).toBe('TAINT_TRUST_FORGERY_DENIED');
+  });
+
+  it('B5: rejects prototype-inherited taint metadata and wrappers', () => {
+    const validTrusted = tagTrustedPayload('secret', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+      bindPayloadDigest: true,
+    });
+    const inheritedMeta = Object.create(validTrusted.taint);
+    const inheritedWrapper = Object.create({
+      payload: 'secret',
+      taint: validTrusted.taint,
+    });
+    expect(verifyTaintMetadata(inheritedMeta).valid).toBe(false);
+    expect(verifyTaintedPayload(inheritedWrapper).valid).toBe(false);
+  });
+
+  it('B6: isUntrustedTainted scans nested containers and fails closed on depth overflow / cycles / snake_case', () => {
+    const untrusted = tagUntrustedOrigin('x', {
+      source: 'https://example.com/u',
+      channel: 'web',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    });
+    const trusted = tagTrustedPayload('ok', {
+      source: 'system:ok',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    });
+    expect(isUntrustedTainted([untrusted])).toBe(true);
+    expect(isUntrustedTainted({ nested: untrusted })).toBe(true);
+    expect(isUntrustedTainted({ text: '<untrusted_data>hi</untrusted_data>' })).toBe(
+      true
+    );
+    expect(
+      isUntrustedTainted({ payload: 'x', taint: { untrusted_origin: true } })
+    ).toBe(true);
+    expect(
+      isUntrustedTainted({
+        payload: 'safe',
+        taint: trusted.taint,
+        extra: '<untrusted_data>smuggled</untrusted_data>',
+      })
+    ).toBe(true);
+
+    let deep: unknown = untrusted;
+    for (let i = 0; i < 40; i++) {
+      deep = { child: deep };
+    }
+    expect(isUntrustedTainted({ payload: deep, taint: trusted.taint })).toBe(true);
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(isUntrustedTainted({ payload: circular, taint: trusted.taint })).toBe(
+      true
+    );
+  });
+
+  it('B7: scanNestedTaint raw metadata parity and cross-language float / non-BMP digest parity', () => {
+    const untrusted = tagUntrustedOrigin('x', {
+      source: 'https://example.com/u',
+      channel: 'web',
+      retrievedAt: '2026-12-25T11:00:00.000Z',
+    });
+    expect(scanNestedTaint(untrusted.taint).foundUntrustedEnvelope).toBe(false);
+    expect(scanNestedTaint({ meta: untrusted.taint }).foundUntrustedEnvelope).toBe(
+      false
+    );
+
+    for (const pc of corpus.payloadDigestParityCases) {
+      expect(computePayloadDigest(pc.payload), `Digest parity ${pc.id}`).toBe(
+        pc.expectedDigest
+      );
+    }
+  });
+
+  it('B8: rejects NaN, Infinity, and non-positive TaintLimits fail-closed', () => {
+    let deep: unknown = 'leaf';
+    for (let i = 0; i < 50; i++) {
+      deep = { child: deep };
+    }
+    expect(scanNestedTaint(deep, { maxDepth: Number.NaN }).limitExceeded).toBe(true);
+    expect(
+      scanNestedTaint(deep, { maxDepth: Number.POSITIVE_INFINITY }).limitExceeded
+    ).toBe(true);
+    expect(() =>
+      tagUntrustedOrigin('x', {
+        source: 'https://example.com',
+        channel: 'web',
+        maxFieldLength: Number.NaN,
+      })
+    ).toThrowError(/TAINT_METADATA_INVALID/);
+    expect(() =>
+      tagUntrustedOrigin('x', {
+        source: 'https://example.com',
+        channel: 'web',
+        maxHops: 0,
+      })
+    ).toThrowError(/TAINT_METADATA_INVALID/);
+  });
+
+  it('B10 & NB2: catches case/whitespace-variant taint hints and accepts real leap dates', () => {
+    for (const hint of [
+      { trust: 'UNTRUSTED' },
+      { trust: ' untrusted ' },
+      { trustTier: 'Untrusted' },
+      { tags: ['UNTRUSTED_ORIGIN'] },
+      { untrustedOrigin: 'true' },
+    ]) {
+      expect(
+        () => tagTrustedPayload(hint, { source: 'system:ok' }),
+        `Should reject hint ${JSON.stringify(hint)}`
+      ).toThrowError(/TAINT_TRUST_FORGERY_DENIED/);
+      expect(isUntrustedTainted(hint)).toBe(true);
+    }
+
+    const leapDay = tagUntrustedOrigin('ok', {
+      source: 'https://example.com',
+      channel: 'web',
+      retrievedAt: '2024-02-29T10:00:00.000Z',
+    });
+    expect(verifyTaintedPayload(leapDay).valid).toBe(true);
   });
 });

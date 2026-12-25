@@ -1092,6 +1092,383 @@
         "digest": "524cbfd62defa4c79a61ea0b216153374d878c634bbf1ad5533269546371f538"
       },
       "expectedCode": "TAINT_HOP_CHAIN_INVALID"
+    },
+    {
+      "id": "spoof_c1_nel_in_source",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/x",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_SPOOF_DETECTED"
+    },
+    {
+      "id": "spoof_c1_csi_in_actor",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "bot31m",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_SPOOF_DETECTED"
+    },
+    {
+      "id": "spoof_ls_in_source",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/ x",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_SPOOF_DETECTED"
+    },
+    {
+      "id": "spoof_ps_in_operation",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "op x",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_SPOOF_DETECTED"
+    },
+    {
+      "id": "spoof_vs_in_source",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/︀x",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_SPOOF_DETECTED"
+    },
+    {
+      "id": "spoof_padded_whitespace_source",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "  https://example.com  ",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_SPOOF_DETECTED"
+    },
+    {
+      "id": "duplicate_origin_record",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          },
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_METADATA_INVALID"
+    },
+    {
+      "id": "impossible_date_feb_31",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-02-31T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_METADATA_INVALID"
+    },
+    {
+      "id": "impossible_date_non_leap_feb_29",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-02-29T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_METADATA_INVALID"
+    },
+    {
+      "id": "multihop_null_prev_digest",
+      "metadata": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "stage_summarizer",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          },
+          {
+            "hop": 2,
+            "actor": "summarizer-bot",
+            "operation": "handoff",
+            "timestamp": "2026-12-25T10:03:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "d64dda07023a8af81134e78dafcf12f2be513f1fb0df596aec66471cf04db3fd"
+      },
+      "expectedCode": "TAINT_HOP_CHAIN_INVALID"
     }
   ],
   "rejectPayloadCases": [
@@ -1729,6 +2106,340 @@
         "digest": "524cbfd62defa4c79a61ea0b216153374d878c634bbf1ad5533269546371f538"
       },
       "expectedCode": "TAINT_HOP_CHAIN_INVALID"
+    },
+    {
+      "id": "exact_replay_rejected",
+      "previous": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "next": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "expectedCode": "TAINT_HOP_CHAIN_INVALID"
+    },
+    {
+      "id": "unlinked_prev_digest_hop2",
+      "previous": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "next": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "stage_summarizer",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          },
+          {
+            "hop": 2,
+            "actor": "summarizer-bot",
+            "operation": "handoff",
+            "timestamp": "2026-12-25T10:03:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "d64dda07023a8af81134e78dafcf12f2be513f1fb0df596aec66471cf04db3fd"
+      },
+      "expectedCode": "TAINT_HOP_CHAIN_INVALID"
+    },
+    {
+      "id": "wrong_prev_digest_hop2",
+      "previous": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "next": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "stage_summarizer",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          },
+          {
+            "hop": 2,
+            "actor": "summarizer-bot",
+            "operation": "handoff",
+            "timestamp": "2026-12-25T10:03:00.000Z",
+            "inputCount": 1,
+            "prevDigest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "07fbc656be7f8d998096440ae17f09c51fc676bdb2dc25975f00e05bbddff5df"
+      },
+      "expectedCode": "TAINT_HOP_CHAIN_INVALID"
+    },
+    {
+      "id": "backdated_transition_timestamp",
+      "previous": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+      },
+      "next": {
+        "schemaVersion": 1,
+        "trustTier": "untrusted",
+        "untrustedOrigin": true,
+        "tags": [
+          "external",
+          "scraped",
+          "stage_summarizer",
+          "untrusted_origin"
+        ],
+        "origins": [
+          {
+            "source": "https://example.com/articles/123",
+            "channel": "web",
+            "trustTier": "untrusted",
+            "retrievedAt": "2026-12-25T10:00:00.000Z",
+            "nonce": "req-001",
+            "digest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e"
+          }
+        ],
+        "hops": [
+          {
+            "hop": 1,
+            "actor": "collector-bot",
+            "operation": "scrape",
+            "timestamp": "2026-12-25T10:00:00.000Z",
+            "inputCount": 1,
+            "prevDigest": null
+          },
+          {
+            "hop": 2,
+            "actor": "summarizer-bot",
+            "operation": "handoff",
+            "timestamp": "2026-12-25T09:59:59.000Z",
+            "inputCount": 1,
+            "prevDigest": "af1863277ad59a6a0548865145fe199d56c832df269efc3c43eadfe889d5e71f"
+          }
+        ],
+        "payloadDigest": "7f9719305f8ee98c8246f2657ac84e7ae4f1a8075d127667aaf08068b04ed37e",
+        "digest": "b41816a6af0f8d3b2583598a8812c8a40325c46984d5a2bb8510c2bff6970ef0"
+      },
+      "expectedCode": "TAINT_HOP_CHAIN_INVALID"
+    }
+  ],
+  "payloadDigestParityCases": [
+    {
+      "id": "float_0_00001",
+      "payload": 1e-05,
+      "expectedDigest": "661710915adfa7c40b5dbd6b2122dfa65b1accb57a8b7cdee05423ecfe14b0c7"
+    },
+    {
+      "id": "float_1e_minus_7",
+      "payload": 1e-07,
+      "expectedDigest": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    {
+      "id": "float_1e20",
+      "payload": 1e+20,
+      "expectedDigest": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c"
+    },
+    {
+      "id": "float_1e21",
+      "payload": 1e+21,
+      "expectedDigest": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    {
+      "id": "float_neg_1_5",
+      "payload": -1.5,
+      "expectedDigest": "37c2b212b94e5372b33df924ea2a91182d90c237d0bf942c1768e794ebef2376"
+    },
+    {
+      "id": "non_bmp_key_sort",
+      "payload": {
+        "😀": 1,
+        "�": 2
+      },
+      "expectedDigest": "9fbfff35f05fb9c72de19e392d0a1b848acb4d6c42489709d709982d10dd883c"
     }
   ]
 }

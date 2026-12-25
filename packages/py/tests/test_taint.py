@@ -323,3 +323,209 @@ def test_missing_wrapper_strict_ints_and_benign_controls() -> None:
 
     assert is_untrusted_tainted("plain benign text with <div>") is False
     assert is_untrusted_tainted(None) is False
+
+
+def test_b1_linear_redos_bounds() -> None:
+    trusted = tag_trusted_payload(
+        "safe", source="system:ok", retrieved_at="2026-12-25T11:00:00.000Z"
+    ).taint
+    for size in (25_000, 100_000):
+        payload = "<" + (" " * size) + "x"
+        t0 = time.perf_counter()
+        res = verify_tainted_payload({"payload": payload, "taint": trusted})
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert res.valid is True
+        assert elapsed_ms < 20, f"N={size} took {elapsed_ms:.2f}ms"
+
+
+def test_b3_b4_forgery_and_nested_tamper_detection() -> None:
+    bound_trusted = tag_trusted_payload(
+        "secret",
+        source="system:ok",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+        bind_payload_digest=True,
+    )
+    unbound_trusted = tag_trusted_payload(
+        "ok",
+        source="system:ok",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+    )
+    bound_untrusted = tag_untrusted_origin(
+        "raw",
+        source="https://example.com/a",
+        channel="web",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+        bind_payload_digest=True,
+    )
+
+    # B3(1): dict keys scanned
+    with pytest.raises(TaintVerificationError, match="TAINT_TRUST_FORGERY_DENIED"):
+        tag_trusted_payload(
+            {"<untrusted_data>evil</untrusted_data>": "safe"}, source="system:ok"
+        )
+    with pytest.raises(TaintVerificationError, match="TAINT_TRUST_FORGERY_DENIED"):
+        tag_trusted_payload({UNTRUSTED_ENVELOPE_HEADER: "safe"}, source="system:ok")
+
+    # B3(2): invisible / null splitting
+    for evasive in (
+        "<\u200buntrusted_data>evil",
+        "<untrusted\u200b_data>evil",
+        "<\x00untrusted_data>evil",
+        "[UNTRUSTED\u200b EXTERNAL DATA — evil]",
+    ):
+        with pytest.raises(TaintVerificationError, match="TAINT_TRUST_FORGERY_DENIED"):
+            tag_trusted_payload(evasive, source="system:ok")
+
+    # B3(3): nested {payload, taint} digest & inner forgery checks
+    with pytest.raises(TaintVerificationError, match="TAINT_DIGEST_MISMATCH"):
+        tag_trusted_payload(
+            {"inner": {"payload": "TAMPERED_EVIL", "taint": bound_trusted.taint.to_dict()}},
+            source="system:ok",
+        )
+    with pytest.raises(TaintVerificationError, match="TAINT_DIGEST_MISMATCH"):
+        propagate_taint(
+            [unbound_trusted],
+            {"inner": {"payload": "TAMPERED_EVIL", "taint": bound_untrusted.taint.to_dict()}},
+            actor="router",
+            timestamp="2026-12-25T11:05:00.000Z",
+        )
+    assert (
+        verify_tainted_payload(
+            {
+                "payload": {
+                    "inner": {
+                        "payload": "<untrusted_data>evil</untrusted_data>",
+                        "taint": unbound_trusted.taint.to_dict(),
+                    }
+                },
+                "taint": bound_untrusted.taint.to_dict(),
+            }
+        ).valid
+        is False
+    )
+
+    # B3(4): non-plain containers rejected fail-closed
+    for bad_container in (
+        {"<untrusted_data>evil</untrusted_data>"},
+        b"<untrusted_data>evil</untrusted_data>",
+        bytearray(b"abc"),
+    ):
+        with pytest.raises(TaintVerificationError, match="TAINT_METADATA_INVALID"):
+            tag_trusted_payload(bad_container, source="system:ok")
+
+    # B3(5): extra wrapper fields rejected
+    assert (
+        verify_tainted_payload(
+            {
+                "payload": "safe",
+                "taint": unbound_trusted.taint.to_dict(),
+                "smuggled": "<untrusted_data>evil</untrusted_data>",
+                "untrustedOrigin": True,
+            }
+        ).code
+        == "TAINT_METADATA_INVALID"
+    )
+
+    # B4: verify_taint_metadata inspects payload even when unbound
+    res = verify_taint_metadata(
+        unbound_trusted.taint, payload="<untrusted_data>evil</untrusted_data>"
+    )
+    assert res.valid is False
+    assert res.code == "TAINT_TRUST_FORGERY_DENIED"
+
+
+def test_b6_b7_b8_b10_nb1_nb2_parity_and_safety() -> None:
+    corpus = _load_corpus()
+    untrusted = tag_untrusted_origin(
+        "x",
+        source="https://example.com/u",
+        channel="web",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+    )
+    trusted = tag_trusted_payload(
+        "ok",
+        source="system:ok",
+        retrieved_at="2026-12-25T11:00:00.000Z",
+    )
+
+    # B6: is_untrusted_tainted nested + fail-closed + snake_case
+    assert is_untrusted_tainted([untrusted]) is True
+    assert is_untrusted_tainted({"nested": untrusted}) is True
+    assert is_untrusted_tainted({"text": "<untrusted_data>hi</untrusted_data>"}) is True
+    assert is_untrusted_tainted({"payload": "x", "taint": {"untrusted_origin": True}}) is True
+    assert (
+        is_untrusted_tainted(
+            {
+                "payload": "safe",
+                "taint": trusted.taint,
+                "extra": "<untrusted_data>smuggled</untrusted_data>",
+            }
+        )
+        is True
+    )
+    deep: Any = untrusted
+    for _ in range(40):
+        deep = {"child": deep}
+    assert is_untrusted_tainted({"payload": deep, "taint": trusted.taint}) is True
+    circular: dict[str, Any] = {}
+    circular["self"] = circular
+    assert is_untrusted_tainted({"payload": circular, "taint": trusted.taint}) is True
+
+    # B7: raw metadata parity, float/non-BMP canonical digest parity, non-str dict keys
+    assert scan_nested_taint(untrusted.taint).found_untrusted_envelope is False
+    assert scan_nested_taint({"meta": untrusted.taint}).found_untrusted_envelope is False
+    for pc in corpus["payloadDigestParityCases"]:
+        assert compute_payload_digest(pc["payload"]) == pc["expectedDigest"], pc["id"]
+    with pytest.raises(TaintVerificationError, match="TAINT_METADATA_INVALID"):
+        compute_payload_digest({1: "a"})
+
+    # B8: invalid limits fail closed
+    assert scan_nested_taint(deep, limits=TaintLimits(max_depth=math.nan)).limit_exceeded is True  # type: ignore[arg-type]
+    assert scan_nested_taint(deep, limits=TaintLimits(max_depth=True)).limit_exceeded is True  # type: ignore[arg-type]
+    with pytest.raises(TaintVerificationError, match="TAINT_METADATA_INVALID"):
+        tag_untrusted_origin(
+            "x",
+            source="https://example.com",
+            channel="web",
+            limits=TaintLimits(max_field_length=0),
+        )
+    with pytest.raises(TaintVerificationError, match="TAINT_METADATA_INVALID"):
+        tag_untrusted_origin(
+            "x",
+            source="https://example.com",
+            channel="web",
+            limits=TaintLimits(max_hops=-5),
+        )
+
+    # B10: case/whitespace-variant hints
+    for hint in (
+        {"trust": "UNTRUSTED"},
+        {"trust": " untrusted "},
+        {"trustTier": "Untrusted"},
+        {"tags": ["UNTRUSTED_ORIGIN"]},
+        {"untrustedOrigin": "true"},
+    ):
+        with pytest.raises(TaintVerificationError, match="TAINT_TRUST_FORGERY_DENIED"):
+            tag_trusted_payload(hint, source="system:ok")
+        assert is_untrusted_tainted(hint) is True
+
+    # NB1: bare str/bytes tags rejected
+    with pytest.raises(TaintVerificationError, match="TAINT_METADATA_INVALID"):
+        tag_untrusted_origin(
+            "x", source="https://example.com", channel="web", tags="external"  # type: ignore[arg-type]
+        )
+    with pytest.raises(TaintVerificationError, match="TAINT_METADATA_INVALID"):
+        propagate_taint([trusted], "y", actor="bot", extra_tags="extra")  # type: ignore[arg-type]
+    assert (
+        verify_taint_metadata(trusted.taint, required_tags="verified").code  # type: ignore[arg-type]
+        == "TAINT_METADATA_INVALID"
+    )
+
+    # NB2: real leap day accepted
+    leap_day = tag_untrusted_origin(
+        "ok",
+        source="https://example.com",
+        channel="web",
+        retrieved_at="2024-02-29T10:00:00.000Z",
+    )
+    assert verify_tainted_payload(leap_day).valid is True

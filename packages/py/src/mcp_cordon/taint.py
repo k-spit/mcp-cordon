@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Generic, Literal, Mapping, Sequence, TypeVar
+from datetime import datetime, timedelta, timezone
+from typing import Any, Generic, Literal, Sequence, TypeVar
 
 from .audit import encode_canonical_json_string
 from .policy import MCP_CORDON_BLOCKED_CODE
@@ -65,13 +66,21 @@ TaintDenyCode = Literal[
 
 _HEX64_LOWER_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _ISO_8601_TIMESTAMP_RE = re.compile(
-    r"\A\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
-    r"T(?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60)(?:\.\d{1,9})?"
-    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z"
+    r"\A(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])"
+    r"T([01]\d|2[0-3]):([0-5]\d):([0-5]\d|60)(?:\.(\d{1,9}))?"
+    r"(Z|([+-])([01]\d|2[0-3]):([0-5]\d))\Z"
 )
 _VALID_TAINT_TAG_RE = re.compile(r"\A[a-z][a-z0-9_.:-]{0,63}\Z")
+_ENVELOPE_HEADER_PREFIX = "[UNTRUSTED EXTERNAL DATA"
 _UNTRUSTED_DATA_TAG_RE = re.compile(
-    r"<\s*/?\s*untrusted_data(?=[\s/>\x00-\x1f\x7f]|\Z)", re.IGNORECASE
+    r"<\s*(?:/\s*)?untrusted_data(?=[\s/>\x00-\x1f\x7f]|\Z)",
+    re.IGNORECASE,
+)
+_NON_WS_STRIP_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028-\u202e"
+    r"\u2060-\u2064\u2066-\u2069\ufe00-\ufe0f\ufeff"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 
 _VALID_TRUST_TIERS: frozenset[str] = frozenset({"trusted", "internal", "untrusted"})
@@ -111,6 +120,9 @@ _EXPECTED_ORIGIN_KEYS: frozenset[str] = frozenset(
 _EXPECTED_HOP_KEYS: frozenset[str] = frozenset(
     {"hop", "actor", "operation", "timestamp", "inputCount", "prevDigest"}
 )
+_EXPECTED_WRAPPER_KEYS: frozenset[str] = frozenset({"payload", "taint"})
+
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -215,6 +227,7 @@ class NestedTaintScanResult:
     tainted_nodes: tuple[TaintMetadata, ...]
     max_trust_tier: TaintTrustTier | None
     invalid_node_reason: str | None = None
+    invalid_node_code: TaintDenyCode | None = None
     limit_exceeded: bool = False
 
 
@@ -264,67 +277,6 @@ def _max_trust_tier(a: TaintTrustTier, b: TaintTrustTier) -> TaintTrustTier:
     return a if _trust_rank(a) >= _trust_rank(b) else b
 
 
-def _resolve_limits(
-    limits: TaintLimits | None = None,
-    *,
-    max_depth: int | None = None,
-    max_hops: int | None = None,
-    max_origins: int | None = None,
-    max_tags: int | None = None,
-    max_field_length: int | None = None,
-    max_tag_length: int | None = None,
-    max_nonce_length: int | None = None,
-) -> TaintLimits:
-    base = limits if limits is not None else TaintLimits()
-    return TaintLimits(
-        max_depth=max_depth if max_depth is not None else base.max_depth,
-        max_hops=max_hops if max_hops is not None else base.max_hops,
-        max_origins=max_origins if max_origins is not None else base.max_origins,
-        max_tags=max_tags if max_tags is not None else base.max_tags,
-        max_field_length=(
-            max_field_length
-            if max_field_length is not None
-            else base.max_field_length
-        ),
-        max_tag_length=(
-            max_tag_length if max_tag_length is not None else base.max_tag_length
-        ),
-        max_nonce_length=(
-            max_nonce_length
-            if max_nonce_length is not None
-            else base.max_nonce_length
-        ),
-    )
-
-
-def _has_control_char(value: str) -> bool:
-    for ch in value:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F:
-            return True
-    return False
-
-
-def _has_spoof_characters(value: str) -> bool:
-    if _has_control_char(value) or has_invisible_characters(value):
-        return True
-    if "<" in value or ">" in value:
-        return True
-    if UNTRUSTED_ENVELOPE_HEADER in value:
-        return True
-    return False
-
-
-def _has_untrusted_envelope_marker(text: str) -> bool:
-    if not text:
-        return False
-    if UNTRUSTED_ENVELOPE_HEADER in text:
-        return True
-    if "<" in text and _UNTRUSTED_DATA_TAG_RE.search(text) is not None:
-        return True
-    return False
-
-
 def _fail(
     code: TaintDenyCode,
     reason: str,
@@ -339,6 +291,145 @@ def _fail(
         trust_tier=trust_tier,
         untrusted_origin=untrusted_origin,
     )
+
+
+def _resolve_limits(
+    limits: TaintLimits | None = None,
+    *,
+    max_depth: int | None = None,
+    max_hops: int | None = None,
+    max_origins: int | None = None,
+    max_tags: int | None = None,
+    max_field_length: int | None = None,
+    max_tag_length: int | None = None,
+    max_nonce_length: int | None = None,
+) -> tuple[TaintLimits | None, TaintVerificationResult | None]:
+    if limits is not None and not isinstance(limits, TaintLimits):
+        return None, _fail("TAINT_METADATA_INVALID", "limits must be a TaintLimits instance")
+    base = limits if limits is not None else TaintLimits()
+    fields: list[tuple[str, Any]] = [
+        ("max_depth", max_depth if max_depth is not None else base.max_depth),
+        ("max_hops", max_hops if max_hops is not None else base.max_hops),
+        ("max_origins", max_origins if max_origins is not None else base.max_origins),
+        ("max_tags", max_tags if max_tags is not None else base.max_tags),
+        (
+            "max_field_length",
+            max_field_length
+            if max_field_length is not None
+            else base.max_field_length,
+        ),
+        (
+            "max_tag_length",
+            max_tag_length if max_tag_length is not None else base.max_tag_length,
+        ),
+        (
+            "max_nonce_length",
+            max_nonce_length
+            if max_nonce_length is not None
+            else base.max_nonce_length,
+        ),
+    ]
+    for name, val in fields:
+        if not _is_strict_int(val) or val < 1:
+            return None, _fail(
+                "TAINT_METADATA_INVALID",
+                f'limit "{name}" must be a finite positive integer',
+            )
+    return (
+        TaintLimits(
+            max_depth=fields[0][1],
+            max_hops=fields[1][1],
+            max_origins=fields[2][1],
+            max_tags=fields[3][1],
+            max_field_length=fields[4][1],
+            max_tag_length=fields[5][1],
+            max_nonce_length=fields[6][1],
+        ),
+        None,
+    )
+
+
+def _resolve_limits_or_raise(
+    limits: TaintLimits | None = None,
+    *,
+    max_depth: int | None = None,
+) -> TaintLimits:
+    resolved, err = _resolve_limits(limits, max_depth=max_depth)
+    if err is not None:
+        raise TaintVerificationError(err)
+    assert resolved is not None
+    return resolved
+
+
+def _is_bidi_or_invisible_or_variation(cp: int) -> bool:
+    return (
+        cp in (0x00AD, 0x034F, 0x061C, 0x180E, 0xFEFF)
+        or (0x200B <= cp <= 0x200F)
+        or (0x202A <= cp <= 0x202E)
+        or (0x2060 <= cp <= 0x2064)
+        or (0x2066 <= cp <= 0x2069)
+        or (0xFE00 <= cp <= 0xFE0F)
+        or (0xE0000 <= cp <= 0xE007F)
+        or (0xE0100 <= cp <= 0xE01EF)
+    )
+
+
+def _is_control_or_separator(cp: int) -> bool:
+    return (
+        cp < 0x20
+        or (0x7F <= cp <= 0x9F)
+        or cp in (0x2028, 0x2029)
+    )
+
+
+def _strip_smuggled_chars_for_marker_scan(text: str) -> str:
+    if _NON_WS_STRIP_RE.search(text) is None:
+        return text
+    return _NON_WS_STRIP_RE.sub("", text)
+
+
+def _has_spoof_characters(value: str) -> bool:
+    if has_invisible_characters(value):
+        return True
+    for ch in value:
+        cp = ord(ch)
+        if _is_control_or_separator(cp) or _is_bidi_or_invisible_or_variation(cp):
+            return True
+    if "<" in value or ">" in value:
+        return True
+    if UNTRUSTED_ENVELOPE_HEADER in value:
+        return True
+    stripped = _strip_smuggled_chars_for_marker_scan(value)
+    if _ENVELOPE_HEADER_PREFIX in stripped.upper():
+        return True
+    return False
+
+
+def _has_untrusted_data_tag_linear(text: str) -> bool:
+    """Strictly O(N) C-level scanner for `<untrusted_data` / `</untrusted_data` tags."""
+    return _UNTRUSTED_DATA_TAG_RE.search(text) is not None
+
+
+def _has_untrusted_envelope_marker(text: str) -> bool:
+    if not text:
+        return False
+    if (
+        UNTRUSTED_ENVELOPE_HEADER in text
+        or _ENVELOPE_HEADER_PREFIX in text.upper()
+    ):
+        return True
+    if "<" in text and _has_untrusted_data_tag_linear(text):
+        return True
+    stripped = _strip_smuggled_chars_for_marker_scan(text)
+    if stripped != text:
+        if (
+            UNTRUSTED_ENVELOPE_HEADER in stripped
+            or _ENVELOPE_HEADER_PREFIX in stripped.upper()
+        ):
+            return True
+        if "<" in stripped and _has_untrusted_data_tag_linear(stripped):
+            return True
+    return False
 
 
 def _validate_provenance_string(
@@ -359,6 +450,11 @@ def _validate_provenance_string(
         return None, _fail(
             "TAINT_SPOOF_DETECTED",
             f"{field_name} contains disallowed control, invisible, or delimiter characters",
+        )
+    if raw.strip() != raw:
+        return None, _fail(
+            "TAINT_SPOOF_DETECTED",
+            f"{field_name} must not contain leading or trailing whitespace",
         )
     return raw, None
 
@@ -384,10 +480,56 @@ def _validate_optional_hex_digest(
     return raw, None
 
 
+def _is_leap_year(year: int) -> bool:
+    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+
+
+def _days_in_month(year: int, month: int) -> int:
+    if month == 2:
+        return 29 if _is_leap_year(year) else 28
+    if month in (4, 6, 9, 11):
+        return 30
+    return 31
+
+
+def _parse_iso_timestamp_to_utc_nanos(raw: str) -> int | None:
+    match = _ISO_8601_TIMESTAMP_RE.match(raw)
+    if match is None:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2))
+    day = int(match.group(3))
+    hour = int(match.group(4))
+    minute = int(match.group(5))
+    second = int(match.group(6))
+    frac_str = (match.group(7) or "").ljust(9, "0")
+    frac_nanos = int(frac_str)
+
+    if day < 1 or day > _days_in_month(year, month):
+        return None
+
+    offset_seconds = 0
+    if match.group(8) != "Z":
+        sign = -1 if match.group(9) == "-" else 1
+        off_h = int(match.group(10))
+        off_m = int(match.group(11))
+        offset_seconds = sign * (off_h * 3600 + off_m * 60)
+
+    base_second = 59 if second == 60 else second
+    leap_bonus = 1_000_000_000 if second == 60 else 0
+    dt = datetime(
+        year, month, day, hour, minute, base_second, tzinfo=timezone.utc
+    ) - timedelta(seconds=offset_seconds)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    delta = dt - epoch
+    utc_seconds = delta.days * 86400 + delta.seconds
+    return utc_seconds * 1_000_000_000 + frac_nanos + leap_bonus
+
+
 def _validate_timestamp(
     raw: Any, field_name: str
 ) -> tuple[str | None, TaintVerificationResult | None]:
-    if not isinstance(raw, str) or _ISO_8601_TIMESTAMP_RE.match(raw) is None:
+    if not isinstance(raw, str) or _parse_iso_timestamp_to_utc_nanos(raw) is None:
         return None, _fail(
             "TAINT_METADATA_INVALID",
             f"{field_name} must be a valid ISO-8601 timestamp",
@@ -420,6 +562,20 @@ def _validate_tag(
     return raw, None
 
 
+def _reject_bare_string_tags(raw_tags: Any, label: str) -> TaintVerificationResult | None:
+    if isinstance(raw_tags, (str, bytes, bytearray)):
+        return _fail(
+            "TAINT_METADATA_INVALID",
+            f"{label} must be a sequence of strings, not a bare string or bytes",
+        )
+    if not isinstance(raw_tags, (list, tuple)):
+        return _fail(
+            "TAINT_METADATA_INVALID",
+            f"{label} must be a list or tuple of strings",
+        )
+    return None
+
+
 def _normalize_tags(
     raw_tags: Sequence[str] | None,
     trust_tier: TaintTrustTier,
@@ -427,6 +583,9 @@ def _normalize_tags(
 ) -> tuple[str, ...]:
     seen: set[str] = set()
     if raw_tags is not None:
+        shape_err = _reject_bare_string_tags(raw_tags, "tags")
+        if shape_err is not None:
+            raise TaintVerificationError(shape_err)
         for raw_tag in raw_tags:
             val, err = _validate_tag(raw_tag, limits.max_tag_length)
             if err is not None:
@@ -451,6 +610,52 @@ def _normalize_tags(
             )
         )
     return sorted_tags
+
+
+def _format_ecmascript_float(value: float) -> str:
+    """Format a finite IEEE-754 float identically to ECMAScript Number.prototype.toString() (RFC 8785)."""
+    if not math.isfinite(value):
+        raise TaintVerificationError(
+            _fail("TAINT_METADATA_INVALID", "payload contains non-finite number")
+        )
+    if value == 0.0:
+        return "0"
+    neg = value < 0.0
+    abs_val = -value if neg else value
+    rep = repr(abs_val)
+    if "e" in rep or "E" in rep:
+        mant, exp_str = rep.lower().split("e")
+        exp = int(exp_str)
+    else:
+        mant = rep
+        exp = 0
+    if "." in mant:
+        int_part, frac_part = mant.split(".")
+        digits = int_part + frac_part
+        exp -= len(frac_part)
+    else:
+        digits = mant
+    digits = digits.lstrip("0")
+    if not digits:
+        return "0"
+    stripped = digits.rstrip("0")
+    exp += len(digits) - len(stripped)
+    s = stripped
+    k = len(s)
+    n = exp + k  # abs_val = int(s) * 10^(n - k)
+
+    prefix = "-" if neg else ""
+    if k <= n <= 21:
+        return prefix + s + ("0" * (n - k))
+    if 0 < n <= 21:
+        return prefix + s[:n] + "." + s[n:]
+    if -6 < n <= 0:
+        return prefix + "0." + ("0" * (-n)) + s
+    e = n - 1
+    exp_sign = "+" if e >= 0 else "-"
+    if k == 1:
+        return f"{prefix}{s}e{exp_sign}{abs(e)}"
+    return f"{prefix}{s[0]}.{s[1:]}e{exp_sign}{abs(e)}"
 
 
 def _serialize_canonical_json_value(
@@ -485,15 +690,7 @@ def _serialize_canonical_json_value(
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise TaintVerificationError(
-                _fail("TAINT_METADATA_INVALID", "payload contains non-finite number")
-            )
-        if value == 0.0:
-            return "0"
-        if value.is_integer() and abs(value) < 1e21:
-            return str(int(value))
-        return repr(value)
+        return _format_ecmascript_float(value)
     if isinstance(value, str):
         return encode_canonical_json_string(value)
     if isinstance(value, (list, tuple)):
@@ -519,7 +716,15 @@ def _serialize_canonical_json_value(
             )
         seen.add(obj_id)
         try:
-            keys = sorted(str(k) for k in value.keys())
+            for k in value.keys():
+                if not isinstance(k, str):
+                    raise TaintVerificationError(
+                        _fail(
+                            "TAINT_METADATA_INVALID",
+                            f"payload object key must be a string, got {type(k).__name__}",
+                        )
+                    )
+            keys = sorted(value.keys())
             entries = [
                 f"{encode_canonical_json_string(k)}:"
                 f"{_serialize_canonical_json_value(value[k], depth + 1, max_depth, seen)}"
@@ -529,7 +734,10 @@ def _serialize_canonical_json_value(
             seen.remove(obj_id)
         return "{" + ",".join(entries) + "}"
     raise TaintVerificationError(
-        _fail("TAINT_METADATA_INVALID", f"unsupported payload type: {type(value).__name__}")
+        _fail(
+            "TAINT_METADATA_INVALID",
+            f"unsupported non-plain payload type: {type(value).__name__}",
+        )
     )
 
 
@@ -571,7 +779,8 @@ def compute_payload_digest(
     payload: Any, *, max_depth: int = DEFAULT_MAX_TAINT_DEPTH
 ) -> str:
     """Compute a deterministic 64-hex lowercase SHA-256 digest over a JSON-serializable payload."""
-    canonical = _serialize_canonical_json_value(payload, 0, max_depth, set())
+    resolved = _resolve_limits_or_raise(max_depth=max_depth)
+    canonical = _serialize_canonical_json_value(payload, 0, resolved.max_depth, set())
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -674,7 +883,10 @@ def compute_taint_digest(
         payload_digest = metadata.get("payloadDigest", metadata.get("payload_digest"))
     else:
         raise TaintVerificationError(
-            _fail("TAINT_METADATA_INVALID", "metadata must be a TaintMetadata or mapping")
+            _fail(
+                "TAINT_METADATA_INVALID",
+                "metadata must be a TaintMetadata or mapping",
+            )
         )
 
     tags_json = "[" + ",".join(encode_canonical_json_string(t) for t in tags) + "]"
@@ -765,26 +977,36 @@ def _is_exact_taint_metadata_shape(value: Mapping[str, Any]) -> bool:
 
 
 def _has_untrusted_taint_hint(value: Mapping[str, Any]) -> bool:
-    if value.get("untrustedOrigin") is True or value.get("untrusted_origin") is True:
+    if "untrustedOrigin" in value:
+        uo = value["untrustedOrigin"]
+    elif "untrusted_origin" in value:
+        uo = value["untrusted_origin"]
+    else:
+        uo = None
+    if uo is True:
         return True
-    if value.get("trustTier") == "untrusted" or value.get("trust_tier") == "untrusted":
+    if isinstance(uo, str) and uo.strip().lower() == "true":
         return True
-    if value.get("trust") == "untrusted":
-        return True
+
+    for key in ("trustTier", "trust_tier", "trust"):
+        if key in value:
+            val = value[key]
+            if isinstance(val, str) and val.strip().lower() == "untrusted":
+                return True
+
     tags = value.get("tags")
-    if isinstance(tags, (list, tuple)) and UNTRUSTED_ORIGIN_TAG in tags:
-        return True
+    if isinstance(tags, (list, tuple)):
+        for tag in tags:
+            if isinstance(tag, str) and tag.strip().lower() == UNTRUSTED_ORIGIN_TAG:
+                return True
     return False
 
 
 def _coerce_verified_metadata(
     raw: TaintMetadata | Mapping[str, Any], limits: TaintLimits
 ) -> tuple[TaintMetadata | None, TaintVerificationResult]:
-    if isinstance(raw, TaintMetadata):
-        as_dict: Any = raw.to_dict()
-    else:
-        as_dict = raw
-    result = verify_taint_metadata(as_dict, limits=limits)
+    as_dict: Any = raw.to_dict() if isinstance(raw, TaintMetadata) else raw
+    result = _verify_taint_metadata_core(as_dict, limits, has_payload=False)
     if not result.valid:
         return None, result
     if isinstance(raw, TaintMetadata):
@@ -833,25 +1055,119 @@ def scan_nested_taint(
     max_depth: int | None = None,
 ) -> NestedTaintScanResult:
     """Recursively scan a payload value (bounded depth, cycle-safe) for nested tainted
-    objects or untrusted envelope markers.
+    objects, dict keys, non-plain containers, or untrusted envelope markers.
     """
-    resolved = _resolve_limits(limits, max_depth=max_depth)
+    resolved, limit_err = _resolve_limits(limits, max_depth=max_depth)
+    if limit_err is not None:
+        return NestedTaintScanResult(
+            found_untrusted_envelope=False,
+            tainted_nodes=(),
+            max_trust_tier=None,
+            invalid_node_reason=limit_err.reason,
+            invalid_node_code=limit_err.code,
+            limit_exceeded=True,
+        )
+    assert resolved is not None
+
     tainted_nodes: list[TaintMetadata] = []
     seen_digest: set[str] = set()
     visiting: set[int] = set()
     found_untrusted_envelope = False
     max_tier: TaintTrustTier | None = None
     invalid_node_reason: str | None = None
+    invalid_node_code: TaintDenyCode | None = None
     limit_exceeded = False
 
+    def set_invalid(code: TaintDenyCode, reason: str, *, is_limit: bool = False) -> None:
+        nonlocal invalid_node_reason, invalid_node_code, limit_exceeded
+        if invalid_node_reason is None:
+            invalid_node_code = code
+            invalid_node_reason = reason
+        if is_limit:
+            limit_exceeded = True
+
+    def record_verified(meta: TaintMetadata) -> None:
+        nonlocal max_tier
+        if meta.digest not in seen_digest:
+            seen_digest.add(meta.digest)
+            tainted_nodes.append(meta)
+        max_tier = (
+            _max_trust_tier(max_tier, meta.trust_tier)
+            if max_tier is not None
+            else meta.trust_tier
+        )
+
+    def check_inner_wrapper(
+        verified: TaintMetadata, inner_payload: Any, depth: int
+    ) -> None:
+        nonlocal found_untrusted_envelope, max_tier
+        inner_res = _verify_taint_metadata_core(
+            verified.to_dict(),
+            resolved,
+            has_payload=True,
+            payload=inner_payload,
+        )
+        if not inner_res.valid:
+            set_invalid(
+                inner_res.code or "TAINT_METADATA_INVALID",
+                f"nested taint metadata invalid ({inner_res.code}): {inner_res.reason}",
+                is_limit=inner_res.code == "TAINT_LIMIT_EXCEEDED",
+            )
+            return
+        record_verified(verified)
+        remaining_depth = resolved.max_depth - depth - 1
+        if remaining_depth < 0:
+            inner_scan = NestedTaintScanResult(
+                found_untrusted_envelope=False,
+                tainted_nodes=(),
+                max_trust_tier=None,
+                invalid_node_reason=f"payload nesting depth exceeds limit of {resolved.max_depth}",
+                invalid_node_code="TAINT_LIMIT_EXCEEDED",
+                limit_exceeded=True,
+            )
+        else:
+            inner_scan = scan_nested_taint(inner_payload, limits=resolved, max_depth=remaining_depth)
+        if inner_scan.invalid_node_reason is not None:
+            set_invalid(
+                inner_scan.invalid_node_code or "TAINT_METADATA_INVALID",
+                inner_scan.invalid_node_reason,
+                is_limit=inner_scan.limit_exceeded,
+            )
+            return
+        for inner_node in inner_scan.tainted_nodes:
+            record_verified(inner_node)
+        if inner_scan.found_untrusted_envelope:
+            if verified.trust_tier != "untrusted":
+                set_invalid(
+                    "TAINT_TRUST_FORGERY_DENIED",
+                    f'nested payload claiming trustTier "{verified.trust_tier}" '
+                    "contains untrusted envelope markers",
+                )
+                return
+            found_untrusted_envelope = True
+            max_tier = (
+                _max_trust_tier(max_tier, "untrusted")
+                if max_tier is not None
+                else "untrusted"
+            )
+        if inner_scan.max_trust_tier is not None and _trust_rank(
+            inner_scan.max_trust_tier
+        ) > _trust_rank(verified.trust_tier):
+            set_invalid(
+                "TAINT_TRUST_FORGERY_DENIED",
+                f'nested payload claiming trustTier "{verified.trust_tier}" '
+                f'embeds "{inner_scan.max_trust_tier}" tainted content',
+            )
+
     def visit(node: Any, depth: int) -> None:
-        nonlocal found_untrusted_envelope, max_tier, invalid_node_reason, limit_exceeded
+        nonlocal found_untrusted_envelope, max_tier
         if limit_exceeded or invalid_node_reason is not None:
             return
         if depth > resolved.max_depth:
-            limit_exceeded = True
-            invalid_node_reason = (
-                f"payload nesting depth exceeds limit of {resolved.max_depth}"
+            set_invalid(
+                "TAINT_LIMIT_EXCEEDED",
+                f"payload nesting depth exceeds limit of {resolved.max_depth}",
+                is_limit=True,
             )
             return
         if isinstance(node, str):
@@ -862,6 +1178,8 @@ def scan_nested_taint(
                     if max_tier is not None
                     else "untrusted"
                 )
+            return
+        if node is None or isinstance(node, (bool, int, float)):
             return
         if isinstance(node, UntrustedContentEnvelope):
             found_untrusted_envelope = True
@@ -874,41 +1192,33 @@ def scan_nested_taint(
         if isinstance(node, TaintedPayload):
             verified, res = _coerce_verified_metadata(node.taint, resolved)
             if verified is None:
-                invalid_node_reason = (
-                    f"nested taint metadata invalid ({res.code}): {res.reason}"
+                set_invalid(
+                    res.code or "TAINT_METADATA_INVALID",
+                    f"nested taint metadata invalid ({res.code}): {res.reason}",
+                    is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                 )
                 return
-            if verified.digest not in seen_digest:
-                seen_digest.add(verified.digest)
-                tainted_nodes.append(verified)
-            max_tier = (
-                _max_trust_tier(max_tier, verified.trust_tier)
-                if max_tier is not None
-                else verified.trust_tier
-            )
-            visit(node.payload, depth + 1)
+            check_inner_wrapper(verified, node.payload, depth)
             return
         if isinstance(node, TaintMetadata):
             verified, res = _coerce_verified_metadata(node, resolved)
             if verified is None:
-                invalid_node_reason = (
-                    f"nested taint metadata invalid ({res.code}): {res.reason}"
+                set_invalid(
+                    res.code or "TAINT_METADATA_INVALID",
+                    f"nested taint metadata invalid ({res.code}): {res.reason}",
+                    is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                 )
                 return
-            if verified.digest not in seen_digest:
-                seen_digest.add(verified.digest)
-                tainted_nodes.append(verified)
-            max_tier = (
-                _max_trust_tier(max_tier, verified.trust_tier)
-                if max_tier is not None
-                else verified.trust_tier
-            )
+            record_verified(verified)
             return
         if isinstance(node, (list, tuple)):
             obj_id = id(node)
             if obj_id in visiting:
-                limit_exceeded = True
-                invalid_node_reason = "payload contains circular reference"
+                set_invalid(
+                    "TAINT_LIMIT_EXCEEDED",
+                    "payload contains circular reference",
+                    is_limit=True,
+                )
                 return
             visiting.add(obj_id)
             try:
@@ -920,61 +1230,86 @@ def scan_nested_taint(
         if isinstance(node, Mapping):
             obj_id = id(node)
             if obj_id in visiting:
-                limit_exceeded = True
-                invalid_node_reason = "payload contains circular reference"
+                set_invalid(
+                    "TAINT_LIMIT_EXCEEDED",
+                    "payload contains circular reference",
+                    is_limit=True,
+                )
                 return
             visiting.add(obj_id)
             try:
-                skip_taint_key = False
                 raw_taint = node.get("taint")
                 if isinstance(raw_taint, TaintMetadata) or (
                     isinstance(raw_taint, Mapping)
                     and _is_exact_taint_metadata_shape(raw_taint)
                 ):
+                    for key in node.keys():
+                        if key not in _EXPECTED_WRAPPER_KEYS:
+                            set_invalid(
+                                "TAINT_METADATA_INVALID",
+                                f'unexpected nested wrapper field "{key}"',
+                            )
+                            return
+                    if "payload" not in node:
+                        set_invalid(
+                            "TAINT_METADATA_INVALID",
+                            "nested tainted wrapper is missing payload field",
+                        )
+                        return
                     verified, res = _coerce_verified_metadata(raw_taint, resolved)
                     if verified is None:
-                        invalid_node_reason = (
-                            f"nested taint metadata invalid ({res.code}): {res.reason}"
+                        set_invalid(
+                            res.code or "TAINT_METADATA_INVALID",
+                            f"nested taint metadata invalid ({res.code}): {res.reason}",
+                            is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                         )
                         return
-                    if verified.digest not in seen_digest:
-                        seen_digest.add(verified.digest)
-                        tainted_nodes.append(verified)
-                    max_tier = (
-                        _max_trust_tier(max_tier, verified.trust_tier)
-                        if max_tier is not None
-                        else verified.trust_tier
-                    )
-                    skip_taint_key = True
-                elif _is_exact_taint_metadata_shape(node):
+                    check_inner_wrapper(verified, node["payload"], depth)
+                    return
+
+                if _is_exact_taint_metadata_shape(node):
                     verified, res = _coerce_verified_metadata(node, resolved)
                     if verified is None:
-                        invalid_node_reason = (
-                            f"nested taint metadata invalid ({res.code}): {res.reason}"
+                        set_invalid(
+                            res.code or "TAINT_METADATA_INVALID",
+                            f"nested taint metadata invalid ({res.code}): {res.reason}",
+                            is_limit=res.code == "TAINT_LIMIT_EXCEEDED",
                         )
                         return
-                    if verified.digest not in seen_digest:
-                        seen_digest.add(verified.digest)
-                        tainted_nodes.append(verified)
-                    max_tier = (
-                        _max_trust_tier(max_tier, verified.trust_tier)
-                        if max_tier is not None
-                        else verified.trust_tier
-                    )
+                    record_verified(verified)
                     return
-                elif _has_untrusted_taint_hint(node):
+
+                if _has_untrusted_taint_hint(node):
                     found_untrusted_envelope = True
                     max_tier = (
                         _max_trust_tier(max_tier, "untrusted")
                         if max_tier is not None
                         else "untrusted"
                     )
+
                 for key, val in node.items():
-                    if skip_taint_key and key == "taint":
-                        continue
+                    if not isinstance(key, str):
+                        set_invalid(
+                            "TAINT_METADATA_INVALID",
+                            f"payload object key must be a string, got {type(key).__name__}",
+                        )
+                        return
+                    if _has_untrusted_envelope_marker(key):
+                        found_untrusted_envelope = True
+                        max_tier = (
+                            _max_trust_tier(max_tier, "untrusted")
+                            if max_tier is not None
+                            else "untrusted"
+                        )
                     visit(val, depth + 1)
             finally:
                 visiting.remove(obj_id)
+            return
+
+        set_invalid(
+            "TAINT_METADATA_INVALID",
+            f"unsupported non-plain payload type: {type(node).__name__}",
+        )
 
     visit(value, 0)
 
@@ -983,6 +1318,7 @@ def scan_nested_taint(
         tainted_nodes=tuple(tainted_nodes),
         max_trust_tier=max_tier,
         invalid_node_reason=invalid_node_reason,
+        invalid_node_code=invalid_node_code,
         limit_exceeded=limit_exceeded,
     )
 
@@ -1002,7 +1338,7 @@ def tag_untrusted_origin(
     limits: TaintLimits | None = None,
 ) -> TaintedPayload[T]:
     """Tag an external, scraped, or tool-returned payload with explicit `untrusted_origin` provenance."""
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     safe_source, err = _validate_provenance_string(
         source, "source", resolved.max_field_length
     )
@@ -1124,7 +1460,7 @@ def tag_trusted_payload(
     limits: TaintLimits | None = None,
 ) -> TaintedPayload[T]:
     """Tag a verified trusted or internal payload. Fails closed if payload contains untrusted markers."""
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     if trust_tier not in ("trusted", "internal"):
         raise TaintVerificationError(
             _fail(
@@ -1178,16 +1514,15 @@ def tag_trusted_payload(
         raise TaintVerificationError(err)
 
     scan = scan_nested_taint(payload, limits=resolved)
-    if scan.limit_exceeded:
+    if scan.invalid_node_reason is not None:
+        fallback_code: TaintDenyCode = (
+            "TAINT_LIMIT_EXCEEDED" if scan.limit_exceeded else "TAINT_METADATA_INVALID"
+        )
         raise TaintVerificationError(
             _fail(
-                "TAINT_LIMIT_EXCEEDED",
-                scan.invalid_node_reason or "payload limit exceeded",
+                scan.invalid_node_code or fallback_code,
+                scan.invalid_node_reason,
             )
-        )
-    if scan.invalid_node_reason is not None:
-        raise TaintVerificationError(
-            _fail("TAINT_METADATA_INVALID", scan.invalid_node_reason)
         )
     if scan.found_untrusted_envelope or (
         scan.max_trust_tier is not None
@@ -1278,7 +1613,7 @@ def merge_taint_metadata(
     limits: TaintLimits | None = None,
 ) -> TaintMetadata:
     """Monotonically merge one or more verified TaintMetadata records (commutative lattice join)."""
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     if not inputs:
         raise TaintVerificationError(
             _fail(
@@ -1337,6 +1672,9 @@ def merge_taint_metadata(
                 hop_map[key] = hop
 
     if extra_tags is not None:
+        shape_err = _reject_bare_string_tags(extra_tags, "extra_tags")
+        if shape_err is not None:
+            raise TaintVerificationError(shape_err)
         for raw_tag in extra_tags:
             val, err = _validate_tag(raw_tag, resolved.max_tag_length)
             if err is not None:
@@ -1418,24 +1756,30 @@ def propagate_taint(
     limits: TaintLimits | None = None,
 ) -> TaintedPayload[T]:
     """Propagate taint monotonically from inputs onto a transformed or summarized payload."""
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     collected: list[TaintMetadata | TaintedPayload[Any] | Mapping[str, Any]] = list(
         inputs
     )
-    merged_extra_tags: list[str] = list(extra_tags) if extra_tags is not None else []
+    merged_extra_tags: list[str] | None = None
+    if extra_tags is not None:
+        shape_err = _reject_bare_string_tags(extra_tags, "extra_tags")
+        if shape_err is not None:
+            raise TaintVerificationError(shape_err)
+        merged_extra_tags = list(extra_tags)
 
     if scan_payload:
         scan = scan_nested_taint(next_payload, limits=resolved)
-        if scan.limit_exceeded:
+        if scan.invalid_node_reason is not None:
+            fallback_code: TaintDenyCode = (
+                "TAINT_LIMIT_EXCEEDED"
+                if scan.limit_exceeded
+                else "TAINT_METADATA_INVALID"
+            )
             raise TaintVerificationError(
                 _fail(
-                    "TAINT_LIMIT_EXCEEDED",
-                    scan.invalid_node_reason or "payload limit exceeded",
+                    scan.invalid_node_code or fallback_code,
+                    scan.invalid_node_reason,
                 )
-            )
-        if scan.invalid_node_reason is not None:
-            raise TaintVerificationError(
-                _fail("TAINT_METADATA_INVALID", scan.invalid_node_reason)
             )
         collected.extend(scan.tainted_nodes)
         already_untrusted = any(
@@ -1465,7 +1809,9 @@ def propagate_taint(
                 limits=resolved,
             ).taint
             collected.append(synthetic)
-            if UNTRUSTED_ORIGIN_TAG not in merged_extra_tags:
+            if merged_extra_tags is None:
+                merged_extra_tags = [UNTRUSTED_ORIGIN_TAG]
+            elif UNTRUSTED_ORIGIN_TAG not in merged_extra_tags:
                 merged_extra_tags.append(UNTRUSTED_ORIGIN_TAG)
 
     payload_digest = (
@@ -1499,7 +1845,7 @@ def handoff_tainted_payload(
     limits: TaintLimits | None = None,
 ) -> TaintedPayload[T]:
     """Perform a fail-closed inter-agent / cross-bot handoff transition."""
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     check = verify_tainted_payload(
         tainted,
         allow_untrusted=allow_untrusted,
@@ -1543,7 +1889,7 @@ def _verify_origin_record(
     raw: Any, limits: TaintLimits
 ) -> tuple[TaintOriginRecord | None, TaintVerificationResult | None]:
     if not isinstance(raw, Mapping):
-        return None, _fail("TAINT_METADATA_INVALID", "origin record must be an object")
+        return None, _fail("TAINT_METADATA_INVALID", "origin record must be a plain object")
     for key in raw.keys():
         if key not in _EXPECTED_ORIGIN_KEYS:
             return None, _fail(
@@ -1595,7 +1941,7 @@ def _verify_hop_record(
     raw: Any, expected_hop_number: int, limits: TaintLimits
 ) -> tuple[TaintHop | None, TaintVerificationResult | None]:
     if not isinstance(raw, Mapping):
-        return None, _fail("TAINT_HOP_CHAIN_INVALID", "hop entry must be an object")
+        return None, _fail("TAINT_HOP_CHAIN_INVALID", "hop entry must be a plain object")
     for key in raw.keys():
         if key not in _EXPECTED_HOP_KEYS:
             return None, _fail(
@@ -1704,24 +2050,64 @@ def _check_monotonic_transition(
                 trust_tier=next_meta.trust_tier,
                 untrusted_origin=next_meta.untrusted_origin,
             )
+
+    if next_meta.digest == previous.digest or len(next_meta.hops) == len(previous.hops):
+        return _fail(
+            "TAINT_HOP_CHAIN_INVALID",
+            "transition replay rejected: hop chain did not advance",
+            trust_tier=next_meta.trust_tier,
+            untrusted_origin=next_meta.untrusted_origin,
+        )
+
+    last_hop = next_meta.hops[-1]
+    if last_hop.prev_digest is None:
+        return _fail(
+            "TAINT_HOP_CHAIN_INVALID",
+            "transition hop must link a non-null prevDigest",
+            trust_tier=next_meta.trust_tier,
+            untrusted_origin=next_meta.untrusted_origin,
+        )
+    if (
+        len(next_meta.hops) == len(previous.hops) + 1
+        and last_hop.input_count == 1
+        and last_hop.prev_digest != previous.digest
+    ):
+        return _fail(
+            "TAINT_HOP_CHAIN_INVALID",
+            "linear transition hop prevDigest does not match previous metadata digest",
+            trust_tier=next_meta.trust_tier,
+            untrusted_origin=next_meta.untrusted_origin,
+        )
+
+    max_prev_ts = 0
+    for prev_hop in previous.hops:
+        nanos = _parse_iso_timestamp_to_utc_nanos(prev_hop.timestamp)
+        if nanos is not None and nanos > max_prev_ts:
+            max_prev_ts = nanos
+    last_ts = _parse_iso_timestamp_to_utc_nanos(last_hop.timestamp)
+    if last_ts is not None and last_ts < max_prev_ts:
+        return _fail(
+            "TAINT_HOP_CHAIN_INVALID",
+            "transition hop timestamp cannot be earlier than prior hop timestamps",
+            trust_tier=next_meta.trust_tier,
+            untrusted_origin=next_meta.untrusted_origin,
+        )
+
     return None
 
 
-_UNSET = object()
-
-
-def verify_taint_metadata(
+def _verify_taint_metadata_core(
     metadata: Any,
+    resolved: TaintLimits,
     *,
+    has_payload: bool,
     payload: Any = _UNSET,
     previous: TaintMetadata | Mapping[str, Any] | None = None,
     require_payload_digest: bool = False,
     require_untrusted_origin: bool = False,
     allow_untrusted: bool = True,
     required_tags: Sequence[str] | None = None,
-    limits: TaintLimits | None = None,
 ) -> TaintVerificationResult:
-    """Fail-closed verifier for TaintMetadata (schema, invariants, anti-spoof, digest, limits)."""
     if metadata is None:
         return _fail("TAINT_METADATA_MISSING", "taint metadata is missing")
     raw: Any = metadata.to_dict() if isinstance(metadata, TaintMetadata) else metadata
@@ -1738,8 +2124,6 @@ def verify_taint_metadata(
             "TAINT_METADATA_INVALID",
             f"unsupported taint schemaVersion: {schema_version!r}",
         )
-
-    resolved = _resolve_limits(limits)
 
     trust_tier = raw.get("trustTier")
     if not isinstance(trust_tier, str) or trust_tier not in _VALID_TRUST_TIERS:
@@ -1778,12 +2162,19 @@ def verify_taint_metadata(
             f"origins length {len(raw_origins)} exceeds limit of {resolved.max_origins}",
         )
     origins: list[TaintOriginRecord] = []
+    seen_origins: set[str] = set()
     max_origin_tier: TaintTrustTier | None = None
     for raw_origin in raw_origins:
         origin_obj, err = _verify_origin_record(raw_origin, resolved)
         if err is not None:
             return err
         assert origin_obj is not None
+        origin_key = _serialize_origin_canonical(origin_obj)
+        if origin_key in seen_origins:
+            return _fail(
+                "TAINT_METADATA_INVALID", "duplicate origin provenance record"
+            )
+        seen_origins.add(origin_key)
         origins.append(origin_obj)
         max_origin_tier = (
             _max_trust_tier(max_origin_tier, origin_obj.trust_tier)
@@ -1806,6 +2197,11 @@ def verify_taint_metadata(
             return err
         assert hop_obj is not None
         hops.append(hop_obj)
+    if len(hops) > 1 and hops[-1].prev_digest is None:
+        return _fail(
+            "TAINT_HOP_CHAIN_INVALID",
+            "latest hop in multi-hop chain must link a non-null prevDigest",
+        )
 
     if len(origins) == 0:
         return _fail(
@@ -1876,20 +2272,51 @@ def verify_taint_metadata(
             untrusted_origin=untrusted_origin,
         )
 
-    if payload is not _UNSET and payload_digest is not None:
-        try:
-            computed_payload = compute_payload_digest(
-                payload, max_depth=resolved.max_depth
+    if has_payload:
+        if payload_digest is not None:
+            try:
+                computed_payload = compute_payload_digest(
+                    payload, max_depth=resolved.max_depth
+                )
+            except TaintVerificationError as exc:
+                return exc.result
+            if computed_payload != payload_digest:
+                return _fail(
+                    "TAINT_DIGEST_MISMATCH",
+                    "payloadDigest does not match actual payload contents",
+                    trust_tier=typed_tier,
+                    untrusted_origin=untrusted_origin,
+                )
+
+        # Always inspect provided payload for embedded trust forgery (B4).
+        scan = scan_nested_taint(payload, limits=resolved)
+        if scan.invalid_node_reason is not None:
+            fallback_code: TaintDenyCode = (
+                "TAINT_LIMIT_EXCEEDED"
+                if scan.limit_exceeded
+                else "TAINT_METADATA_INVALID"
             )
-        except TaintVerificationError as exc:
-            return exc.result
-        if computed_payload != payload_digest:
             return _fail(
-                "TAINT_DIGEST_MISMATCH",
-                "payloadDigest does not match actual payload contents",
-                trust_tier=typed_tier,
-                untrusted_origin=untrusted_origin,
+                scan.invalid_node_code or fallback_code,
+                scan.invalid_node_reason,
             )
+        if typed_tier != "untrusted":
+            if scan.found_untrusted_envelope:
+                return _fail(
+                    "TAINT_TRUST_FORGERY_DENIED",
+                    f'payload claiming trustTier "{typed_tier}" contains untrusted envelope markers',
+                    trust_tier=typed_tier,
+                    untrusted_origin=False,
+                )
+            if scan.max_trust_tier is not None and _trust_rank(
+                scan.max_trust_tier
+            ) > _trust_rank(typed_tier):
+                return _fail(
+                    "TAINT_TRUST_FORGERY_DENIED",
+                    f'payload claiming trustTier "{typed_tier}" embeds "{scan.max_trust_tier}" tainted content',
+                    trust_tier=typed_tier,
+                    untrusted_origin=False,
+                )
 
     if previous is not None:
         prev_obj, prev_res = _coerce_verified_metadata(previous, resolved)
@@ -1919,6 +2346,9 @@ def verify_taint_metadata(
         )
 
     if required_tags is not None:
+        shape_err = _reject_bare_string_tags(required_tags, "required_tags")
+        if shape_err is not None:
+            return shape_err
         for req_tag in required_tags:
             if req_tag not in tag_set:
                 return _fail(
@@ -1935,6 +2365,35 @@ def verify_taint_metadata(
     )
 
 
+def verify_taint_metadata(
+    metadata: Any,
+    *,
+    payload: Any = _UNSET,
+    previous: TaintMetadata | Mapping[str, Any] | None = None,
+    require_payload_digest: bool = False,
+    require_untrusted_origin: bool = False,
+    allow_untrusted: bool = True,
+    required_tags: Sequence[str] | None = None,
+    limits: TaintLimits | None = None,
+) -> TaintVerificationResult:
+    """Fail-closed verifier for TaintMetadata (schema, invariants, anti-spoof, digest, limits)."""
+    resolved, limit_err = _resolve_limits(limits)
+    if limit_err is not None:
+        return limit_err
+    assert resolved is not None
+    return _verify_taint_metadata_core(
+        metadata,
+        resolved,
+        has_payload=payload is not _UNSET,
+        payload=payload,
+        previous=previous,
+        require_payload_digest=require_payload_digest,
+        require_untrusted_origin=require_untrusted_origin,
+        allow_untrusted=allow_untrusted,
+        required_tags=required_tags,
+    )
+
+
 def verify_tainted_payload(
     value: Any,
     *,
@@ -1946,10 +2405,21 @@ def verify_tainted_payload(
     limits: TaintLimits | None = None,
 ) -> TaintVerificationResult:
     """Fail-closed verifier for a TaintedPayload or `{payload, taint}` mapping."""
+    resolved, limit_err = _resolve_limits(limits)
+    if limit_err is not None:
+        return limit_err
+    assert resolved is not None
+
     if isinstance(value, TaintedPayload):
         payload: Any = value.payload
         raw_taint: Any = value.taint
     elif isinstance(value, Mapping):
+        for key in value.keys():
+            if key not in _EXPECTED_WRAPPER_KEYS:
+                return _fail(
+                    "TAINT_METADATA_INVALID",
+                    f'unexpected wrapper field "{key}" on tainted payload',
+                )
         if "taint" not in value or value.get("taint") is None:
             return _fail(
                 "TAINT_METADATA_MISSING",
@@ -1965,53 +2435,20 @@ def verify_tainted_payload(
     else:
         return _fail(
             "TAINT_METADATA_MISSING",
-            "tainted payload must be an object with payload and taint",
+            "tainted payload must be a plain object with payload and taint",
         )
 
-    resolved = _resolve_limits(limits)
-    meta_check = verify_taint_metadata(
+    return _verify_taint_metadata_core(
         raw_taint,
+        resolved,
+        has_payload=True,
         payload=payload,
         previous=previous,
         require_payload_digest=require_payload_digest,
         require_untrusted_origin=require_untrusted_origin,
         allow_untrusted=allow_untrusted,
         required_tags=required_tags,
-        limits=resolved,
     )
-    if not meta_check.valid:
-        return meta_check
-
-    scan = scan_nested_taint(payload, limits=resolved)
-    if scan.limit_exceeded:
-        return _fail(
-            "TAINT_LIMIT_EXCEEDED",
-            scan.invalid_node_reason or "payload limit exceeded",
-        )
-    if scan.invalid_node_reason is not None:
-        return _fail("TAINT_METADATA_INVALID", scan.invalid_node_reason)
-
-    assert meta_check.trust_tier is not None
-    outer_tier = meta_check.trust_tier
-    if outer_tier != "untrusted":
-        if scan.found_untrusted_envelope:
-            return _fail(
-                "TAINT_TRUST_FORGERY_DENIED",
-                f'payload claiming trustTier "{outer_tier}" contains untrusted envelope markers',
-                trust_tier=outer_tier,
-                untrusted_origin=False,
-            )
-        if scan.max_trust_tier is not None and _trust_rank(
-            scan.max_trust_tier
-        ) > _trust_rank(outer_tier):
-            return _fail(
-                "TAINT_TRUST_FORGERY_DENIED",
-                f'payload claiming trustTier "{outer_tier}" embeds "{scan.max_trust_tier}" tainted content',
-                trust_tier=outer_tier,
-                untrusted_origin=False,
-            )
-
-    return meta_check
 
 
 def assert_taint_metadata(
@@ -2038,7 +2475,7 @@ def assert_taint_metadata(
     )
     if not result.valid:
         raise TaintVerificationError(result)
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     obj, _ = _coerce_verified_metadata(metadata, resolved)
     assert obj is not None
     return obj
@@ -2068,7 +2505,7 @@ def assert_tainted_payload(
         raise TaintVerificationError(result)
     if isinstance(value, TaintedPayload):
         return value
-    resolved = _resolve_limits(limits)
+    resolved = _resolve_limits_or_raise(limits)
     taint_obj, _ = _coerce_verified_metadata(value["taint"], resolved)
     assert taint_obj is not None
     return TaintedPayload(payload=value["payload"], taint=taint_obj)
@@ -2097,9 +2534,13 @@ def assert_taint_transition(
 
 
 def is_untrusted_tainted(value: Any) -> bool:
-    """Return True if value carries valid or hinted untrusted_origin taint."""
+    """Return True if value carries valid or hinted untrusted_origin taint anywhere inside it,
+    or fails closed (True) on depth overflow, circular refs, or invalid nested taint.
+    """
     if isinstance(value, str):
         return _has_untrusted_envelope_marker(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
     if isinstance(value, UntrustedContentEnvelope):
         return True
     if isinstance(value, TaintedPayload):
@@ -2110,16 +2551,31 @@ def is_untrusted_tainted(value: Any) -> bool:
         ):
             return True
         scan = scan_nested_taint(value.payload)
-        return scan.found_untrusted_envelope or scan.max_trust_tier == "untrusted"
+        return (
+            scan.limit_exceeded
+            or scan.invalid_node_reason is not None
+            or scan.found_untrusted_envelope
+            or scan.max_trust_tier == "untrusted"
+        )
     if isinstance(value, TaintMetadata):
         return (
             value.untrusted_origin
             or value.trust_tier == "untrusted"
             or UNTRUSTED_ORIGIN_TAG in value.tags
         )
+    if isinstance(value, (list, tuple)):
+        scan = scan_nested_taint(value)
+        return (
+            scan.limit_exceeded
+            or scan.invalid_node_reason is not None
+            or scan.found_untrusted_envelope
+            or scan.max_trust_tier == "untrusted"
+        )
     if isinstance(value, Mapping):
         raw_taint = value.get("taint")
         if isinstance(raw_taint, TaintMetadata):
+            if any(k not in _EXPECTED_WRAPPER_KEYS for k in value.keys()):
+                return True
             if (
                 raw_taint.untrusted_origin
                 or raw_taint.trust_tier == "untrusted"
@@ -2127,14 +2583,34 @@ def is_untrusted_tainted(value: Any) -> bool:
             ):
                 return True
             scan = scan_nested_taint(value.get("payload"))
-            return scan.found_untrusted_envelope or scan.max_trust_tier == "untrusted"
+            return (
+                scan.limit_exceeded
+                or scan.invalid_node_reason is not None
+                or scan.found_untrusted_envelope
+                or scan.max_trust_tier == "untrusted"
+            )
         if isinstance(raw_taint, Mapping):
+            if any(k not in _EXPECTED_WRAPPER_KEYS for k in value.keys()):
+                return True
             if _has_untrusted_taint_hint(raw_taint):
                 return True
             scan = scan_nested_taint(value.get("payload"))
-            return scan.found_untrusted_envelope or scan.max_trust_tier == "untrusted"
-        return _has_untrusted_taint_hint(value)
-    return False
+            return (
+                scan.limit_exceeded
+                or scan.invalid_node_reason is not None
+                or scan.found_untrusted_envelope
+                or scan.max_trust_tier == "untrusted"
+            )
+        if _has_untrusted_taint_hint(value):
+            return True
+        scan = scan_nested_taint(value)
+        return (
+            scan.limit_exceeded
+            or scan.invalid_node_reason is not None
+            or scan.found_untrusted_envelope
+            or scan.max_trust_tier == "untrusted"
+        )
+    return True
 
 
 def format_taint_header(metadata: TaintMetadata | Mapping[str, Any]) -> str:
