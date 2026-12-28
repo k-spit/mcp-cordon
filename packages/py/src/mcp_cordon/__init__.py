@@ -232,6 +232,7 @@ from .untrusted import (
 from .recovery import (
     RECOVERY_HINTS,
     resolve_recovery_hint,
+    sanitize_public_rule_id,
 )
 from .taint import (
     DEFAULT_MAX_NONCE_LENGTH,
@@ -476,6 +477,7 @@ __all__ = [
     # recovery
     "RECOVERY_HINTS",
     "resolve_recovery_hint",
+    "sanitize_public_rule_id",
     # lanes
     "MCP_CORDON_LANE_DENIED_EXIT_CODE",
     "CanonicalizedLanePath",

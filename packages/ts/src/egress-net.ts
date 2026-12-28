@@ -11,7 +11,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import type * as net from 'node:net';
 import { createDownloadSizeLimiter } from './downloads.js';
-import { resolveRecoveryHint } from './recovery.js';
+import { resolveRecoveryHint, sanitizePublicRuleId } from './recovery.js';
 import {
   checkOutboundUrl,
   parseIpAddress,
@@ -668,7 +668,7 @@ export async function safeFetchWithPinnedDns(
       !resolved.validatedAddresses
     ) {
       throw new EgressBlockedError(
-        `mcp-cordon: outbound request blocked (${resolved.ruleId ?? resolved.reason ?? 'denied'})`,
+        `mcp-cordon: outbound request blocked (${sanitizePublicRuleId(resolved.ruleId ?? resolved.reason ?? 'denied')})`,
         {
           reason: resolved.reason,
           ruleId: resolved.ruleId,
@@ -682,7 +682,7 @@ export async function safeFetchWithPinnedDns(
         'mcp-cordon: unsupported protocol for HTTP fetch',
         {
           reason: 'protocol_not_allowed',
-          ruleId: `egress_protocol_not_allowed:${resolved.protocol}`,
+          ruleId: 'egress_protocol_not_allowed',
           result: resolved,
         }
       );
@@ -788,7 +788,7 @@ export async function safeFetchWithPinnedDns(
       });
       if (!hopCheck.allowed || !hopCheck.normalizedUrl) {
         throw new EgressBlockedError(
-          `mcp-cordon: redirect blocked (${hopCheck.ruleId ?? hopCheck.reason ?? 'denied'})`,
+          `mcp-cordon: redirect blocked (${sanitizePublicRuleId(hopCheck.ruleId ?? hopCheck.reason ?? 'denied')})`,
           {
             reason: hopCheck.reason,
             ruleId: hopCheck.ruleId,

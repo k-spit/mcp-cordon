@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 from .downloads import DownloadSizeLimiter
-from .recovery import resolve_recovery_hint
+from .recovery import resolve_recovery_hint, sanitize_public_rule_id
 from .egress import (
     OutboundUrlCheckResult,
     OutboundUrlPolicy,
@@ -410,7 +410,7 @@ def safe_request_with_pinned_dns(
             or not resolved.validated_ips
         ):
             raise EgressBlockedError(
-                f"mcp-cordon: outbound request blocked ({resolved.rule_id or resolved.reason or 'denied'})",
+                f"mcp-cordon: outbound request blocked ({sanitize_public_rule_id(resolved.rule_id or resolved.reason or 'denied')})",
                 reason=resolved.reason,
                 rule_id=resolved.rule_id,
                 result=resolved,
@@ -420,7 +420,7 @@ def safe_request_with_pinned_dns(
             raise EgressBlockedError(
                 "mcp-cordon: unsupported protocol for HTTP request",
                 reason="protocol_not_allowed",
-                rule_id=f"egress_protocol_not_allowed:{resolved.protocol}",
+                rule_id="egress_protocol_not_allowed",
                 result=resolved,
             )
 
@@ -515,7 +515,7 @@ def safe_request_with_pinned_dns(
             )
             if not hop_check.allowed or hop_check.normalized_url is None:
                 raise EgressBlockedError(
-                    f"mcp-cordon: redirect blocked ({hop_check.rule_id or hop_check.reason or 'denied'})",
+                    f"mcp-cordon: redirect blocked ({sanitize_public_rule_id(hop_check.rule_id or hop_check.reason or 'denied')})",
                     reason=hop_check.reason,
                     rule_id=hop_check.rule_id,
                     result=hop_check,

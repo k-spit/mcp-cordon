@@ -135,6 +135,7 @@ export interface NormalizedOutboundUrlPolicy {
   blockSensitiveTlds: boolean;
   maxRedirects: number;
   allowHttpsDowngrade: boolean;
+  allowRelativeRedirects: boolean;
   maxUrlLength: number;
 }
 
@@ -976,6 +977,13 @@ function checkIpAddressCore(
   }
 
   if (options?.allowPrivateNetworks) {
+    if (parsed.zoneId !== undefined) {
+      return {
+        allowed: false,
+        parsed,
+        ruleId: 'egress_ipv6_zone_id_not_allowed',
+      };
+    }
     return { allowed: true, parsed };
   }
 
@@ -1029,6 +1037,15 @@ function checkIpAddressCore(
       parsed,
       category: 'reserved',
       ruleId: 'egress_ssrf_reserved:non_global_ipv6',
+    };
+  }
+
+  // Reject IPv6 zone IDs on public literals as well so direct checkIpAddress matches URL/DNS flows.
+  if (parsed.zoneId !== undefined) {
+    return {
+      allowed: false,
+      parsed,
+      ruleId: 'egress_ipv6_zone_id_not_allowed',
     };
   }
 
@@ -1497,7 +1514,7 @@ function checkOutboundUrlCore(
     return {
       allowed: false,
       reason: 'protocol_not_allowed',
-      ruleId: `egress_protocol_not_allowed:${protocol}`,
+      ruleId: 'egress_protocol_not_allowed',
       protocol,
     };
   }
@@ -1689,6 +1706,15 @@ function checkOutboundUrlCore(
       };
     }
     if (!ipCheck.allowed) {
+      if (ipCheck.ruleId === 'egress_ipv6_zone_id_not_allowed') {
+        return {
+          allowed: false,
+          reason: 'invalid_host',
+          ruleId: 'egress_ipv6_zone_id_not_allowed',
+          protocol,
+          hostname: ipCheck.parsed.canonical,
+        };
+      }
       return {
         allowed: false,
         reason: 'ssrf_blocked',
@@ -2130,6 +2156,16 @@ function validateResolvedAddressesCore(
       };
     }
     if (!ipCheck.allowed) {
+      if (ipCheck.ruleId === 'egress_ipv6_zone_id_not_allowed') {
+        return {
+          allowed: false,
+          reason: 'invalid_ip',
+          ruleId: 'egress_resolved_ip_zone_id_not_allowed',
+          protocol: urlResult.protocol,
+          hostname: urlResult.hostname,
+          port: urlResult.port,
+        };
+      }
       return {
         allowed: false,
         reason: 'ssrf_blocked',
@@ -3127,9 +3163,14 @@ function sortAscii(values: Iterable<string>): string[] {
 
 function computeCanonicalPolicyHash(normalized: NormalizedOutboundUrlPolicy): string {
   // Exact lexicographically sorted JSON keys matching Python json.dumps(..., sort_keys=True, separators=(',', ':')).
+  // Default-omit allowRelativeRedirects when true to preserve backward compatibility with v1 ScopeBench/audit golden hashes,
+  // while producing a distinct cross-language identical hash whenever allowRelativeRedirects is false.
   const canonicalPayload = {
     allowHttpsDowngrade: normalized.allowHttpsDowngrade,
     allowPrivateNetworks: normalized.allowPrivateNetworks,
+    ...(normalized.allowRelativeRedirects === false
+      ? { allowRelativeRedirects: false }
+      : {}),
     allowedDomains: normalized.allowedDomains,
     allowedPorts:
       normalized.allowedPorts !== undefined ? normalized.allowedPorts : null,
@@ -3214,6 +3255,20 @@ export function compileOutboundPolicy(
       });
     } else {
       allowHttpsDowngrade = rawRecord['allowHttpsDowngrade'];
+    }
+  }
+
+  let allowRelativeRedirects = true;
+  if (rawRecord['allowRelativeRedirects'] !== undefined) {
+    if (typeof rawRecord['allowRelativeRedirects'] !== 'boolean') {
+      errors.push({
+        code: 'invalid_policy',
+        field: 'allowRelativeRedirects',
+        value: String(rawRecord['allowRelativeRedirects']),
+        message: 'allowRelativeRedirects must be a boolean.',
+      });
+    } else {
+      allowRelativeRedirects = rawRecord['allowRelativeRedirects'];
     }
   }
 
@@ -3508,6 +3563,7 @@ export function compileOutboundPolicy(
     blockSensitiveTlds,
     maxRedirects,
     allowHttpsDowngrade,
+    allowRelativeRedirects,
     maxUrlLength,
   };
 

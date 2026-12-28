@@ -214,6 +214,23 @@ export const RECOVERY_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Adjust the request to satisfy the active mcp-cordon security policy and retry.',
 });
 
+export function sanitizePublicRuleId(ruleId: string | undefined): string {
+  if (typeof ruleId !== 'string' || ruleId.length === 0) {
+    return 'policy_denied';
+  }
+  const colonIdx = ruleId.indexOf(':');
+  if (colonIdx === -1) {
+    return ruleId;
+  }
+  const base = ruleId.slice(0, colonIdx);
+  // Preserve policy-configured tool_denied:<glob> for backward-compatible tool-policy error messages,
+  // while stripping all other colon-delimited detail suffixes so user-controlled values never leak.
+  if (base === 'tool_denied') {
+    return ruleId;
+  }
+  return base;
+}
+
 /**
  * Resolves a concise, actionable, strictly zero-echo SteerGen recovery hint for any
  * mcp-cordon policy denial, guard rejection, or security violation.
@@ -231,6 +248,9 @@ export function resolveRecoveryHint(query: RecoveryHintQuery): string {
     }
 
     // Rule-prefix mappings for structured families
+    if (ruleBase === 'download_invalid_archive_limits') {
+      return RECOVERY_HINTS['invalid_size']!;
+    }
     if (ruleBase === 'download_symlink_target') {
       return RECOVERY_HINTS['download_symlink_target']!;
     }

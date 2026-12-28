@@ -23,7 +23,7 @@ import {
   type GuardOptions,
   type ViolationCategory,
 } from './policy.js';
-import { resolveRecoveryHint } from './recovery.js';
+import { resolveRecoveryHint, sanitizePublicRuleId } from './recovery.js';
 import { scanValue, type ValueSecretFinding } from './secrets.js';
 
 export interface GuardToolOptions extends GuardOptions {
@@ -48,7 +48,7 @@ export class McpCordonError extends Error {
     details?: Record<string, unknown>,
     recoveryHint?: string
   ) {
-    super(`Blocked by mcp-cordon policy (rule: ${ruleId})`);
+    super(`Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`);
     this.name = 'McpCordonError';
     this.ruleId = ruleId;
     this.category = category;
@@ -159,7 +159,7 @@ export function guardTool<TArgs extends unknown[], TResult>(
         content: [
           {
             type: 'text',
-            text: `Blocked by mcp-cordon policy (rule: ${ruleId}). Recovery hint: ${recoveryHint}`,
+            text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)}). Recovery hint: ${recoveryHint}`,
           },
         ],
       } as TResult;

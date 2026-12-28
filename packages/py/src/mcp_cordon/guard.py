@@ -56,7 +56,7 @@ from .policy import (
     resolve_effective_untrusted_options_for_tool,
     resolve_tool_contract,
 )
-from .recovery import resolve_recovery_hint
+from .recovery import resolve_recovery_hint, sanitize_public_rule_id
 from .secrets import (
     SecretScanOptions,
     ValueSecretFinding,
@@ -132,7 +132,9 @@ class McpCordonError(Exception):
         *,
         recovery_hint: str | None = None,
     ) -> None:
-        super().__init__(f"Blocked by mcp-cordon policy (rule: {rule_id})")
+        super().__init__(
+            f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})"
+        )
         self.code: int = MCP_CORDON_BLOCKED_CODE
         self.rule_id: str = rule_id
         self.category: ViolationCategory = category
@@ -1012,7 +1014,7 @@ class MessageGuardEngine:
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": f"Blocked by mcp-cordon policy (rule: {rule_id})",
+                                    "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})",
                                 }
                             ],
                         }
@@ -1088,7 +1090,7 @@ class MessageGuardEngine:
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": f"Blocked by mcp-cordon policy (rule: {rule_id})",
+                                    "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})",
                                 }
                             ],
                         }
@@ -1200,7 +1202,7 @@ class MessageGuardEngine:
                         tool_name=ctx_tool,
                     )
                     rule_id = _first_secret_rule_id(scan_res.findings)
-                    notice = f"Blocked by mcp-cordon policy (rule: {rule_id})"
+                    notice = f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})"
                     if current_msg.get("method") == "notifications/message":
                         raw_params = current_msg["params"]
                         raw_level = (
@@ -1429,7 +1431,7 @@ def guard_tool(
                 "content": [
                     {
                         "type": "text",
-                        "text": f"Blocked by mcp-cordon policy (rule: {rule_id}). Recovery hint: {hint}",
+                        "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)}). Recovery hint: {hint}",
                     }
                 ],
             }

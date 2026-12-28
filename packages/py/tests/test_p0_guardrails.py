@@ -29,6 +29,7 @@ from mcp_cordon import (
     check_outbound_url,
     check_path,
     check_tool_policy,
+    compile_outbound_policy,
     create_blocked_jsonrpc_error,
     create_message_guard,
     decode_untrusted_bytes_strict,
@@ -61,12 +62,17 @@ def _build_synthetic_zip(entries: list[dict[str, Any]]) -> bytes:
     offset = 0
 
     for entry in entries:
-        name_bytes = entry["name"].encode("utf-8")
+        lfh_name_bytes = entry["name"].encode("utf-8")
+        cd_name_bytes = entry.get("cd_name", entry["name"]).encode("utf-8")
         payload: bytes = entry.get("payload", b"")
         flags: int = entry.get("flags", 0x0800)
         method: int = entry.get("method", 8)
         comp_size: int = entry["compressed_size"] & 0xFFFFFFFF
         uncomp_size: int = entry["uncompressed_size"] & 0xFFFFFFFF
+        cd_comp_size: int = entry.get("cd_compressed_size", comp_size) & 0xFFFFFFFF
+        cd_uncomp_size: int = entry.get("cd_uncompressed_size", uncomp_size) & 0xFFFFFFFF
+        version_made_by: int = entry.get("version_made_by", 0x0314) & 0xFFFF
+        external_attr: int = entry.get("external_attr", 0) & 0xFFFFFFFF
 
         lfh = struct.pack(
             "<IHHHHHIIIHH",
@@ -79,33 +85,33 @@ def _build_synthetic_zip(entries: list[dict[str, Any]]) -> bytes:
             0,
             comp_size,
             uncomp_size,
-            len(name_bytes),
+            len(lfh_name_bytes),
             0,
         )
-        local_parts.extend([lfh, name_bytes, payload])
+        local_parts.extend([lfh, lfh_name_bytes, payload])
 
         cdh = struct.pack(
             "<IHHHHHHIIIHHHHHII",
             0x02014B50,
-            20,
+            version_made_by,
             20,
             flags,
             method,
             0,
             0,
             0,
-            comp_size,
-            uncomp_size,
-            len(name_bytes),
+            cd_comp_size,
+            cd_uncomp_size,
+            len(cd_name_bytes),
             0,
             0,
             0,
             0,
-            0,
+            external_attr,
             offset & 0xFFFFFFFF,
         )
-        cd_parts.extend([cdh, name_bytes])
-        offset += 30 + len(name_bytes) + len(payload)
+        cd_parts.extend([cdh, cd_name_bytes])
+        offset += 30 + len(lfh_name_bytes) + len(payload)
 
     cd_buf = b"".join(cd_parts)
     eocd = struct.pack(
@@ -538,7 +544,7 @@ def test_p0_steergen_recovery_hints_across_all_guards() -> None:
     rpc_err = create_blocked_jsonrpc_error(
         "egress_ssrf_loopback:127.0.0.0/8", category="egress"
     )
-    assert rpc_err["data"]["recovery_hint"] == RECOVERY_HINTS["ssrf_blocked"]
+    assert rpc_err["data"]["recoveryHint"] == RECOVERY_HINTS["ssrf_blocked"]
 
     events: list[Any] = []
     guard = create_message_guard(
@@ -559,8 +565,8 @@ def test_p0_steergen_recovery_hints_across_all_guards() -> None:
         }
     )
     assert dec.action == "block"
-    assert dec.error_response["error"]["data"]["recovery_hint"] == RECOVERY_HINTS["ssrf_blocked"]
-    assert "169.254.169.254" not in dec.error_response["error"]["data"]["recovery_hint"]
+    assert dec.error_response["error"]["data"]["recoveryHint"] == RECOVERY_HINTS["ssrf_blocked"]
+    assert "169.254.169.254" not in dec.error_response["error"]["data"]["recoveryHint"]
     assert events[0].recovery_hint == RECOVERY_HINTS["ssrf_blocked"]
 
     @guard_tool(options={"tools": {"deny": ["denied_*"]}})
@@ -622,3 +628,290 @@ def test_p0_steergen_recovery_hints_across_all_guards() -> None:
     fallback = resolve_recovery_hint(rule_id="unknown_rule_CANARY_SECRET_123")
     assert fallback == RECOVERY_HINTS["default"]
     assert "CANARY_SECRET_123" not in fallback
+
+
+def test_r1_f1_zip_symlink_detection() -> None:
+    symlink_zip = _build_synthetic_zip(
+        [
+            {
+                "name": "safe_link",
+                "method": 0,
+                "compressed_size": 11,
+                "uncompressed_size": 11,
+                "version_made_by": (3 << 8) | 20,
+                "external_attr": (0o120777 << 16),
+                "payload": b"/etc/passwd",
+            }
+        ]
+    )
+    docx_res = inspect_download(
+        {
+            "filename": "report.docx",
+            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "data": symlink_zip,
+        }
+    )
+    assert docx_res.verdict == "block"
+    assert "zip_slip" in docx_res.reasons
+    assert "download_zip_slip_symlink" in docx_res.rule_ids
+    assert docx_res.recovery_hint == RECOVERY_HINTS["zip_slip"]
+
+    zip_allow_res = inspect_download(
+        {"filename": "bundle.zip", "content_type": "application/zip", "data": symlink_zip},
+        {"archive_action": "allow"},
+    )
+    assert zip_allow_res.verdict == "block"
+    assert "download_zip_slip_symlink" in zip_allow_res.rule_ids
+
+
+def test_r1_f2_fake_empty_eocd_and_lfh_cd_desync() -> None:
+    name_bytes = b"../../../etc/cron.d/pwn"
+    lfh = struct.pack(
+        "<IHHHHHIIIHH",
+        0x04034B50,
+        20,
+        0x0800,
+        8,
+        0,
+        0,
+        0,
+        10,
+        500_000_000,
+        len(name_bytes),
+        0,
+    )
+    fake_empty_eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 0, 0, 0, 0, 0)
+    fake_eocd_zip = lfh + name_bytes + (b"\x00" * 10) + fake_empty_eocd
+
+    fake_res = inspect_download(
+        {
+            "filename": "doc.docx",
+            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "data": fake_eocd_zip,
+        }
+    )
+    assert fake_res.verdict == "block"
+    assert "zip_slip" in fake_res.reasons
+    assert "archive_bomb" in fake_res.reasons
+
+    name_desync = _build_synthetic_zip(
+        [
+            {
+                "name": "../../evil.txt",
+                "cd_name": "benign.txt",
+                "method": 0,
+                "compressed_size": 4,
+                "uncompressed_size": 4,
+                "payload": b"test",
+            }
+        ]
+    )
+    desync_res = inspect_download(
+        {
+            "filename": "doc.docx",
+            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "data": name_desync,
+        }
+    )
+    assert desync_res.verdict == "block"
+    assert "zip_slip" in desync_res.reasons
+    assert "download_zip_slip_header_mismatch" in desync_res.rule_ids
+
+    size_desync = _build_synthetic_zip(
+        [
+            {
+                "name": "doc.xml",
+                "method": 8,
+                "compressed_size": 10,
+                "uncompressed_size": 5000,
+                "cd_compressed_size": 10,
+                "cd_uncompressed_size": 10,
+                "payload": b"\x00" * 10,
+            }
+        ]
+    )
+    size_res = inspect_download(
+        {
+            "filename": "doc.docx",
+            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "data": size_desync,
+        }
+    )
+    assert size_res.verdict == "block"
+    assert "archive_bomb" in size_res.reasons
+    assert "download_archive_bomb_header_mismatch" in size_res.rule_ids
+
+
+def test_r1_f3_trailing_slash_symlinked_target_root() -> None:
+    with tempfile.TemporaryDirectory(prefix="mcp-cordon-f3-w-") as work_dir, tempfile.TemporaryDirectory(
+        prefix="mcp-cordon-f3-o-"
+    ) as outside_dir:
+        sym_root = os.path.join(work_dir, "sym-root")
+        os.symlink(outside_dir, sym_root)
+
+        for variant in (sym_root + "/", sym_root + "///", sym_root + "/."):
+            san = sanitize_download_target("ok.txt", variant)
+            assert san.allowed is False, f"Expected block for {variant}"
+            assert san.rule_id == "download_symlink_target"
+
+            wr = write_download_safe(
+                variant,
+                {"filename": "ok.txt", "content_type": "text/plain", "data": b"hello"},
+            )
+            assert wr.allowed is False
+            assert wr.written is False
+            assert wr.rule_id == "download_symlink_target"
+
+        assert not (Path(outside_dir) / "ok.txt").exists()
+
+
+def test_r1_f4_compile_outbound_policy_allow_relative_redirects() -> None:
+    compiled_false = compile_outbound_policy(
+        OutboundUrlPolicy(
+            allowed_domains=("api.example.com",), allow_relative_redirects=False
+        )
+    )
+    compiled_true = compile_outbound_policy(
+        OutboundUrlPolicy(
+            allowed_domains=("api.example.com",), allow_relative_redirects=True
+        )
+    )
+    assert compiled_false.ok is True
+    assert compiled_true.ok is True
+    assert compiled_false.normalized_policy is not None
+    assert compiled_true.normalized_policy is not None
+    assert compiled_false.normalized_policy.allow_relative_redirects is False
+    assert compiled_true.normalized_policy.allow_relative_redirects is True
+    assert compiled_false.canonical_policy_hash != compiled_true.canonical_policy_hash
+
+    rel_hop = validate_redirect_hop(
+        "https://api.example.com/a", "/b", compiled_false.normalized_policy
+    )
+    assert rel_hop.allowed is False
+    assert rel_hop.rule_id == "egress_relative_redirect_not_allowed"
+
+    bad_compile = compile_outbound_policy(
+        {"allowedDomains": ["api.example.com"], "allowRelativeRedirects": "no"}
+    )
+    assert bad_compile.ok is False
+    assert any(e.field == "allowRelativeRedirects" for e in bad_compile.errors)
+
+
+def test_r1_f5_non_finite_archive_limits_and_low_custom_ratio() -> None:
+    packed_zip = _build_synthetic_zip(
+        [
+            {
+                "name": "doc.xml",
+                "method": 8,
+                "compressed_size": 60,
+                "uncompressed_size": 60_000,
+                "payload": b"\x00" * 60,
+            }
+        ]
+    )
+    for bad_policy in (
+        {"max_archive_uncompressed_bytes": float("nan")},
+        {"max_archive_uncompressed_bytes": float("inf")},
+        {"max_archive_compression_ratio": float("nan")},
+        {"max_archive_compression_ratio": 0},
+        {"max_archive_entries": float("nan")},
+        {"max_archive_entries": -1},
+        {"max_archive_entries": True},
+    ):
+        res = inspect_download(
+            {
+                "filename": "doc.docx",
+                "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "data": packed_zip,
+            },
+            bad_policy,
+        )
+        assert res.verdict == "block"
+        assert "invalid_size" in res.reasons
+        assert "download_invalid_archive_limits" in res.rule_ids
+        assert res.recovery_hint == RECOVERY_HINTS["invalid_size"]
+
+    ratio_res = inspect_download(
+        {
+            "filename": "doc.docx",
+            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "data": packed_zip,
+        },
+        {"max_archive_compression_ratio": 10},
+    )
+    assert ratio_res.verdict == "block"
+    assert "archive_bomb" in ratio_res.reasons
+    assert "download_archive_bomb_ratio" in ratio_res.rule_ids
+
+
+def test_r1_f6_f7_and_low_zone_id() -> None:
+    scheme_canary = "canaryproto77"
+    url_res = check_outbound_url(
+        f"{scheme_canary}://api.example.com/",
+        OutboundUrlPolicy(allowed_domains=("api.example.com",)),
+    )
+    assert url_res.allowed is False
+    assert url_res.rule_id == "egress_protocol_not_allowed"
+    assert scheme_canary not in (url_res.rule_id or "")
+    assert scheme_canary not in (url_res.recovery_hint or "")
+
+    with pytest.raises(EgressBlockedError) as eg_exc:
+        safe_request_with_pinned_dns(
+            f"{scheme_canary}://api.example.com/",
+            OutboundUrlPolicy(allowed_domains=("api.example.com",)),
+        )
+    assert scheme_canary not in str(eg_exc.value)
+    assert scheme_canary not in eg_exc.value.recovery_hint
+
+    guard = create_message_guard({"egress": {"allowedDomains": ["api.example.com"]}})
+    rpc_block = guard.inspect_inbound(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {"url": f"{scheme_canary}://api.example.com/"},
+            },
+        }
+    )
+    assert rpc_block.action == "block"
+    assert scheme_canary not in rpc_block.error_response["error"]["message"]
+    assert isinstance(rpc_block.error_response["error"]["data"]["recoveryHint"], str)
+
+    dl_res = inspect_download(
+        {
+            "filename": "file.canaryext88",
+            "content_type": "application/x-canaryct88",
+            "data": b"hello",
+        },
+        {"allowed_content_types": ["text/plain"], "allowed_extensions": [".txt"]},
+    )
+    assert dl_res.verdict == "block"
+    assert "canaryct88" not in ",".join(dl_res.rule_ids)
+    assert "canaryext88" not in ",".join(dl_res.rule_ids)
+    assert "canaryct88" not in (dl_res.recovery_hint or "")
+    assert "canaryext88" not in (dl_res.recovery_hint or "")
+
+    err_with_suffix = McpCordonError(
+        "egress_protocol_not_allowed:canaryproto77:", "egress"
+    )
+    assert "canaryproto77" not in str(err_with_suffix)
+    rpc_err = create_blocked_jsonrpc_error(
+        "download_content_type_not_allowed:application/x-canaryct88",
+        category="download",
+    )
+    assert "canaryct88" not in rpc_err["message"]
+    assert "recoveryHint" in rpc_err["data"]
+
+    # LOW: direct check_ip_address rejects IPv6 zone IDs on public literals
+    pub_zone = check_ip_address("2606:4700:4700::1111%eth0")
+    assert pub_zone.allowed is False
+    assert pub_zone.rule_id == "egress_ipv6_zone_id_not_allowed"
+    assert pub_zone.recovery_hint
+
+    pub_zone_priv = check_ip_address(
+        "2606:4700:4700::1111%eth0", {"allow_private_networks": True}
+    )
+    assert pub_zone_priv.allowed is False
+    assert pub_zone_priv.rule_id == "egress_ipv6_zone_id_not_allowed"

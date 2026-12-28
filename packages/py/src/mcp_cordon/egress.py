@@ -222,6 +222,7 @@ class NormalizedOutboundUrlPolicy:
     max_redirects: int
     allow_https_downgrade: bool
     max_url_length: int
+    allow_relative_redirects: bool = True
 
 
 OutboundUrlPolicyInput = (
@@ -341,6 +342,7 @@ def _coerce_outbound_url_policy(
             block_sensitive_tlds=policy.block_sensitive_tlds,
             max_redirects=policy.max_redirects,
             allow_https_downgrade=policy.allow_https_downgrade,
+            allow_relative_redirects=policy.allow_relative_redirects,
             max_url_length=policy.max_url_length,
         )
     if not isinstance(policy, Mapping):
@@ -766,6 +768,12 @@ def _check_ip_address_core(
             )
 
     if opts.allow_private_networks:
+        if parsed.zone_id is not None:
+            return IpCheckResult(
+                allowed=False,
+                parsed=parsed,
+                rule_id="egress_ipv6_zone_id_not_allowed",
+            )
         return IpCheckResult(allowed=True, parsed=parsed)
 
     if parsed.version == 4:
@@ -808,6 +816,14 @@ def _check_ip_address_core(
             parsed=parsed,
             category="reserved",
             rule_id="egress_ssrf_reserved:non_global_ipv6",
+        )
+
+    # Reject IPv6 zone IDs on public literals as well so direct check_ip_address matches URL/DNS flows.
+    if parsed.zone_id is not None:
+        return IpCheckResult(
+            allowed=False,
+            parsed=parsed,
+            rule_id="egress_ipv6_zone_id_not_allowed",
         )
 
     return IpCheckResult(allowed=True, parsed=parsed)
@@ -1375,7 +1391,7 @@ def _check_outbound_url_core(
         return OutboundUrlCheckResult(
             allowed=False,
             reason="protocol_not_allowed",
-            rule_id=f"egress_protocol_not_allowed:{protocol}",
+            rule_id="egress_protocol_not_allowed",
             protocol=protocol,
         )
 
@@ -1537,6 +1553,14 @@ def _check_outbound_url_core(
                 protocol=protocol,
             )
         if not ip_check.allowed:
+            if ip_check.rule_id == "egress_ipv6_zone_id_not_allowed":
+                return OutboundUrlCheckResult(
+                    allowed=False,
+                    reason="invalid_host",
+                    rule_id="egress_ipv6_zone_id_not_allowed",
+                    protocol=protocol,
+                    hostname=ip_check.parsed.canonical,
+                )
             return OutboundUrlCheckResult(
                 allowed=False,
                 reason="ssrf_blocked",
@@ -1941,6 +1965,15 @@ def _validate_resolved_addresses_core(
                 port=url_res.port,
             )
         if not ip_check.allowed:
+            if ip_check.rule_id == "egress_ipv6_zone_id_not_allowed":
+                return OutboundUrlCheckResult(
+                    allowed=False,
+                    reason="invalid_ip",
+                    rule_id="egress_resolved_ip_zone_id_not_allowed",
+                    protocol=url_res.protocol,
+                    hostname=url_res.hostname,
+                    port=url_res.port,
+                )
             return OutboundUrlCheckResult(
                 allowed=False,
                 reason="ssrf_blocked",
@@ -3031,6 +3064,8 @@ def _compute_canonical_policy_hash(normalized: NormalizedOutboundUrlPolicy) -> s
         "maxRedirects": normalized.max_redirects,
         "maxUrlLength": normalized.max_url_length,
     }
+    if not normalized.allow_relative_redirects:
+        canonical_payload["allowRelativeRedirects"] = False
     canonical_json = json.dumps(
         canonical_payload,
         sort_keys=True,
@@ -3061,6 +3096,7 @@ def _extract_raw_policy_fields(
             "blockSensitiveTlds": policy.block_sensitive_tlds,
             "maxRedirects": policy.max_redirects,
             "allowHttpsDowngrade": policy.allow_https_downgrade,
+            "allowRelativeRedirects": policy.allow_relative_redirects,
             "maxUrlLength": policy.max_url_length,
         }
     if not isinstance(policy, Mapping):
@@ -3076,6 +3112,7 @@ def _extract_raw_policy_fields(
         ("block_sensitive_tlds", "blockSensitiveTlds"),
         ("max_redirects", "maxRedirects"),
         ("allow_https_downgrade", "allowHttpsDowngrade"),
+        ("allow_relative_redirects", "allowRelativeRedirects"),
         ("max_url_length", "maxUrlLength"),
     )
     out: dict[str, Any] = {}
@@ -3173,6 +3210,21 @@ def compile_outbound_policy(
             )
         else:
             allow_https_downgrade = val
+
+    allow_relative_redirects = True
+    if "allowRelativeRedirects" in raw_fields:
+        val = raw_fields["allowRelativeRedirects"]
+        if not isinstance(val, bool):
+            errors.append(
+                PolicyCompileError(
+                    code="invalid_policy",
+                    field="allowRelativeRedirects",
+                    value=str(val),
+                    message="allowRelativeRedirects must be a boolean.",
+                )
+            )
+        else:
+            allow_relative_redirects = val
 
     max_redirects = DEFAULT_MAX_REDIRECTS
     if "maxRedirects" in raw_fields:
@@ -3478,6 +3530,7 @@ def compile_outbound_policy(
         block_sensitive_tlds=block_sensitive_tlds,
         max_redirects=max_redirects,
         allow_https_downgrade=allow_https_downgrade,
+        allow_relative_redirects=allow_relative_redirects,
         max_url_length=max_url_length,
     )
     canonical_hash = _compute_canonical_policy_hash(normalized)

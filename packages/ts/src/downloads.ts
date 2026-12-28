@@ -722,10 +722,19 @@ interface ZipHeaderInspectionFinding {
   ruleId: string;
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Strictly linear-time O(N), zero-decompression ZIP header inspector.
  * Detects zip bombs (excessive uncompressed size, high compression ratio, excessive entry count,
- * ZIP64 oversized sentinels) and zip-slip entry paths without ever decompressing archive payloads.
+ * ZIP64 oversized sentinels), zip-slip entry paths, POSIX symlink entries (S_IFLNK),
+ * fake-empty EOCDs, and LFH/CD header desynchronization without ever decompressing payloads.
  */
 function inspectZipArchiveHeaders(
   bytes: Uint8Array,
@@ -785,7 +794,7 @@ function inspectZipArchiveHeaders(
       if (method !== 0 && compressed === 0n && uncompressed > 0n) {
         push('archive_bomb', 'download_archive_bomb_ratio');
       } else if (
-        uncompressed > 65536n &&
+        uncompressed > 1024n &&
         compressed > 0n &&
         uncompressed > compressed * maxRatioBig
       ) {
@@ -812,21 +821,23 @@ function inspectZipArchiveHeaders(
     }
   }
 
-  const totalUncompressedRef = { value: 0n };
+  const cdTotalUncompressedRef = { value: 0n };
+  let eocdTotalEntries = 0;
+  let cdSize = 0;
+  let cdEntryCount = 0;
 
   if (eocdPos !== -1) {
-    const totalEntries = readUint16LE(bytes, eocdPos + 10);
-    const cdSize = readUint32LE(bytes, eocdPos + 12);
+    eocdTotalEntries = readUint16LE(bytes, eocdPos + 10);
+    cdSize = readUint32LE(bytes, eocdPos + 12);
     const cdOffset = readUint32LE(bytes, eocdPos + 16);
 
-    if (totalEntries > maxEntriesSafe && totalEntries !== 0xffff) {
+    if (eocdTotalEntries > maxEntriesSafe && eocdTotalEntries !== 0xffff) {
       push('archive_bomb', 'download_archive_bomb_entry_count');
     }
 
     if (cdOffset <= bytes.byteLength && cdSize <= bytes.byteLength - cdOffset) {
       const cdEnd = cdOffset + cdSize;
       let pos = cdOffset;
-      let count = 0;
       while (pos + 46 <= cdEnd) {
         if (
           bytes[pos] !== 0x50 ||
@@ -836,11 +847,20 @@ function inspectZipArchiveHeaders(
         ) {
           break;
         }
-        count++;
-        if (count > maxEntriesSafe) {
+        cdEntryCount++;
+        if (cdEntryCount > maxEntriesSafe) {
           push('archive_bomb', 'download_archive_bomb_entry_count');
           break;
         }
+        // F1: Detect POSIX symlink entries via external_file_attributes (S_IFLNK = 0o120000).
+        const _versionMadeBy = readUint16LE(bytes, pos + 4);
+        void _versionMadeBy;
+        const externalAttr = readUint32LE(bytes, pos + 38);
+        const unixMode = (externalAttr >>> 16) & 0o170000;
+        if (unixMode === 0o120000) {
+          push('zip_slip', 'download_zip_slip_symlink');
+        }
+
         const flags = readUint16LE(bytes, pos + 8);
         const method = readUint16LE(bytes, pos + 10);
         const rawCompressed = readUint32LE(bytes, pos + 20);
@@ -848,6 +868,7 @@ function inspectZipArchiveHeaders(
         const nameLen = readUint16LE(bytes, pos + 28);
         const extraLen = readUint16LE(bytes, pos + 30);
         const commentLen = readUint16LE(bytes, pos + 32);
+        const localHeaderOffset = readUint32LE(bytes, pos + 42);
         const nextPos = pos + 46 + nameLen + extraLen + commentLen;
         if (nextPos > cdEnd || nextPos <= pos) {
           break;
@@ -865,17 +886,61 @@ function inspectZipArchiveHeaders(
           rawCompressed,
           pos + 46 + nameLen,
           extraLen,
-          totalUncompressedRef
+          cdTotalUncompressedRef
         );
+
+        // F2: Cross-verify CD entry against its referenced Local File Header (LFH).
+        if (localHeaderOffset !== 0xffffffff) {
+          if (
+            localHeaderOffset + 30 > bytes.byteLength ||
+            bytes[localHeaderOffset] !== 0x50 ||
+            bytes[localHeaderOffset + 1] !== 0x4b ||
+            bytes[localHeaderOffset + 2] !== 0x03 ||
+            bytes[localHeaderOffset + 3] !== 0x04
+          ) {
+            push('zip_slip', 'download_zip_slip_header_mismatch');
+          } else {
+            const lfhFlags = readUint16LE(bytes, localHeaderOffset + 6);
+            const lfhRawCompressed = readUint32LE(bytes, localHeaderOffset + 18);
+            const lfhRawUncompressed = readUint32LE(bytes, localHeaderOffset + 22);
+            const lfhNameLen = readUint16LE(bytes, localHeaderOffset + 26);
+            if (localHeaderOffset + 30 + lfhNameLen > bytes.byteLength) {
+              push('zip_slip', 'download_zip_slip_header_mismatch');
+            } else {
+              const lfhNameBytes = bytes.subarray(
+                localHeaderOffset + 30,
+                localHeaderOffset + 30 + lfhNameLen
+              );
+              if (!bytesEqual(lfhNameBytes, nameBytes)) {
+                push('zip_slip', 'download_zip_slip_header_mismatch');
+              }
+            }
+            const lfhUsesDd = (lfhFlags & 0x08) !== 0;
+            const sizesComparable =
+              lfhRawCompressed !== 0xffffffff &&
+              lfhRawUncompressed !== 0xffffffff &&
+              rawCompressed !== 0xffffffff &&
+              rawUncompressed !== 0xffffffff;
+            if (
+              sizesComparable &&
+              (!lfhUsesDd || lfhRawCompressed !== 0 || lfhRawUncompressed !== 0) &&
+              (lfhRawCompressed !== rawCompressed ||
+                lfhRawUncompressed !== rawUncompressed)
+            ) {
+              push('archive_bomb', 'download_archive_bomb_header_mismatch');
+            }
+          }
+        }
+
         pos = nextPos;
       }
-      return findings;
     }
   }
 
-  // 2. Fallback: strictly linear walk over Local File Headers (PK\x03\x04) when no EOCD is present.
+  // 2. Always perform linear O(N) Local File Header (PK\x03\x04) walk with an independent size counter.
+  const lfhTotalUncompressedRef = { value: 0n };
   let offset = 0;
-  let count = 0;
+  let lfhCount = 0;
   while (offset + 30 <= bytes.byteLength) {
     if (
       bytes[offset] !== 0x50 ||
@@ -885,8 +950,8 @@ function inspectZipArchiveHeaders(
     ) {
       break;
     }
-    count++;
-    if (count > maxEntriesSafe) {
+    lfhCount++;
+    if (lfhCount > maxEntriesSafe) {
       push('archive_bomb', 'download_archive_bomb_entry_count');
       break;
     }
@@ -906,7 +971,7 @@ function inspectZipArchiveHeaders(
         rawCompressed,
         offset + 30 + nameLen,
         Math.max(0, Math.min(extraLen, bytes.byteLength - (offset + 30 + nameLen))),
-        totalUncompressedRef
+        lfhTotalUncompressedRef
       );
       break;
     }
@@ -923,11 +988,11 @@ function inspectZipArchiveHeaders(
       rawCompressed,
       offset + 30 + nameLen,
       extraLen,
-      totalUncompressedRef
+      lfhTotalUncompressedRef
     );
 
     if ((flags & 0x08) !== 0 || rawCompressed === 0xffffffff) {
-      // Data descriptor / unknown compressed extent without EOCD: stop linear walk safely.
+      // Data descriptor / unknown compressed extent: stop linear LFH walk safely.
       break;
     }
     const nextOffset = dataStart + rawCompressed;
@@ -935,6 +1000,17 @@ function inspectZipArchiveHeaders(
       break;
     }
     offset = nextOffset;
+  }
+
+  // F2: Reject fake-empty EOCD or hidden LFH entries omitted from the Central Directory.
+  if (eocdPos !== -1 && lfhCount > 0) {
+    if (
+      cdEntryCount === 0 ||
+      cdSize === 0 ||
+      (eocdTotalEntries !== 0xffff && lfhCount > cdEntryCount)
+    ) {
+      push('archive_bomb', 'download_archive_bomb_header_mismatch');
+    }
   }
 
   return findings;
@@ -1848,18 +1924,37 @@ export function inspectDownload(
     );
   }
 
-  // 5b. Zero-decompression O(N) ZIP archive bomb & zip-slip header inspection
-  if (detectedType === 'zip' && input.bytes !== undefined && input.bytes.byteLength >= 30) {
-    const maxUncompressed =
-      policy.maxArchiveUncompressedBytes ?? DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES;
-    const maxRatio =
-      policy.maxArchiveCompressionRatio ?? DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO;
-    const maxEntries = policy.maxArchiveEntries ?? DEFAULT_MAX_ARCHIVE_ENTRIES;
+  // 5b. Validate archive inspection limits (F5: fail closed on NaN/Infinity/negative/invalid)
+  // and run zero-decompression O(N) ZIP archive bomb, symlink & zip-slip header inspection.
+  const rawMaxUncompressed =
+    policy.maxArchiveUncompressedBytes ?? DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES;
+  const rawMaxRatio =
+    policy.maxArchiveCompressionRatio ?? DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO;
+  const rawMaxEntries =
+    policy.maxArchiveEntries ?? DEFAULT_MAX_ARCHIVE_ENTRIES;
+  const archiveLimitsValid =
+    typeof rawMaxUncompressed === 'number' &&
+    Number.isFinite(rawMaxUncompressed) &&
+    rawMaxUncompressed >= 0 &&
+    typeof rawMaxRatio === 'number' &&
+    Number.isFinite(rawMaxRatio) &&
+    rawMaxRatio >= 1 &&
+    typeof rawMaxEntries === 'number' &&
+    Number.isFinite(rawMaxEntries) &&
+    rawMaxEntries >= 0;
+
+  if (!archiveLimitsValid) {
+    addFinding('invalid_size', 'download_invalid_archive_limits', 'block');
+  } else if (
+    detectedType === 'zip' &&
+    input.bytes !== undefined &&
+    input.bytes.byteLength >= 30
+  ) {
     const zipFindings = inspectZipArchiveHeaders(
       input.bytes,
-      maxUncompressed,
-      maxRatio,
-      maxEntries
+      rawMaxUncompressed,
+      rawMaxRatio,
+      rawMaxEntries
     );
     for (const zf of zipFindings) {
       addFinding(zf.reason, zf.ruleId, 'block');
@@ -1881,12 +1976,9 @@ export function inspectDownload(
 
   if (isArchiveDetected && !canSuppressArchiveForZipDocument) {
     if (archiveAction !== 'allow') {
-      const archiveExtMatch = candidateExtensions.find((e) =>
-        ARCHIVE_EXTENSIONS.has(e)
-      );
       addFinding(
         'archive_content',
-        `download_archive:${detectedType ?? archiveExtMatch ?? extension ?? normalizedContentType ?? 'archive'}`,
+        detectedType ? `download_archive:${detectedType}` : 'download_archive',
         archiveAction
       );
     }
@@ -1898,7 +1990,7 @@ export function inspectDownload(
     }
   }
 
-  // 7. Optional explicit allowlists for Content-Type and extensions
+  // 7. Optional explicit allowlists for Content-Type and extensions (F6: strictly zero-echo static ruleIds)
   if (policy.allowedContentTypes && policy.allowedContentTypes.length > 0) {
     const allowedMimes = new Set(
       policy.allowedContentTypes.map((m) => normalizeContentType(m)).filter(Boolean)
@@ -1906,7 +1998,7 @@ export function inspectDownload(
     if (!normalizedContentType || !allowedMimes.has(normalizedContentType)) {
       addFinding(
         'content_type_not_allowed',
-        `download_content_type_not_allowed:${normalizedContentType ?? 'missing'}`,
+        'download_content_type_not_allowed',
         'block'
       );
     }
@@ -1922,7 +2014,7 @@ export function inspectDownload(
     if (hasExtensionlessFilenameCandidate || candidateExtensions.length === 0) {
       addFinding(
         'extension_not_allowed',
-        'download_extension_not_allowed:missing',
+        'download_extension_not_allowed',
         'block'
       );
     }
@@ -1930,7 +2022,7 @@ export function inspectDownload(
       if (!allowedExts.has(candExt)) {
         addFinding(
           'extension_not_allowed',
-          `download_extension_not_allowed:${candExt}`,
+          'download_extension_not_allowed',
           'block'
         );
       }
@@ -2006,9 +2098,36 @@ export function sanitizeDownloadTarget(
     return denySanitizedTarget('invalid_filename', fnSummary.invalidRuleIds[0]!);
   }
 
+  // F3: Strip trailing slashes and `/.` segments (preserving `/` and Windows drive roots like `C:\`)
+  // before calling lstat so `symlink_root/` cannot dereference and bypass symlink confinement on POSIX.
+  let lstatRoot = targetRoot;
+  while (true) {
+    if (/^[/\\]+$/.test(lstatRoot)) {
+      lstatRoot = lstatRoot[0]!;
+      break;
+    }
+    if (/^[a-zA-Z]:[/\\]+$/.test(lstatRoot)) {
+      lstatRoot = lstatRoot.slice(0, 3);
+      break;
+    }
+    const strippedSlash = lstatRoot.replace(/[/\\]+$/, '');
+    if (strippedSlash !== lstatRoot) {
+      lstatRoot = strippedSlash;
+      continue;
+    }
+    if (
+      (lstatRoot.endsWith('/.') || lstatRoot.endsWith('\\.')) &&
+      lstatRoot.length > 2
+    ) {
+      lstatRoot = lstatRoot.slice(0, -2);
+      continue;
+    }
+    break;
+  }
+
   // Reject a symlinked targetRoot leaf directly.
   try {
-    const rootStat = lstatSync(targetRoot);
+    const rootStat = lstatSync(lstatRoot);
     if (rootStat.isSymbolicLink()) {
       return denySanitizedTarget('outside_allow_roots', 'download_symlink_target');
     }

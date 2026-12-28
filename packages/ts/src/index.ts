@@ -205,6 +205,7 @@ export {
 export {
   RECOVERY_HINTS,
   resolveRecoveryHint,
+  sanitizePublicRuleId,
   type RecoveryHintQuery,
 } from './recovery.js';
 

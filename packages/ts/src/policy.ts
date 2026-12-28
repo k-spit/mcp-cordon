@@ -1,7 +1,7 @@
 import type { OutboundUrlPolicy } from './egress.js';
 import type { LaneIsolationPolicyOptions } from './lanes.js';
 import type { PathPolicyOptions } from './paths.js';
-import { resolveRecoveryHint } from './recovery.js';
+import { resolveRecoveryHint, sanitizePublicRuleId } from './recovery.js';
 import {
   redactText,
   scanText,
@@ -305,7 +305,7 @@ export function createBlockedJsonRpcError(
   }
   return {
     code: MCP_CORDON_BLOCKED_CODE,
-    message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+    message: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`,
     data: enrichedData,
   };
 }

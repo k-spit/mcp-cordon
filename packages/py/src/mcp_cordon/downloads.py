@@ -379,7 +379,12 @@ def _inspect_zip_archive_headers(
     max_compression_ratio: int | float,
     max_entries: int | float,
 ) -> list[tuple[Literal["archive_bomb", "zip_slip"], str]]:
-    """Strictly linear-time O(N), zero-decompression ZIP header inspector."""
+    """Strictly linear-time O(N), zero-decompression ZIP header inspector.
+
+    Detects zip bombs (uncompressed size, ratio, entry count, ZIP64 sentinels),
+    zip-slip paths, POSIX symlink entries (S_IFLNK), fake-empty EOCDs, and
+    LFH/CD header desynchronization without ever decompressing archive payloads.
+    """
     raw = bytes(data)
     findings: list[tuple[Literal["archive_bomb", "zip_slip"], str]] = []
     seen_rules: set[str] = set()
@@ -395,7 +400,6 @@ def _inspect_zip_archive_headers(
     max_uncomp = max(0, int(max_uncompressed_bytes))
     max_ratio = max(1, int(max_compression_ratio))
     max_entries_safe = max(0, int(max_entries))
-    total_uncompressed = 0
 
     def check_sizes(
         method: int,
@@ -404,8 +408,8 @@ def _inspect_zip_archive_headers(
         raw_compressed: int,
         extra_offset: int,
         extra_len: int,
+        total_ref: list[int],
     ) -> None:
-        nonlocal total_uncompressed
         uncompressed = raw_uncompressed
         compressed = raw_compressed
         if raw_uncompressed == 0xFFFFFFFF or raw_compressed == 0xFFFFFFFF:
@@ -418,8 +422,8 @@ def _inspect_zip_archive_headers(
             uncompressed = z_uncomp
             compressed = z_comp
 
-        total_uncompressed += uncompressed
-        if uncompressed > max_uncomp or total_uncompressed > max_uncomp:
+        total_ref[0] += uncompressed
+        if uncompressed > max_uncomp or total_ref[0] > max_uncomp:
             push("archive_bomb", "download_archive_bomb_uncompressed_size")
 
         uses_data_descriptor = (flags & 0x08) != 0
@@ -427,7 +431,7 @@ def _inspect_zip_archive_headers(
             if method != 0 and compressed == 0 and uncompressed > 0:
                 push("archive_bomb", "download_archive_bomb_ratio")
             elif (
-                uncompressed > 65536
+                uncompressed > 1024
                 and compressed > 0
                 and uncompressed > compressed * max_ratio
             ):
@@ -443,25 +447,37 @@ def _inspect_zip_archive_headers(
                 eocd_pos = i
                 break
 
+    cd_total_ref = [0]
+    eocd_total_entries = 0
+    cd_size = 0
+    cd_entry_count = 0
+
     if eocd_pos != -1:
-        total_entries = int.from_bytes(raw[eocd_pos + 10 : eocd_pos + 12], "little")
+        eocd_total_entries = int.from_bytes(raw[eocd_pos + 10 : eocd_pos + 12], "little")
         cd_size = int.from_bytes(raw[eocd_pos + 12 : eocd_pos + 16], "little")
         cd_offset = int.from_bytes(raw[eocd_pos + 16 : eocd_pos + 20], "little")
 
-        if total_entries > max_entries_safe and total_entries != 0xFFFF:
+        if eocd_total_entries > max_entries_safe and eocd_total_entries != 0xFFFF:
             push("archive_bomb", "download_archive_bomb_entry_count")
 
         if cd_offset <= len(raw) and cd_size <= len(raw) - cd_offset:
             cd_end = cd_offset + cd_size
             pos = cd_offset
-            count = 0
             while pos + 46 <= cd_end:
                 if raw[pos : pos + 4] != b"PK\x01\x02":
                     break
-                count += 1
-                if count > max_entries_safe:
+                cd_entry_count += 1
+                if cd_entry_count > max_entries_safe:
                     push("archive_bomb", "download_archive_bomb_entry_count")
                     break
+
+                # F1: Detect POSIX symlink entries via external_file_attributes (S_IFLNK = 0o120000).
+                _version_made_by = int.from_bytes(raw[pos + 4 : pos + 6], "little")
+                external_attr = int.from_bytes(raw[pos + 38 : pos + 42], "little")
+                unix_mode = (external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    push("zip_slip", "download_zip_slip_symlink")
+
                 flags = int.from_bytes(raw[pos + 8 : pos + 10], "little")
                 method = int.from_bytes(raw[pos + 10 : pos + 12], "little")
                 raw_compressed = int.from_bytes(raw[pos + 20 : pos + 24], "little")
@@ -469,6 +485,7 @@ def _inspect_zip_archive_headers(
                 name_len = int.from_bytes(raw[pos + 28 : pos + 30], "little")
                 extra_len = int.from_bytes(raw[pos + 30 : pos + 32], "little")
                 comment_len = int.from_bytes(raw[pos + 32 : pos + 34], "little")
+                local_header_offset = int.from_bytes(raw[pos + 42 : pos + 46], "little")
                 next_pos = pos + 46 + name_len + extra_len + comment_len
                 if next_pos > cd_end or next_pos <= pos:
                     break
@@ -484,18 +501,65 @@ def _inspect_zip_archive_headers(
                     raw_compressed,
                     pos + 46 + name_len,
                     extra_len,
+                    cd_total_ref,
                 )
-                pos = next_pos
-            return findings
 
-    # 2. Fallback: linear walk over Local File Headers (PK\x03\x04).
+                # F2: Cross-verify CD entry against its referenced Local File Header (LFH).
+                if local_header_offset != 0xFFFFFFFF:
+                    if (
+                        local_header_offset + 30 > len(raw)
+                        or raw[local_header_offset : local_header_offset + 4] != b"PK\x03\x04"
+                    ):
+                        push("zip_slip", "download_zip_slip_header_mismatch")
+                    else:
+                        lfh_flags = int.from_bytes(
+                            raw[local_header_offset + 6 : local_header_offset + 8], "little"
+                        )
+                        lfh_raw_comp = int.from_bytes(
+                            raw[local_header_offset + 18 : local_header_offset + 22], "little"
+                        )
+                        lfh_raw_uncomp = int.from_bytes(
+                            raw[local_header_offset + 22 : local_header_offset + 26], "little"
+                        )
+                        lfh_name_len = int.from_bytes(
+                            raw[local_header_offset + 26 : local_header_offset + 28], "little"
+                        )
+                        if local_header_offset + 30 + lfh_name_len > len(raw):
+                            push("zip_slip", "download_zip_slip_header_mismatch")
+                        else:
+                            lfh_name_bytes = raw[
+                                local_header_offset + 30 : local_header_offset + 30 + lfh_name_len
+                            ]
+                            if lfh_name_bytes != name_bytes:
+                                push("zip_slip", "download_zip_slip_header_mismatch")
+                        lfh_uses_dd = (lfh_flags & 0x08) != 0
+                        sizes_comparable = (
+                            lfh_raw_comp != 0xFFFFFFFF
+                            and lfh_raw_uncomp != 0xFFFFFFFF
+                            and raw_compressed != 0xFFFFFFFF
+                            and raw_uncompressed != 0xFFFFFFFF
+                        )
+                        if (
+                            sizes_comparable
+                            and (not lfh_uses_dd or lfh_raw_comp != 0 or lfh_raw_uncomp != 0)
+                            and (
+                                lfh_raw_comp != raw_compressed
+                                or lfh_raw_uncomp != raw_uncompressed
+                            )
+                        ):
+                            push("archive_bomb", "download_archive_bomb_header_mismatch")
+
+                pos = next_pos
+
+    # 2. Always perform linear O(N) Local File Header (PK\x03\x04) walk with an independent counter.
+    lfh_total_ref = [0]
     offset = 0
-    count = 0
+    lfh_count = 0
     while offset + 30 <= len(raw):
         if raw[offset : offset + 4] != b"PK\x03\x04":
             break
-        count += 1
-        if count > max_entries_safe:
+        lfh_count += 1
+        if lfh_count > max_entries_safe:
             push("archive_bomb", "download_archive_bomb_entry_count")
             break
         flags = int.from_bytes(raw[offset + 6 : offset + 8], "little")
@@ -513,6 +577,7 @@ def _inspect_zip_archive_headers(
                 raw_compressed,
                 offset + 30 + name_len,
                 max(0, min(extra_len, len(raw) - (offset + 30 + name_len))),
+                lfh_total_ref,
             )
             break
 
@@ -527,6 +592,7 @@ def _inspect_zip_archive_headers(
             raw_compressed,
             offset + 30 + name_len,
             extra_len,
+            lfh_total_ref,
         )
 
         if (flags & 0x08) != 0 or raw_compressed == 0xFFFFFFFF:
@@ -535,6 +601,15 @@ def _inspect_zip_archive_headers(
         if next_offset <= offset or next_offset > len(raw):
             break
         offset = next_offset
+
+    # F2: Reject fake-empty EOCD or hidden LFH entries omitted from the Central Directory.
+    if eocd_pos != -1 and lfh_count > 0:
+        if (
+            cd_entry_count == 0
+            or cd_size == 0
+            or (eocd_total_entries != 0xFFFF and lfh_count > cd_entry_count)
+        ):
+            push("archive_bomb", "download_archive_bomb_header_mismatch")
 
     return findings
 
@@ -1577,8 +1652,25 @@ def inspect_download(
             "block",
         )
 
-    # 5b. Zero-decompression O(N) ZIP archive bomb & zip-slip header inspection
-    if detected == "zip" and inp.data is not None and len(inp.data) >= 30:
+    # 5b. Validate archive inspection limits (F5: fail closed on NaN/Infinity/bool/invalid)
+    # and run zero-decompression O(N) ZIP archive bomb, symlink & zip-slip header inspection.
+    archive_limits_valid = (
+        not isinstance(pol.max_archive_uncompressed_bytes, bool)
+        and isinstance(pol.max_archive_uncompressed_bytes, (int, float))
+        and math.isfinite(pol.max_archive_uncompressed_bytes)
+        and pol.max_archive_uncompressed_bytes >= 0
+        and not isinstance(pol.max_archive_compression_ratio, bool)
+        and isinstance(pol.max_archive_compression_ratio, (int, float))
+        and math.isfinite(pol.max_archive_compression_ratio)
+        and pol.max_archive_compression_ratio >= 1
+        and not isinstance(pol.max_archive_entries, bool)
+        and isinstance(pol.max_archive_entries, (int, float))
+        and math.isfinite(pol.max_archive_entries)
+        and pol.max_archive_entries >= 0
+    )
+    if not archive_limits_valid:
+        add_finding("invalid_size", "download_invalid_archive_limits", "block")
+    elif detected == "zip" and inp.data is not None and len(inp.data) >= 30:
         for z_reason, z_rule_id in _inspect_zip_archive_headers(
             inp.data,
             pol.max_archive_uncompressed_bytes,
@@ -1601,12 +1693,9 @@ def inspect_download(
     )
     if is_archive and not can_suppress_archive:
         if pol.archive_action != "allow":
-            archive_ext_match = next(
-                (e for e in candidate_extensions if e in _ARCHIVE_EXTENSIONS), None
-            )
             add_finding(
                 "archive_content",
-                f"download_archive:{detected or archive_ext_match or extension or norm_ct or 'archive'}",
+                f"download_archive:{detected}" if detected else "download_archive",
                 pol.archive_action,
             )
 
@@ -1627,7 +1716,7 @@ def inspect_download(
         if not norm_ct or norm_ct not in allowed_mimes:
             add_finding(
                 "content_type_not_allowed",
-                f"download_content_type_not_allowed:{norm_ct or 'missing'}",
+                "download_content_type_not_allowed",
                 "block",
             )
 
@@ -1640,14 +1729,14 @@ def inspect_download(
         if has_extensionless_filename_candidate or not candidate_extensions:
             add_finding(
                 "extension_not_allowed",
-                "download_extension_not_allowed:missing",
+                "download_extension_not_allowed",
                 "block",
             )
         for cand_ext in candidate_extensions:
             if cand_ext not in allowed_exts:
                 add_finding(
                     "extension_not_allowed",
-                    f"download_extension_not_allowed:{cand_ext}",
+                    "download_extension_not_allowed",
                     "block",
                 )
 
@@ -1721,8 +1810,32 @@ def sanitize_download_target(
     if fn_rules:
         return _deny_sanitized_target("invalid_filename", fn_rules[0])
 
+    # F3: Strip trailing slashes and `/.` segments (preserving `/` and Windows drive roots like `C:\`)
+    # before calling os.lstat so `symlink_root/` cannot dereference and bypass symlink confinement.
+    lstat_root = root_str
+    while True:
+        if lstat_root and all(ch in "/\\" for ch in lstat_root):
+            lstat_root = lstat_root[0]
+            break
+        if (
+            len(lstat_root) >= 3
+            and lstat_root[0].isalpha()
+            and lstat_root[1] == ":"
+            and all(ch in "/\\" for ch in lstat_root[2:])
+        ):
+            lstat_root = lstat_root[:3]
+            break
+        stripped = lstat_root.rstrip("/\\")
+        if stripped != lstat_root:
+            lstat_root = stripped
+            continue
+        if (lstat_root.endswith("/.") or lstat_root.endswith("\\.")) and len(lstat_root) > 2:
+            lstat_root = lstat_root[:-2]
+            continue
+        break
+
     try:
-        root_st = os.lstat(root_str)
+        root_st = os.lstat(lstat_root)
         if stat.S_ISLNK(root_st.st_mode):
             return _deny_sanitized_target(
                 "outside_allow_roots", "download_symlink_target"

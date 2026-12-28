@@ -18,6 +18,7 @@ import {
   checkOutboundUrl,
   checkPath,
   checkToolPolicy,
+  compileOutboundPolicy,
   createBlockedJsonRpcError,
   createDownloadSizeLimiter,
   createMessageGuard,
@@ -54,10 +55,15 @@ import {
 
 function buildSyntheticZip(entries: Array<{
   name: string;
+  cdName?: string;
   method?: number;
   compressedSize: number;
   uncompressedSize: number;
+  cdCompressedSize?: number;
+  cdUncompressedSize?: number;
   flags?: number;
+  versionMadeBy?: number;
+  externalAttr?: number;
   payload?: Uint8Array;
 }>): Uint8Array {
   const localParts: Buffer[] = [];
@@ -65,7 +71,8 @@ function buildSyntheticZip(entries: Array<{
   let offset = 0;
 
   for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const lfhNameBuf = Buffer.from(entry.name, 'utf8');
+    const cdNameBuf = Buffer.from(entry.cdName ?? entry.name, 'utf8');
     const payload = entry.payload ?? Buffer.alloc(0);
     const flags = entry.flags ?? 0x0800;
     const method = entry.method ?? 8;
@@ -77,26 +84,27 @@ function buildSyntheticZip(entries: Array<{
     lfh.writeUInt16LE(method, 8);
     lfh.writeUInt32LE(entry.compressedSize >>> 0, 18);
     lfh.writeUInt32LE(entry.uncompressedSize >>> 0, 22);
-    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(lfhNameBuf.length, 26);
     lfh.writeUInt16LE(0, 28);
 
-    localParts.push(lfh, nameBuf, Buffer.from(payload));
+    localParts.push(lfh, lfhNameBuf, Buffer.from(payload));
 
     const cdh = Buffer.alloc(46);
     cdh.writeUInt32LE(0x02014b50, 0);
-    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(entry.versionMadeBy ?? 0x0314, 4);
     cdh.writeUInt16LE(20, 6);
     cdh.writeUInt16LE(flags, 8);
     cdh.writeUInt16LE(method, 10);
-    cdh.writeUInt32LE(entry.compressedSize >>> 0, 20);
-    cdh.writeUInt32LE(entry.uncompressedSize >>> 0, 24);
-    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt32LE((entry.cdCompressedSize ?? entry.compressedSize) >>> 0, 20);
+    cdh.writeUInt32LE((entry.cdUncompressedSize ?? entry.uncompressedSize) >>> 0, 24);
+    cdh.writeUInt16LE(cdNameBuf.length, 28);
     cdh.writeUInt16LE(0, 30);
     cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt32LE((entry.externalAttr ?? 0) >>> 0, 38);
     cdh.writeUInt32LE(offset >>> 0, 42);
 
-    cdParts.push(cdh, nameBuf);
-    offset += 30 + nameBuf.length + payload.length;
+    cdParts.push(cdh, cdNameBuf);
+    offset += 30 + lfhNameBuf.length + payload.length;
   }
 
   const cdBuf = Buffer.concat(cdParts);
@@ -742,6 +750,299 @@ describe('P0 Security Hardening: SSRF, Download Inspection, Prompt Injection & S
       });
       expect(fallback).toBe(RECOVERY_HINTS['default']);
       expect(fallback).not.toContain('CANARY_SECRET_123');
+    });
+  });
+
+  describe('5. R1 Blind Audit Remediation Regression Suite (F1-F7 & Zone IDs)', () => {
+    it('F1: rejects POSIX symlink entries (S_IFLNK) inside ZIP and DOCX containers', () => {
+      const symlinkZip = buildSyntheticZip([
+        {
+          name: 'safe_link',
+          method: 0,
+          compressedSize: 11,
+          uncompressedSize: 11,
+          versionMadeBy: (3 << 8) | 20,
+          externalAttr: (0o120777 << 16) >>> 0,
+          payload: Buffer.from('/etc/passwd', 'ascii'),
+        },
+      ]);
+
+      const docxRes = inspectDownload({
+        filename: 'report.docx',
+        contentType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: symlinkZip,
+      });
+      expect(docxRes.verdict).toBe('block');
+      expect(docxRes.reasons).toContain('zip_slip');
+      expect(docxRes.ruleIds).toContain('download_zip_slip_symlink');
+      expect(docxRes.recoveryHint).toBe(RECOVERY_HINTS['zip_slip']);
+
+      const zipAllowRes = inspectDownload(
+        { filename: 'bundle.zip', contentType: 'application/zip', bytes: symlinkZip },
+        { archiveAction: 'allow' }
+      );
+      expect(zipAllowRes.verdict).toBe('block');
+      expect(zipAllowRes.ruleIds).toContain('download_zip_slip_symlink');
+    });
+
+    it('F2: rejects fake-empty EOCD and LFH/CD name or size desynchronization in ZIP/DOCX', () => {
+      // 1. Fake empty EOCD appended after malicious LFH
+      const nameBuf = Buffer.from('../../../etc/cron.d/pwn', 'utf8');
+      const lfh = Buffer.alloc(30);
+      lfh.writeUInt32LE(0x04034b50, 0);
+      lfh.writeUInt16LE(20, 4);
+      lfh.writeUInt16LE(0x0800, 6);
+      lfh.writeUInt16LE(8, 8);
+      lfh.writeUInt32LE(10, 18);
+      lfh.writeUInt32LE(500_000_000, 22);
+      lfh.writeUInt16LE(nameBuf.length, 26);
+      const fakeEmptyEocd = Buffer.alloc(22);
+      fakeEmptyEocd.writeUInt32LE(0x06054b50, 0);
+      const fakeEocdZip = Buffer.concat([lfh, nameBuf, Buffer.alloc(10), fakeEmptyEocd]);
+
+      const fakeRes = inspectDownload({
+        filename: 'doc.docx',
+        contentType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: fakeEocdZip,
+      });
+      expect(fakeRes.verdict).toBe('block');
+      expect(fakeRes.reasons).toContain('zip_slip');
+      expect(fakeRes.reasons).toContain('archive_bomb');
+
+      // 2. LFH/CD filename mismatch (evil in LFH, benign in CD)
+      const nameDesyncZip = buildSyntheticZip([
+        {
+          name: '../../evil.txt',
+          cdName: 'benign.txt',
+          method: 0,
+          compressedSize: 4,
+          uncompressedSize: 4,
+          payload: Buffer.from('test'),
+        },
+      ]);
+      const desyncRes = inspectDownload({
+        filename: 'doc.docx',
+        contentType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: nameDesyncZip,
+      });
+      expect(desyncRes.verdict).toBe('block');
+      expect(desyncRes.reasons).toContain('zip_slip');
+      expect(desyncRes.ruleIds).toContain('download_zip_slip_header_mismatch');
+
+      // 3. LFH/CD size mismatch
+      const sizeDesyncZip = buildSyntheticZip([
+        {
+          name: 'doc.xml',
+          method: 8,
+          compressedSize: 10,
+          uncompressedSize: 5000,
+          cdCompressedSize: 10,
+          cdUncompressedSize: 10,
+          payload: Buffer.alloc(10),
+        },
+      ]);
+      const sizeDesyncRes = inspectDownload({
+        filename: 'doc.docx',
+        contentType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: sizeDesyncZip,
+      });
+      expect(sizeDesyncRes.verdict).toBe('block');
+      expect(sizeDesyncRes.reasons).toContain('archive_bomb');
+      expect(sizeDesyncRes.ruleIds).toContain('download_archive_bomb_header_mismatch');
+    });
+
+    it('F3: rejects trailing slash and /. tricks on symlinked targetRoot in sanitizeDownloadTarget & writeDownloadSafe', () => {
+      const workDir = mkdtempSync(join(tmpdir(), 'mcp-cordon-f3-work-'));
+      const outsideDir = mkdtempSync(join(tmpdir(), 'mcp-cordon-f3-out-'));
+      try {
+        const symRoot = join(workDir, 'sym-root');
+        symlinkSync(outsideDir, symRoot);
+
+        for (const variant of [`${symRoot}/`, `${symRoot}///`, `${symRoot}/.`]) {
+          const san = sanitizeDownloadTarget('ok.txt', variant);
+          expect(san.allowed, `Expected block for ${variant}`).toBe(false);
+          expect(san.ruleId).toBe('download_symlink_target');
+
+          const wr = writeDownloadSafe(variant, {
+            filename: 'ok.txt',
+            contentType: 'text/plain',
+            bytes: Buffer.from('hello', 'utf8'),
+          });
+          expect(wr.allowed, `Expected write block for ${variant}`).toBe(false);
+          expect(wr.written).toBe(false);
+          expect(wr.ruleId).toBe('download_symlink_target');
+        }
+        expect(existsSync(join(outsideDir, 'ok.txt'))).toBe(false);
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
+    it('F4: compileOutboundPolicy preserves allowRelativeRedirects and yields distinct canonicalPolicyHash', () => {
+      const compiledFalse = compileOutboundPolicy({
+        allowedDomains: ['api.example.com'],
+        allowRelativeRedirects: false,
+      });
+      const compiledTrue = compileOutboundPolicy({
+        allowedDomains: ['api.example.com'],
+        allowRelativeRedirects: true,
+      });
+      expect(compiledFalse.ok).toBe(true);
+      expect(compiledTrue.ok).toBe(true);
+      expect(compiledFalse.normalizedPolicy?.allowRelativeRedirects).toBe(false);
+      expect(compiledTrue.normalizedPolicy?.allowRelativeRedirects).toBe(true);
+      expect(compiledFalse.canonicalPolicyHash).not.toBe(
+        compiledTrue.canonicalPolicyHash
+      );
+
+      // Compiled normalizedPolicy enforces allowRelativeRedirects: false
+      const relHop = validateRedirectHop(
+        'https://api.example.com/a',
+        '/b',
+        compiledFalse.normalizedPolicy
+      );
+      expect(relHop.allowed).toBe(false);
+      expect(relHop.ruleId).toBe('egress_relative_redirect_not_allowed');
+
+      // Invalid non-boolean allowRelativeRedirects fails closed at compile time
+      const badCompile = compileOutboundPolicy({
+        allowedDomains: ['api.example.com'],
+        allowRelativeRedirects: 'no' as unknown as boolean,
+      });
+      expect(badCompile.ok).toBe(false);
+      expect(badCompile.errors.some((e) => e.field === 'allowRelativeRedirects')).toBe(
+        true
+      );
+    });
+
+    it('F5: fails closed on NaN/Infinity/invalid archive limits and enforces low custom compression ratios', () => {
+      const benignZip = buildSyntheticZip([
+        {
+          name: 'doc.xml',
+          method: 8,
+          compressedSize: 60,
+          uncompressedSize: 60_000,
+          payload: Buffer.alloc(60),
+        },
+      ]);
+
+      for (const badPolicy of [
+        { maxArchiveUncompressedBytes: Number.NaN },
+        { maxArchiveUncompressedBytes: Number.POSITIVE_INFINITY },
+        { maxArchiveCompressionRatio: Number.NaN },
+        { maxArchiveCompressionRatio: 0 },
+        { maxArchiveEntries: Number.NaN },
+        { maxArchiveEntries: -1 },
+      ]) {
+        const res = inspectDownload(
+          { filename: 'doc.docx', contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', bytes: benignZip },
+          badPolicy
+        );
+        expect(res.verdict).toBe('block');
+        expect(res.reasons).toContain('invalid_size');
+        expect(res.ruleIds).toContain('download_invalid_archive_limits');
+        expect(res.recoveryHint).toBe(RECOVERY_HINTS['invalid_size']);
+      }
+
+      // Low custom compression ratio catches 60 KB / 60 B = 1000:1 (below old 64 KiB floor!)
+      const ratioRes = inspectDownload(
+        {
+          filename: 'doc.docx',
+          contentType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          bytes: benignZip,
+        },
+        { maxArchiveCompressionRatio: 10 }
+      );
+      expect(ratioRes.verdict).toBe('block');
+      expect(ratioRes.reasons).toContain('archive_bomb');
+      expect(ratioRes.ruleIds).toContain('download_archive_bomb_ratio');
+    });
+
+    it('F6 & F7: guarantees zero-echo ruleIds/messages for canary scheme/MIME/extension and camelCase recoveryHint wire format', async () => {
+      const schemeCanary = 'canaryproto77';
+      const urlRes = checkOutboundUrl(`${schemeCanary}://api.example.com/`, {
+        allowedDomains: ['api.example.com'],
+      });
+      expect(urlRes.allowed).toBe(false);
+      expect(urlRes.ruleId).toBe('egress_protocol_not_allowed');
+      expect(urlRes.ruleId).not.toContain(schemeCanary);
+      expect(urlRes.recoveryHint).not.toContain(schemeCanary);
+
+      try {
+        await safeFetchWithPinnedDns(`${schemeCanary}://api.example.com/`, {
+          allowedDomains: ['api.example.com'],
+        });
+        expect.unreachable('should throw EgressBlockedError');
+      } catch (err) {
+        expect(err).toBeInstanceOf(EgressBlockedError);
+        expect((err as EgressBlockedError).message).not.toContain(schemeCanary);
+        expect((err as EgressBlockedError).recoveryHint).not.toContain(schemeCanary);
+      }
+
+      const guard = createMessageGuard({
+        egress: { allowedDomains: ['api.example.com'] },
+      });
+      const rpcBlock = guard.inspectInbound({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'tools/call',
+        params: {
+          name: 'fetch',
+          arguments: { url: `${schemeCanary}://api.example.com/` },
+        },
+      });
+      expect(rpcBlock.action).toBe('block');
+      const errObj = (rpcBlock.errorResponse as { error: { message: string; data: Record<string, unknown> } }).error;
+      expect(errObj.message).not.toContain(schemeCanary);
+      expect(typeof errObj.data['recoveryHint']).toBe('string');
+
+      const dlRes = inspectDownload(
+        {
+          filename: 'file.canaryext88',
+          contentType: 'application/x-canaryct88',
+          bytes: Buffer.from('hello'),
+        },
+        {
+          allowedContentTypes: ['text/plain'],
+          allowedExtensions: ['.txt'],
+        }
+      );
+      expect(dlRes.verdict).toBe('block');
+      expect(dlRes.ruleIds.join(',')).not.toContain('canaryct88');
+      expect(dlRes.ruleIds.join(',')).not.toContain('canaryext88');
+      expect(dlRes.recoveryHint).not.toContain('canaryct88');
+      expect(dlRes.recoveryHint).not.toContain('canaryext88');
+
+      const errWithSuffix = new McpCordonError(
+        'egress_protocol_not_allowed:canaryproto77:',
+        'egress'
+      );
+      expect(errWithSuffix.message).not.toContain('canaryproto77');
+      const rpcErr = createBlockedJsonRpcError(
+        'download_content_type_not_allowed:application/x-canaryct88',
+        undefined,
+        'download'
+      );
+      expect(rpcErr.message).not.toContain('canaryct88');
+    });
+
+    it('LOW: direct checkIpAddress rejects IPv6 zone IDs on public literals', () => {
+      const pubZone = checkIpAddress('2606:4700:4700::1111%eth0');
+      expect(pubZone.allowed).toBe(false);
+      expect(pubZone.ruleId).toBe('egress_ipv6_zone_id_not_allowed');
+      expect(pubZone.recoveryHint).toBeTruthy();
+
+      const pubZonePrivOptIn = checkIpAddress('2606:4700:4700::1111%eth0', {
+        allowPrivateNetworks: true,
+      });
+      expect(pubZonePrivOptIn.allowed).toBe(false);
+      expect(pubZonePrivOptIn.ruleId).toBe('egress_ipv6_zone_id_not_allowed');
     });
   });
 });

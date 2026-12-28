@@ -319,6 +319,21 @@ _CATEGORY_FALLBACKS: Mapping[str, str] = MappingProxyType(
 )
 
 
+def sanitize_public_rule_id(rule_id: str | None) -> str:
+    """Strip colon-delimited detail suffixes so outward-facing error messages stay strictly zero-echo.
+
+    Preserves policy-configured `tool_denied:<glob>` for backward-compatible tool-policy messages.
+    """
+    if not isinstance(rule_id, str) or not rule_id:
+        return "policy_denied"
+    if ":" not in rule_id:
+        return rule_id
+    base = rule_id.split(":", 1)[0]
+    if base == "tool_denied":
+        return rule_id
+    return base
+
+
 def resolve_recovery_hint(
     *,
     category: str | None = None,
@@ -332,6 +347,8 @@ def resolve_recovery_hint(
         if exact is not None:
             return exact
 
+        if rule_base == "download_invalid_archive_limits":
+            return RECOVERY_HINTS["invalid_size"]
         if rule_base == "download_symlink_target":
             return RECOVERY_HINTS["download_symlink_target"]
         if rule_base.startswith("download_archive_bomb"):

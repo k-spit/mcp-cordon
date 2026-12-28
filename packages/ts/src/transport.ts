@@ -30,6 +30,7 @@ import {
   resolveToolContract,
   type GuardOptions,
 } from './policy.js';
+import { sanitizePublicRuleId } from './recovery.js';
 import { scanValue, type ValueSecretFinding } from './secrets.js';
 
 export type JsonRpcId = string | number;
@@ -928,7 +929,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               content: [
                 {
                   type: 'text',
-                  text: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+                  text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`,
                 },
               ],
             };
@@ -990,7 +991,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               content: [
                 {
                   type: 'text',
-                  text: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+                  text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`,
                 },
               ],
             };
@@ -1080,7 +1081,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         if (mode === 'block') {
           emitSecretFindings(options, scanRes.findings, 'outbound', 'blocked', notifContext);
           const ruleId = firstSecretRuleId(scanRes.findings);
-          const notice = `Blocked by mcp-cordon policy (rule: ${ruleId})`;
+          const notice = `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`;
           if (currentMsg.method === 'notifications/message') {
             const level =
               isRecord(currentMsg.params) && typeof currentMsg.params.level === 'string'

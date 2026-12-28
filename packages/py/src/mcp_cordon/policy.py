@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 from .egress import OutboundUrlPolicy, coerce_outbound_url_policy
 from .paths import PathPolicyOptions, coerce_path_policy_options
-from .recovery import resolve_recovery_hint
+from .recovery import resolve_recovery_hint, sanitize_public_rule_id
 from .secrets import (
     SecretScanOptions,
     coerce_secret_scan_options,
@@ -591,13 +591,13 @@ def create_blocked_jsonrpc_error(
     hint = resolve_recovery_hint(category=category, rule_id=rule_id)
     err: dict[str, Any] = {
         "code": MCP_CORDON_BLOCKED_CODE,
-        "message": f"Blocked by mcp-cordon policy (rule: {rule_id})",
+        "message": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})",
     }
     if data is _BLOCKED_DATA_OMITTED:
-        err["data"] = {"recovery_hint": hint}
+        err["data"] = {"recoveryHint": hint}
     elif isinstance(data, Mapping):
         enriched = dict(data)
-        enriched.setdefault("recovery_hint", hint)
+        enriched.setdefault("recoveryHint", hint)
         err["data"] = enriched
     else:
         err["data"] = data
