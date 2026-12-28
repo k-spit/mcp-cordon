@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { resolveRecoveryHint } from './recovery.js';
 
 export type IpBlockCategory =
   | 'loopback'
@@ -69,6 +70,7 @@ export interface IpCheckResult {
   category?: IpBlockCategory;
   ruleId?: string;
   matchedCidr?: string;
+  recoveryHint?: string;
 }
 
 export interface OutboundUrlPolicy {
@@ -96,6 +98,8 @@ export interface OutboundUrlPolicy {
   maxRedirects?: number;
   /** Allow redirects from `https:` to `http:` when `http:` is in `allowedProtocols`. Defaults to `false`. */
   allowHttpsDowngrade?: boolean;
+  /** Allow relative or protocol-relative redirect `Location` headers resolved against `currentUrl`. Defaults to `true`. Set `false` to fail closed on non-absolute redirects. */
+  allowRelativeRedirects?: boolean;
   /** Maximum URL length (checked both raw and post-NFKC). Defaults to `8192`. */
   maxUrlLength?: number;
 }
@@ -183,6 +187,8 @@ export interface OutboundUrlCheckResult {
   ssrfCategory?: IpBlockCategory;
   /** Canonical IP addresses validated for this host (for IP-pinned socket connections). */
   validatedIps?: readonly string[];
+  /** Actionable, zero-echo SteerGen recovery hint populated on denials. */
+  recoveryHint?: string;
 }
 
 export interface ResolvedAddressCheckOptions {
@@ -222,6 +228,7 @@ export interface RedirectChainCheckResult {
   reason?: OutboundUrlDenyReason;
   ruleId?: string;
   initialValidatedIps?: readonly string[];
+  recoveryHint?: string;
 }
 
 export interface HttpHeaderValidationResult {
@@ -229,12 +236,14 @@ export interface HttpHeaderValidationResult {
   reason?: 'invalid_header_name' | 'invalid_header_value';
   ruleId?: string;
   headerName?: string;
+  recoveryHint?: string;
 }
 
 export interface UrlViolationFinding {
   fieldPath: string;
   reason: OutboundUrlDenyReason | 'max_depth_exceeded';
   ruleId: string;
+  recoveryHint?: string;
 }
 
 export const DEFAULT_ALLOWED_PROTOCOLS: readonly string[] = ['https:'];
@@ -260,6 +269,11 @@ const DEFAULT_BLOCKED_EXACT_HOSTS = new Set([
   'metadata',
   'metadata.google.internal',
   'metadata.goog',
+  'metadata.azure.com',
+  'metadata.tencentyun.com',
+  'metadata.aliyun.internal',
+  'metadata.packet.net',
+  'metadata.platformequinix.com',
   'instance-data',
   'instance-data.ec2.internal',
 ]);
@@ -719,7 +733,11 @@ function parseIpv6(input: string): ParsedIpAddress | null {
   if (percentIdx !== -1) {
     const rawZone = body.slice(percentIdx + 1);
     body = body.slice(0, percentIdx);
-    if (!rawZone || ASCII_WHITESPACE_OR_CONTROL_RE.test(rawZone)) {
+    if (
+      !rawZone ||
+      ASCII_WHITESPACE_OR_CONTROL_RE.test(rawZone) ||
+      !PRINTABLE_ASCII_ONLY_RE.test(rawZone)
+    ) {
       return null;
     }
     zoneId =
@@ -892,10 +910,45 @@ const DEFAULT_BLOCKED_IPV6_CIDRS: readonly BuiltinCidrRule[] = [
 
 const IPV6_GLOBAL_UNICAST_CIDR = parseCidr('2000::/3');
 
+function withIpRecoveryHint(res: IpCheckResult): IpCheckResult {
+  if (res.allowed || res.recoveryHint !== undefined) {
+    return res;
+  }
+  return {
+    ...res,
+    recoveryHint: resolveRecoveryHint({
+      category: 'egress',
+      reason: res.parsed ? 'ssrf_blocked' : 'invalid_ip',
+      ruleId: res.ruleId,
+    }),
+  };
+}
+
+function withUrlRecoveryHint(res: OutboundUrlCheckResult): OutboundUrlCheckResult {
+  if (res.allowed || res.recoveryHint !== undefined) {
+    return res;
+  }
+  return {
+    ...res,
+    recoveryHint: resolveRecoveryHint({
+      category: 'egress',
+      reason: res.reason,
+      ruleId: res.ruleId,
+    }),
+  };
+}
+
 /**
  * Checks whether an IP literal is permitted under default SSRF block ranges and optional custom CIDRs.
  */
 export function checkIpAddress(
+  ipInput: string,
+  options?: IpCheckOptions
+): IpCheckResult {
+  return withIpRecoveryHint(checkIpAddressCore(ipInput, options));
+}
+
+function checkIpAddressCore(
   ipInput: string,
   options?: IpCheckOptions
 ): IpCheckResult {
@@ -1381,6 +1434,13 @@ function formatNormalizedUrl(
  * URL-smuggling hygiene checks, and built-in SSRF protections.
  */
 export function checkOutboundUrl(
+  rawUrl: string,
+  policy: OutboundUrlPolicy = {}
+): OutboundUrlCheckResult {
+  return withUrlRecoveryHint(checkOutboundUrlCore(rawUrl, policy));
+}
+
+function checkOutboundUrlCore(
   rawUrl: string,
   policy: OutboundUrlPolicy = {}
 ): OutboundUrlCheckResult {
@@ -2017,6 +2077,17 @@ export function validateResolvedAddresses(
   policy: OutboundUrlPolicy = {},
   options: ResolvedAddressCheckOptions = {}
 ): OutboundUrlCheckResult {
+  return withUrlRecoveryHint(
+    validateResolvedAddressesCore(rawUrl, resolvedIps, policy, options)
+  );
+}
+
+function validateResolvedAddressesCore(
+  rawUrl: string,
+  resolvedIps: readonly string[],
+  policy: OutboundUrlPolicy = {},
+  options: ResolvedAddressCheckOptions = {}
+): OutboundUrlCheckResult {
   const urlResult = checkOutboundUrl(rawUrl, policy);
   if (!urlResult.allowed) {
     return urlResult;
@@ -2196,6 +2267,17 @@ export function validateRedirectHop(
   policy: OutboundUrlPolicy = {},
   options: RedirectHopCheckOptions = {}
 ): OutboundUrlCheckResult {
+  return withUrlRecoveryHint(
+    validateRedirectHopCore(currentUrl, locationHeader, policy, options)
+  );
+}
+
+function validateRedirectHopCore(
+  currentUrl: string,
+  locationHeader: string,
+  policy: OutboundUrlPolicy = {},
+  options: RedirectHopCheckOptions = {}
+): OutboundUrlCheckResult {
   const maxRedirects = policy.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const hopIndex = options.hopIndex ?? 0;
 
@@ -2234,6 +2316,22 @@ export function validateRedirectHop(
   const currentCheck = checkOutboundUrl(currentUrl, policy);
   if (!currentCheck.allowed || !currentCheck.normalizedUrl) {
     return currentCheck;
+  }
+
+  if (
+    policy.allowRelativeRedirects === false &&
+    typeof locationHeader === 'string' &&
+    locationHeader.length > 0 &&
+    !ASCII_WHITESPACE_OR_CONTROL_RE.test(locationHeader) &&
+    PRINTABLE_ASCII_ONLY_RE.test(locationHeader) &&
+    !locationHeader.includes('\\') &&
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(locationHeader)
+  ) {
+    return {
+      allowed: false,
+      reason: 'invalid_url',
+      ruleId: 'egress_relative_redirect_not_allowed',
+    };
   }
 
   const targetUrl = resolveLocationHeader(currentCheck.normalizedUrl, locationHeader);
@@ -2337,6 +2435,13 @@ export function validateRedirectChain(
       hops: [],
       reason: initialCheck.reason,
       ruleId: initialCheck.ruleId,
+      recoveryHint:
+        initialCheck.recoveryHint ??
+        resolveRecoveryHint({
+          category: 'egress',
+          reason: initialCheck.reason,
+          ruleId: initialCheck.ruleId,
+        }),
     };
   }
 
@@ -2364,6 +2469,13 @@ export function validateRedirectChain(
         blockedAtHop: i,
         reason: hopResult.reason,
         ruleId: hopResult.ruleId,
+        recoveryHint:
+          hopResult.recoveryHint ??
+          resolveRecoveryHint({
+            category: 'egress',
+            reason: hopResult.reason,
+            ruleId: hopResult.ruleId,
+          }),
       };
     }
 
@@ -2514,6 +2626,11 @@ export function validateHttpHeaders(
       valid: false,
       reason: 'invalid_header_name',
       ruleId: 'egress_invalid_headers_object',
+      recoveryHint: resolveRecoveryHint({
+        category: 'egress',
+        reason: 'invalid_header_name',
+        ruleId: 'egress_invalid_headers_object',
+      }),
     };
   }
 
@@ -2524,6 +2641,11 @@ export function validateHttpHeaders(
         reason: 'invalid_header_name',
         ruleId: 'egress_invalid_header_name',
         headerName: name,
+        recoveryHint: resolveRecoveryHint({
+          category: 'egress',
+          reason: 'invalid_header_name',
+          ruleId: 'egress_invalid_header_name',
+        }),
       };
     }
 
@@ -2535,6 +2657,11 @@ export function validateHttpHeaders(
           reason: 'invalid_header_value',
           ruleId: 'egress_invalid_header_value',
           headerName: name,
+          recoveryHint: resolveRecoveryHint({
+            category: 'egress',
+            reason: 'invalid_header_value',
+            ruleId: 'egress_invalid_header_value',
+          }),
         };
       }
     }
@@ -2619,6 +2746,13 @@ export function inspectValueUrls(
         fieldPath,
         reason: res.reason ?? 'invalid_url',
         ruleId: res.ruleId ?? 'egress_denied',
+        recoveryHint:
+          res.recoveryHint ??
+          resolveRecoveryHint({
+            category: 'egress',
+            reason: res.reason,
+            ruleId: res.ruleId,
+          }),
       });
     }
   }
@@ -2645,6 +2779,11 @@ export function inspectValueUrls(
         fieldPath,
         reason: 'max_depth_exceeded',
         ruleId: 'egress_max_depth_exceeded',
+        recoveryHint: resolveRecoveryHint({
+          category: 'egress',
+          reason: 'max_depth_exceeded',
+          ruleId: 'egress_max_depth_exceeded',
+        }),
       });
       return;
     }

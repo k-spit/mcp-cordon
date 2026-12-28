@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
 from .audit import sanitize_audit_rule_id, sanitize_audit_tool_name
+from .recovery import resolve_recovery_hint
 from .downloads import DownloadPolicyOptions, inspect_download
 from .egress import is_url_like_key
 from .egress import check_outbound_url
@@ -449,6 +450,7 @@ class CapabilityDecision:
     audit_event: dict[str, Any]
     code: CapabilityDenyCode | None = None
     reason: str | None = None
+    recovery_hint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -468,6 +470,8 @@ class CapabilityDecision:
             out["code"] = self.code
         if self.reason is not None:
             out["reason"] = self.reason
+        if self.recovery_hint is not None:
+            out["recoveryHint"] = self.recovery_hint
         return out
 
 
@@ -485,6 +489,9 @@ class CapabilityDeniedError(Exception):
         self.rpc_code = MCP_CORDON_BLOCKED_CODE
         self.rule_id = decision.rule_id
         self.reason = reason
+        self.recovery_hint: str = decision.recovery_hint or resolve_recovery_hint(
+            category="capability", reason=code, rule_id=decision.rule_id
+        )
         self.decision = decision
 
 
@@ -1120,6 +1127,15 @@ def _make_decision(
         "timestamp": timestamp,
         "toolName": safe_tool_name,
     }
+    recovery_hint = (
+        None
+        if allowed
+        else resolve_recovery_hint(
+            category=primary.category if primary else "capability",
+            reason=primary.code if primary else None,
+            rule_id=primary.rule_id if primary else rule_id,
+        )
+    )
     return CapabilityDecision(
         allowed=allowed,
         decision="allow" if allowed else "deny",
@@ -1134,6 +1150,7 @@ def _make_decision(
         violations=tuple(violations),
         timestamp=timestamp,
         audit_event=audit_event,
+        recovery_hint=recovery_hint,
     )
 
 

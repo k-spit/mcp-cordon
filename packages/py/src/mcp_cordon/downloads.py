@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Literal, Mapping
 
 from .paths import SymlinkLoopError, check_path, resolve_path_symlink_safe
+from .recovery import resolve_recovery_hint
 
 DownloadVerdict = Literal["allow", "quarantine", "block"]
 
@@ -57,12 +58,17 @@ DownloadReason = Literal[
     "invalid_size",
     "invalid_filename",
     "archive_content",
+    "archive_bomb",
+    "zip_slip",
     "ole_compound_content",
     "content_type_not_allowed",
     "extension_not_allowed",
 ]
 
 DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
+DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MiB
+DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO = 100
+DEFAULT_MAX_ARCHIVE_ENTRIES = 10_000
 
 _EXECUTABLE_MAGIC_TYPES: frozenset[str] = frozenset(
     {
@@ -290,6 +296,247 @@ _URL_TRAVERSAL_SEG_RE = re.compile(r"(?:^|/)\.\.(?:/|$)")
 _UNICODE_DANGEROUS_NORMALIZED_RE = re.compile(r"[/\\.:<>\x00-\x1f\x7f]")
 _UNICODE_EXTRA_LOOKALIKE_RE = re.compile(r"[\u3002\uff61\u2215\u2216\u29f5]")
 _ILLEGAL_FILENAME_CHARS_RE = re.compile(r'["<>|?*;]')
+_ZIP_DRIVE_LETTER_RE = re.compile(r"\A[a-zA-Z]:")
+_ZIP_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _has_bidi_or_invisible_char(value: str) -> bool:
+    for ch in value:
+        cp = ord(ch)
+        if (
+            cp in (0x061C, 0x200E, 0x200F, 0x00AD, 0x034F, 0x180E, 0xFEFF)
+            or (0x202A <= cp <= 0x202E)
+            or (0x2066 <= cp <= 0x2069)
+            or (0x200B <= cp <= 0x200D)
+            or (0x2060 <= cp <= 0x2064)
+            or (0xE0000 <= cp <= 0xE007F)
+        ):
+            return True
+    return False
+
+
+def _parse_zip64_sizes(
+    raw: bytes,
+    extra_offset: int,
+    extra_len: int,
+    raw_uncompressed: int,
+    raw_compressed: int,
+) -> tuple[int, int, bool]:
+    pos = extra_offset
+    end = min(len(raw), extra_offset + extra_len)
+    while pos + 4 <= end:
+        header_id = int.from_bytes(raw[pos : pos + 2], "little")
+        data_size = int.from_bytes(raw[pos + 2 : pos + 4], "little")
+        pos += 4
+        if pos + data_size > end:
+            break
+        if header_id == 0x0001:
+            cur = pos
+            uncompressed = raw_uncompressed
+            compressed = raw_compressed
+            if raw_uncompressed == 0xFFFFFFFF:
+                if cur + 8 > pos + data_size:
+                    return (0, 0, False)
+                uncompressed = int.from_bytes(raw[cur : cur + 8], "little")
+                cur += 8
+            if raw_compressed == 0xFFFFFFFF:
+                if cur + 8 > pos + data_size:
+                    return (0, 0, False)
+                compressed = int.from_bytes(raw[cur : cur + 8], "little")
+            return (uncompressed, compressed, True)
+        pos += data_size
+    return (raw_uncompressed, raw_compressed, False)
+
+
+def _is_zip_slip_entry_name(name_bytes: bytes, utf8_flag: bool) -> bool:
+    try:
+        name = name_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        if utf8_flag:
+            return True
+        name = name_bytes.decode("latin-1")
+
+    if (
+        len(name) == 0
+        or "\x00" in name
+        or _ZIP_CONTROL_CHAR_RE.search(name) is not None
+        or _has_bidi_or_invisible_char(name)
+        or name.startswith("/")
+        or name.startswith("\\")
+        or _ZIP_DRIVE_LETTER_RE.match(name) is not None
+    ):
+        return True
+    normalized = name.replace("\\", "/")
+    for seg in normalized.split("/"):
+        if seg == "..":
+            return True
+    return False
+
+
+def _inspect_zip_archive_headers(
+    data: bytes | bytearray | memoryview,
+    max_uncompressed_bytes: int | float,
+    max_compression_ratio: int | float,
+    max_entries: int | float,
+) -> list[tuple[Literal["archive_bomb", "zip_slip"], str]]:
+    """Strictly linear-time O(N), zero-decompression ZIP header inspector."""
+    raw = bytes(data)
+    findings: list[tuple[Literal["archive_bomb", "zip_slip"], str]] = []
+    seen_rules: set[str] = set()
+
+    def push(reason: Literal["archive_bomb", "zip_slip"], rule_id: str) -> None:
+        if rule_id not in seen_rules:
+            seen_rules.add(rule_id)
+            findings.append((reason, rule_id))
+
+    if len(raw) < 30:
+        return findings
+
+    max_uncomp = max(0, int(max_uncompressed_bytes))
+    max_ratio = max(1, int(max_compression_ratio))
+    max_entries_safe = max(0, int(max_entries))
+    total_uncompressed = 0
+
+    def check_sizes(
+        method: int,
+        flags: int,
+        raw_uncompressed: int,
+        raw_compressed: int,
+        extra_offset: int,
+        extra_len: int,
+    ) -> None:
+        nonlocal total_uncompressed
+        uncompressed = raw_uncompressed
+        compressed = raw_compressed
+        if raw_uncompressed == 0xFFFFFFFF or raw_compressed == 0xFFFFFFFF:
+            z_uncomp, z_comp, found = _parse_zip64_sizes(
+                raw, extra_offset, extra_len, raw_uncompressed, raw_compressed
+            )
+            if not found:
+                push("archive_bomb", "download_archive_bomb_zip64_overflow")
+                return
+            uncompressed = z_uncomp
+            compressed = z_comp
+
+        total_uncompressed += uncompressed
+        if uncompressed > max_uncomp or total_uncompressed > max_uncomp:
+            push("archive_bomb", "download_archive_bomb_uncompressed_size")
+
+        uses_data_descriptor = (flags & 0x08) != 0
+        if not uses_data_descriptor or uncompressed > 0 or compressed > 0:
+            if method != 0 and compressed == 0 and uncompressed > 0:
+                push("archive_bomb", "download_archive_bomb_ratio")
+            elif (
+                uncompressed > 65536
+                and compressed > 0
+                and uncompressed > compressed * max_ratio
+            ):
+                push("archive_bomb", "download_archive_bomb_ratio")
+
+    # 1. Search backward (bounded to max 65557 bytes) for EOCD signature PK\x05\x06.
+    min_eocd_pos = max(0, len(raw) - 65557)
+    eocd_pos = -1
+    for i in range(len(raw) - 22, min_eocd_pos - 1, -1):
+        if raw[i : i + 4] == b"PK\x05\x06":
+            comment_len = int.from_bytes(raw[i + 20 : i + 22], "little")
+            if i + 22 + comment_len == len(raw):
+                eocd_pos = i
+                break
+
+    if eocd_pos != -1:
+        total_entries = int.from_bytes(raw[eocd_pos + 10 : eocd_pos + 12], "little")
+        cd_size = int.from_bytes(raw[eocd_pos + 12 : eocd_pos + 16], "little")
+        cd_offset = int.from_bytes(raw[eocd_pos + 16 : eocd_pos + 20], "little")
+
+        if total_entries > max_entries_safe and total_entries != 0xFFFF:
+            push("archive_bomb", "download_archive_bomb_entry_count")
+
+        if cd_offset <= len(raw) and cd_size <= len(raw) - cd_offset:
+            cd_end = cd_offset + cd_size
+            pos = cd_offset
+            count = 0
+            while pos + 46 <= cd_end:
+                if raw[pos : pos + 4] != b"PK\x01\x02":
+                    break
+                count += 1
+                if count > max_entries_safe:
+                    push("archive_bomb", "download_archive_bomb_entry_count")
+                    break
+                flags = int.from_bytes(raw[pos + 8 : pos + 10], "little")
+                method = int.from_bytes(raw[pos + 10 : pos + 12], "little")
+                raw_compressed = int.from_bytes(raw[pos + 20 : pos + 24], "little")
+                raw_uncompressed = int.from_bytes(raw[pos + 24 : pos + 28], "little")
+                name_len = int.from_bytes(raw[pos + 28 : pos + 30], "little")
+                extra_len = int.from_bytes(raw[pos + 30 : pos + 32], "little")
+                comment_len = int.from_bytes(raw[pos + 32 : pos + 34], "little")
+                next_pos = pos + 46 + name_len + extra_len + comment_len
+                if next_pos > cd_end or next_pos <= pos:
+                    break
+
+                name_bytes = raw[pos + 46 : pos + 46 + name_len]
+                if _is_zip_slip_entry_name(name_bytes, (flags & 0x0800) != 0):
+                    push("zip_slip", "download_zip_slip_entry")
+
+                check_sizes(
+                    method,
+                    flags,
+                    raw_uncompressed,
+                    raw_compressed,
+                    pos + 46 + name_len,
+                    extra_len,
+                )
+                pos = next_pos
+            return findings
+
+    # 2. Fallback: linear walk over Local File Headers (PK\x03\x04).
+    offset = 0
+    count = 0
+    while offset + 30 <= len(raw):
+        if raw[offset : offset + 4] != b"PK\x03\x04":
+            break
+        count += 1
+        if count > max_entries_safe:
+            push("archive_bomb", "download_archive_bomb_entry_count")
+            break
+        flags = int.from_bytes(raw[offset + 6 : offset + 8], "little")
+        method = int.from_bytes(raw[offset + 8 : offset + 10], "little")
+        raw_compressed = int.from_bytes(raw[offset + 18 : offset + 22], "little")
+        raw_uncompressed = int.from_bytes(raw[offset + 22 : offset + 26], "little")
+        name_len = int.from_bytes(raw[offset + 26 : offset + 28], "little")
+        extra_len = int.from_bytes(raw[offset + 28 : offset + 30], "little")
+        data_start = offset + 30 + name_len + extra_len
+        if data_start > len(raw):
+            check_sizes(
+                method,
+                flags,
+                raw_uncompressed,
+                raw_compressed,
+                offset + 30 + name_len,
+                max(0, min(extra_len, len(raw) - (offset + 30 + name_len))),
+            )
+            break
+
+        name_bytes = raw[offset + 30 : offset + 30 + name_len]
+        if _is_zip_slip_entry_name(name_bytes, (flags & 0x0800) != 0):
+            push("zip_slip", "download_zip_slip_entry")
+
+        check_sizes(
+            method,
+            flags,
+            raw_uncompressed,
+            raw_compressed,
+            offset + 30 + name_len,
+            extra_len,
+        )
+
+        if (flags & 0x08) != 0 or raw_compressed == 0xFFFFFFFF:
+            break
+        next_offset = data_start + raw_compressed
+        if next_offset <= offset or next_offset > len(raw):
+            break
+        offset = next_offset
+
+    return findings
 
 
 @dataclass(frozen=True)
@@ -309,6 +556,20 @@ class SanitizedDownloadTarget:
     resolved_path: str | None = None
     reason: str | None = None
     rule_id: str | None = None
+    recovery_hint: str | None = None
+
+
+@dataclass(frozen=True)
+class SafeDownloadWriteResult:
+    allowed: bool
+    written: bool
+    auto_execute: Literal[False] = False
+    safe_filename: str | None = None
+    resolved_path: str | None = None
+    inspection: DownloadInspectionResult | None = None
+    reason: str | None = None
+    rule_id: str | None = None
+    recovery_hint: str | None = None
 
 
 class DownloadSizeLimitError(ValueError):
@@ -323,6 +584,11 @@ class DownloadSizeLimitError(ValueError):
         )
         self.max_bytes = max_bytes
         self.bytes_received = bytes_received
+        self.recovery_hint: str = resolve_recovery_hint(
+            category="download",
+            reason="max_bytes_exceeded",
+            rule_id="download_max_bytes_exceeded",
+        )
         self.code = "MCP_CORDON_DOWNLOAD_SIZE_EXCEEDED"
 
 
@@ -405,6 +671,9 @@ class DownloadPolicyOptions:
     allowed_extensions: tuple[str, ...] = ()
     archive_action: DownloadVerdict = "quarantine"
     ole_action: DownloadVerdict = "quarantine"
+    max_archive_uncompressed_bytes: int | float = DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES
+    max_archive_compression_ratio: int | float = DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO
+    max_archive_entries: int | float = DEFAULT_MAX_ARCHIVE_ENTRIES
 
 
 @dataclass(frozen=True)
@@ -417,6 +686,7 @@ class DownloadInspectionResult:
     normalized_content_type: str | None = None
     extension: str | None = None
     byte_length: int | None = None
+    recovery_hint: str | None = None
 
 
 def _coerce_download_input(
@@ -465,12 +735,27 @@ def _coerce_download_policy(
         "archive_action", policy.get("archiveAction", "quarantine")
     )
     ole_action = policy.get("ole_action", policy.get("oleAction", "quarantine"))
+    max_archive_uncompressed_bytes = policy.get(
+        "max_archive_uncompressed_bytes",
+        policy.get("maxArchiveUncompressedBytes", DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES),
+    )
+    max_archive_compression_ratio = policy.get(
+        "max_archive_compression_ratio",
+        policy.get("maxArchiveCompressionRatio", DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO),
+    )
+    max_archive_entries = policy.get(
+        "max_archive_entries",
+        policy.get("maxArchiveEntries", DEFAULT_MAX_ARCHIVE_ENTRIES),
+    )
     return DownloadPolicyOptions(
         max_bytes=max_bytes,
         allowed_content_types=tuple(str(m) for m in raw_mimes),
         allowed_extensions=tuple(str(e) for e in raw_exts),
         archive_action=archive_action,
         ole_action=ole_action,
+        max_archive_uncompressed_bytes=max_archive_uncompressed_bytes,
+        max_archive_compression_ratio=max_archive_compression_ratio,
+        max_archive_entries=max_archive_entries,
     )
 
 
@@ -657,6 +942,9 @@ def _inspect_filename_candidate(raw_name: str) -> tuple[list[str], list[str]]:
     if _CONTROL_OR_CRLF_RE.search(raw_name) is not None:
         push_rule("download_control_char_filename")
 
+    if _has_bidi_or_invisible_char(raw_name):
+        push_rule("download_bidi_or_invisible_filename")
+
     if (
         raw_name in (".", "..")
         or "/" in raw_name
@@ -726,7 +1014,11 @@ def _inspect_filename_candidate(raw_name: str) -> tuple[list[str], list[str]]:
                 or _ILLEGAL_FILENAME_CHARS_RE.search(current) is not None
             ):
                 push_rule("download_encoded_filename")
+            if _has_bidi_or_invisible_char(current):
+                push_rule("download_bidi_or_invisible_filename")
             nfkc_current = unicodedata.normalize("NFKC", current)
+            if _has_bidi_or_invisible_char(current):
+                push_rule("download_bidi_or_invisible_filename")
             if _has_unicode_filename_spoof(current):
                 push_rule("download_unicode_spoof_filename")
                 push_ext(_extract_extension_from_name(nfkc_current))
@@ -882,6 +1174,8 @@ def _parse_content_disposition(
         push_rule("download_null_byte_filename")
     if _CONTROL_OR_CRLF_RE.search(header) is not None:
         push_rule("download_control_char_filename")
+    if _has_bidi_or_invisible_char(header):
+        push_rule("download_bidi_or_invisible_filename")
 
     continuations: dict[int, tuple[bool, str]] = {}
 
@@ -980,6 +1274,8 @@ def _inspect_url_filename_segment(raw_url: str) -> tuple[list[str], list[str]]:
         push_rule("download_null_byte_filename")
     if _CONTROL_OR_CRLF_RE.search(raw_url) is not None:
         push_rule("download_control_char_filename")
+    if _has_bidi_or_invisible_char(raw_url):
+        push_rule("download_bidi_or_invisible_filename")
 
     clean = raw_url.strip()
     if "?" in clean:
@@ -1043,6 +1339,8 @@ def _inspect_url_filename_segment(raw_url: str) -> tuple[list[str], list[str]]:
                 or _TRAVERSAL_SEG_RE.search(current) is not None
             ):
                 push_rule("download_encoded_filename")
+            if _has_bidi_or_invisible_char(current):
+                push_rule("download_bidi_or_invisible_filename")
             if _has_unicode_filename_spoof(current):
                 push_rule("download_unicode_spoof_filename")
                 push_ext(
@@ -1279,6 +1577,16 @@ def inspect_download(
             "block",
         )
 
+    # 5b. Zero-decompression O(N) ZIP archive bomb & zip-slip header inspection
+    if detected == "zip" and inp.data is not None and len(inp.data) >= 30:
+        for z_reason, z_rule_id in _inspect_zip_archive_headers(
+            inp.data,
+            pol.max_archive_uncompressed_bytes,
+            pol.max_archive_compression_ratio,
+            pol.max_archive_entries,
+        ):
+            add_finding(z_reason, z_rule_id, "block")
+
     is_archive = (
         (detected in _ARCHIVE_MAGIC_TYPES)
         or is_archive_ext
@@ -1343,6 +1651,16 @@ def inspect_download(
                     "block",
                 )
 
+    recovery_hint = (
+        None
+        if verdict == "allow"
+        else resolve_recovery_hint(
+            category="download",
+            reason=reasons[0] if reasons else None,
+            rule_id=rule_ids[0] if rule_ids else None,
+        )
+    )
+
     return DownloadInspectionResult(
         verdict=verdict,
         auto_execute=False,
@@ -1356,6 +1674,18 @@ def inspect_download(
             if isinstance(effective_size, int) and not isinstance(effective_size, bool)
             else None
         ),
+        recovery_hint=recovery_hint,
+    )
+
+
+def _deny_sanitized_target(reason: str, rule_id: str) -> SanitizedDownloadTarget:
+    return SanitizedDownloadTarget(
+        allowed=False,
+        reason=reason,
+        rule_id=rule_id,
+        recovery_hint=resolve_recovery_hint(
+            category="download", reason=reason, rule_id=rule_id
+        ),
     )
 
 
@@ -1366,66 +1696,50 @@ def sanitize_download_target(
     """Validate and confine a download filename strictly inside `target_root`.
 
     Uses symlink-safe realpath confinement from `paths`, failing closed on traversal,
-    control/CRLF chars, Windows reserved/short names, percent-encoded extensions,
+    control/CRLF/bidi chars, Windows reserved/short names, percent-encoded extensions,
     Unicode NFKC spoofs, deny globs, symlink escapes, and pre-existing symlink targets.
     """
     try:
         root_str = os.fspath(target_root)
     except TypeError:
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="outside_allow_roots",
-            rule_id="download_invalid_target_root",
+        return _deny_sanitized_target(
+            "outside_allow_roots", "download_invalid_target_root"
         )
 
     if not isinstance(root_str, str) or not root_str.strip() or _has_null_byte(root_str):
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="outside_allow_roots",
-            rule_id="download_invalid_target_root",
+        return _deny_sanitized_target(
+            "outside_allow_roots", "download_invalid_target_root"
         )
 
     if not isinstance(filename, str) or len(filename) == 0:
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="invalid_filename",
-            rule_id="download_invalid_filename",
-        )
+        return _deny_sanitized_target("invalid_filename", "download_invalid_filename")
 
     if filename != filename.strip() or filename != filename.rstrip(". "):
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="invalid_filename",
-            rule_id="download_invalid_filename",
-        )
+        return _deny_sanitized_target("invalid_filename", "download_invalid_filename")
 
     fn_rules, _ = _inspect_filename_candidate(filename)
     if fn_rules:
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="invalid_filename",
-            rule_id=fn_rules[0],
-        )
+        return _deny_sanitized_target("invalid_filename", fn_rules[0])
+
+    try:
+        root_st = os.lstat(root_str)
+        if stat.S_ISLNK(root_st.st_mode):
+            return _deny_sanitized_target(
+                "outside_allow_roots", "download_symlink_target"
+            )
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            return _deny_sanitized_target("symlink_loop", "path_symlink_loop")
 
     try:
         resolved_root = resolve_path_symlink_safe(root_str)
     except SymlinkLoopError:
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="symlink_loop",
-            rule_id="path_symlink_loop",
-        )
+        return _deny_sanitized_target("symlink_loop", "path_symlink_loop")
     except OSError as err:
         if err.errno == errno.ELOOP:
-            return SanitizedDownloadTarget(
-                allowed=False,
-                reason="symlink_loop",
-                rule_id="path_symlink_loop",
-            )
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason="outside_allow_roots",
-            rule_id="download_invalid_target_root",
+            return _deny_sanitized_target("symlink_loop", "path_symlink_loop")
+        return _deny_sanitized_target(
+            "outside_allow_roots", "download_invalid_target_root"
         )
 
     candidate_path = os.path.join(resolved_root, filename)
@@ -1433,18 +1747,12 @@ def sanitize_download_target(
     try:
         st = os.lstat(candidate_path)
         if stat.S_ISLNK(st.st_mode):
-            return SanitizedDownloadTarget(
-                allowed=False,
-                reason="outside_allow_roots",
-                rule_id="download_symlink_target",
+            return _deny_sanitized_target(
+                "outside_allow_roots", "download_symlink_target"
             )
     except OSError as err:
         if err.errno == errno.ELOOP:
-            return SanitizedDownloadTarget(
-                allowed=False,
-                reason="symlink_loop",
-                rule_id="path_symlink_loop",
-            )
+            return _deny_sanitized_target("symlink_loop", "path_symlink_loop")
 
     path_check = check_path(
         candidate_path,
@@ -1453,14 +1761,122 @@ def sanitize_download_target(
         base_dir=resolved_root,
     )
     if not path_check.allowed or path_check.resolved_path is None:
-        return SanitizedDownloadTarget(
-            allowed=False,
-            reason=path_check.reason or "outside_allow_roots",
-            rule_id=path_check.rule_id or "path_outside_allow_roots",
+        return _deny_sanitized_target(
+            path_check.reason or "outside_allow_roots",
+            path_check.rule_id or "path_outside_allow_roots",
         )
 
     return SanitizedDownloadTarget(
         allowed=True,
         safe_filename=filename,
         resolved_path=path_check.resolved_path,
+    )
+
+
+def write_download_safe(
+    target_root: str | os.PathLike[str],
+    item: DownloadInspectionInput | Mapping[str, Any],
+    policy: DownloadPolicyOptions | Mapping[str, Any] | None = None,
+) -> SafeDownloadWriteResult:
+    """Inspect a download payload and write it atomically inside `target_root` using
+    `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0o600` (non-executable).
+    """
+    inp = _coerce_download_input(item)
+    inspection = inspect_download(inp, policy)
+    if inspection.verdict != "allow":
+        reason = inspection.reasons[0] if inspection.reasons else "executable_magic"
+        rule_id = inspection.rule_ids[0] if inspection.rule_ids else "download_blocked"
+        return SafeDownloadWriteResult(
+            allowed=False,
+            written=False,
+            auto_execute=False,
+            inspection=inspection,
+            reason=reason,
+            rule_id=rule_id,
+            recovery_hint=inspection.recovery_hint
+            or resolve_recovery_hint(
+                category="download", reason=reason, rule_id=rule_id
+            ),
+        )
+
+    if not inp.filename or inp.data is None:
+        reason = "invalid_filename" if not inp.filename else "invalid_size"
+        rule_id = (
+            "download_invalid_filename" if not inp.filename else "download_invalid_size"
+        )
+        return SafeDownloadWriteResult(
+            allowed=False,
+            written=False,
+            auto_execute=False,
+            inspection=inspection,
+            reason=reason,
+            rule_id=rule_id,
+            recovery_hint=resolve_recovery_hint(
+                category="download", reason=reason, rule_id=rule_id
+            ),
+        )
+
+    target = sanitize_download_target(inp.filename, target_root)
+    if not target.allowed or target.resolved_path is None or target.safe_filename is None:
+        reason = target.reason or "invalid_filename"
+        rule_id = target.rule_id or "download_invalid_filename"
+        return SafeDownloadWriteResult(
+            allowed=False,
+            written=False,
+            auto_execute=False,
+            inspection=inspection,
+            reason=reason,
+            rule_id=rule_id,
+            recovery_hint=target.recovery_hint
+            or resolve_recovery_hint(
+                category="download", reason=reason, rule_id=rule_id
+            ),
+        )
+
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    raw_bytes = bytes(inp.data)
+    fd: int | None = None
+    try:
+        fd = os.open(target.resolved_path, flags, 0o600)
+        view = memoryview(raw_bytes)
+        total = 0
+        while total < len(raw_bytes):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("short write")
+            total += written
+    except OSError as err:
+        is_symlink_err = err.errno in (errno.ELOOP, errno.EEXIST)
+        reason = "symlink_loop" if err.errno == errno.ELOOP else "outside_allow_roots"
+        rule_id = "download_symlink_target" if is_symlink_err else "download_write_failed"
+        return SafeDownloadWriteResult(
+            allowed=False,
+            written=False,
+            auto_execute=False,
+            inspection=inspection,
+            reason=reason,
+            rule_id=rule_id,
+            recovery_hint=resolve_recovery_hint(
+                category="download", reason=reason, rule_id=rule_id
+            ),
+        )
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    return SafeDownloadWriteResult(
+        allowed=True,
+        written=True,
+        auto_execute=False,
+        safe_filename=target.safe_filename,
+        resolved_path=target.resolved_path,
+        inspection=inspection,
     )

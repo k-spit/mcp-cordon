@@ -56,6 +56,7 @@ from .policy import (
     resolve_effective_untrusted_options_for_tool,
     resolve_tool_contract,
 )
+from .recovery import resolve_recovery_hint
 from .secrets import (
     SecretScanOptions,
     ValueSecretFinding,
@@ -128,11 +129,16 @@ class McpCordonError(Exception):
         rule_id: str,
         category: ViolationCategory,
         details: dict[str, Any] | None = None,
+        *,
+        recovery_hint: str | None = None,
     ) -> None:
         super().__init__(f"Blocked by mcp-cordon policy (rule: {rule_id})")
         self.code: int = MCP_CORDON_BLOCKED_CODE
         self.rule_id: str = rule_id
         self.category: ViolationCategory = category
+        self.recovery_hint: str = recovery_hint or resolve_recovery_hint(
+            category=category, rule_id=rule_id
+        )
         self.details: dict[str, Any] | None = details
 
 
@@ -1416,17 +1422,18 @@ def guard_tool(
         category: ViolationCategory,
         details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        hint = resolve_recovery_hint(category=category, rule_id=rule_id)
         if eff_on_block == "mcp-error":
             return {
                 "isError": True,
                 "content": [
                     {
                         "type": "text",
-                        "text": f"Blocked by mcp-cordon policy (rule: {rule_id})",
+                        "text": f"Blocked by mcp-cordon policy (rule: {rule_id}). Recovery hint: {hint}",
                     }
                 ],
             }
-        raise McpCordonError(rule_id, category, details)
+        raise McpCordonError(rule_id, category, details, recovery_hint=hint)
 
     def _wrap(fn: F) -> F:
         eff_name = (

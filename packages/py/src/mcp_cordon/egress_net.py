@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 from .downloads import DownloadSizeLimiter
+from .recovery import resolve_recovery_hint
 from .egress import (
     OutboundUrlCheckResult,
     OutboundUrlPolicy,
@@ -42,11 +43,21 @@ class EgressBlockedError(PermissionError):
         reason: str | None = None,
         rule_id: str | None = None,
         result: OutboundUrlCheckResult | None = None,
+        recovery_hint: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.rule_id = rule_id
         self.result = result
+        self.recovery_hint: str = (
+            recovery_hint
+            or (result.recovery_hint if result is not None else None)
+            or resolve_recovery_hint(
+                category="egress",
+                reason=reason or (result.reason if result is not None else None),
+                rule_id=rule_id or (result.rule_id if result is not None else None),
+            )
+        )
         self.code = "MCP_CORDON_EGRESS_BLOCKED"
 
 
@@ -159,6 +170,11 @@ def resolve_and_validate_host(
                 protocol=url_res.protocol,
                 hostname=url_res.hostname,
                 port=url_res.port,
+                recovery_hint=resolve_recovery_hint(
+                    category="egress",
+                    reason="invalid_host",
+                    rule_id=err_rule or "egress_cname_lookup_failed",
+                ),
             )
         if chain:
             cname_chain = chain
@@ -177,6 +193,11 @@ def resolve_and_validate_host(
             protocol=url_res.protocol,
             hostname=url_res.hostname,
             port=url_res.port,
+            recovery_hint=resolve_recovery_hint(
+                category="egress",
+                reason="dns_resolution_empty",
+                rule_id="egress_dns_lookup_failed",
+            ),
         )
     except Exception:
         return OutboundUrlCheckResult(
@@ -186,6 +207,11 @@ def resolve_and_validate_host(
             protocol=url_res.protocol,
             hostname=url_res.hostname,
             port=url_res.port,
+            recovery_hint=resolve_recovery_hint(
+                category="egress",
+                reason="dns_resolution_empty",
+                rule_id="egress_dns_lookup_failed",
+            ),
         )
 
     return validate_resolved_addresses(
@@ -200,7 +226,7 @@ def _validate_pinned_ip_arg(pinned_ip: str) -> str:
     parsed = parse_ip_address(pinned_ip) if isinstance(pinned_ip, str) else None
     if parsed is None or parsed.zone_id is not None:
         raise EgressBlockedError(
-            f"mcp-cordon: invalid pinned IP address {pinned_ip!r}",
+            "mcp-cordon: invalid pinned IP address",
             reason="invalid_ip",
             rule_id="egress_invalid_pinned_ip",
         )
@@ -357,9 +383,10 @@ def safe_request_with_pinned_dns(
     hdr_check = validate_http_headers(current_headers)
     if not hdr_check.valid:
         raise EgressBlockedError(
-            f"mcp-cordon: invalid HTTP header {hdr_check.header_name!r}",
+            "mcp-cordon: invalid HTTP header blocked by egress policy",
             reason=hdr_check.reason,
             rule_id=hdr_check.rule_id,
+            recovery_hint=hdr_check.recovery_hint,
         )
 
     current_url = raw_url
@@ -391,7 +418,7 @@ def safe_request_with_pinned_dns(
 
         if resolved.protocol not in ("http:", "https:"):
             raise EgressBlockedError(
-                f"mcp-cordon: unsupported protocol for HTTP request {resolved.protocol!r}",
+                "mcp-cordon: unsupported protocol for HTTP request",
                 reason="protocol_not_allowed",
                 rule_id=f"egress_protocol_not_allowed:{resolved.protocol}",
                 result=resolved,
@@ -410,7 +437,7 @@ def safe_request_with_pinned_dns(
                     v, resolved.hostname, resolved.protocol, resolved.port
                 ):
                     raise EgressBlockedError(
-                        f"mcp-cordon: Host header {v!r} does not match validated target {expected_host!r}",
+                        "mcp-cordon: Host header does not match validated destination",
                         reason="invalid_header_value",
                         rule_id="egress_host_header_mismatch",
                         result=resolved,
@@ -422,9 +449,10 @@ def safe_request_with_pinned_dns(
         hdr_check = validate_http_headers(request_headers)
         if not hdr_check.valid:
             raise EgressBlockedError(
-                f"mcp-cordon: invalid HTTP header {hdr_check.header_name!r}",
+                "mcp-cordon: invalid HTTP header blocked by egress policy",
                 reason=hdr_check.reason,
                 rule_id=hdr_check.rule_id,
+                recovery_hint=hdr_check.recovery_hint,
             )
 
         pinned_ip = resolved.validated_ips[0]

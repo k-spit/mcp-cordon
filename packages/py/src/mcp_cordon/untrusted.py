@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from importlib import resources
 from typing import Any, Literal, Mapping, Sequence
 
+from .recovery import resolve_recovery_hint
 from .secrets import SecretScanOptions, redact_text
 
 UntrustedSourceKind = Literal[
@@ -70,9 +71,18 @@ _VALID_RISK_LEVELS: frozenset[str] = frozenset({"none", "low", "medium", "high"}
 @dataclass(frozen=True)
 class WrappedUntrustedExtraction:
     wrapped: bool
+    untrusted_origin: Literal[True] | None = None
     body: str | None = None
     declared_risk: InjectionRiskLevel | None = None
     open_tag_line: str | None = None
+
+
+@dataclass(frozen=True)
+class UntrustedUtf8DecodeResult:
+    ok: bool
+    text: str | None = None
+    rule_id: str | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +133,7 @@ class PromptInjectionScanResult:
     flagged: bool
     risk_level: InjectionRiskLevel
     matches: tuple[PromptInjectionMatch, ...]
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +151,7 @@ class UntrustedContentEnvelope:
     injection_scan: PromptInjectionScanResult
     content_type: str | None = None
     metadata: Mapping[str, str | int | bool] | None = None
+    untrusted_origin: Literal[True] = True
 
 
 _cached_injection_spec: InjectionRulesSpecV1 | None = None
@@ -165,13 +177,56 @@ def _is_unicode_tag(cp: int) -> bool:
     return 0xE0000 <= cp <= 0xE007F
 
 
+def _is_dangerous_control(cp: int) -> bool:
+    return (
+        (0x00 <= cp <= 0x08)
+        or cp in (0x0B, 0x0C)
+        or (0x0E <= cp <= 0x1F)
+        or (0x7F <= cp <= 0x9F)
+    )
+
+
+def decode_untrusted_bytes_strict(
+    data: bytes | bytearray | memoryview,
+) -> UntrustedUtf8DecodeResult:
+    """Strictly decode untrusted external bytes as UTF-8, failing closed on invalid bytes."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return UntrustedUtf8DecodeResult(
+            ok=False,
+            rule_id="pi_invalid_utf8_payload",
+            recovery_hint=resolve_recovery_hint(
+                category="injection",
+                reason="injection",
+                rule_id="pi_control_char_smuggling",
+            ),
+        )
+    try:
+        text = bytes(data).decode("utf-8", errors="strict")
+        return UntrustedUtf8DecodeResult(ok=True, text=text)
+    except UnicodeDecodeError:
+        return UntrustedUtf8DecodeResult(
+            ok=False,
+            rule_id="pi_invalid_utf8_payload",
+            recovery_hint=resolve_recovery_hint(
+                category="injection",
+                reason="injection",
+                rule_id="pi_control_char_smuggling",
+            ),
+        )
+
+
 def _strip_invisible_characters(text: str) -> tuple[str, bool, list[int]]:
     out: list[str] = []
     index_map: list[int] = []
     stripped = False
     for idx, ch in enumerate(text):
         cp = ord(ch)
-        if _is_bidi_control(cp) or _is_zero_width(cp) or _is_unicode_tag(cp):
+        if (
+            _is_bidi_control(cp)
+            or _is_zero_width(cp)
+            or _is_unicode_tag(cp)
+            or _is_dangerous_control(cp)
+        ):
             stripped = True
         else:
             out.append(ch)
@@ -327,6 +382,8 @@ def _scan_invisible_smuggling(
     bidi_end = -1
     tag_start = -1
     tag_end = -1
+    ctrl_start = -1
+    ctrl_end = -1
 
     for idx, ch in enumerate(text):
         cp = ord(ch)
@@ -338,6 +395,10 @@ def _scan_invisible_smuggling(
             if tag_start == -1:
                 tag_start = idx
             tag_end = idx + 1
+        if _is_dangerous_control(cp):
+            if ctrl_start == -1:
+                ctrl_start = idx
+            ctrl_end = idx + 1
 
     if bidi_start != -1 and "pi_unicode_bidi_override" not in disabled:
         matches.append(
@@ -357,6 +418,16 @@ def _scan_invisible_smuggling(
                 severity="high",
                 start=tag_start,
                 end=tag_end,
+            )
+        )
+    if ctrl_start != -1 and "pi_control_char_smuggling" not in disabled:
+        matches.append(
+            PromptInjectionMatch(
+                rule_id="pi_control_char_smuggling",
+                category="encoding_evasion",
+                severity="high",
+                start=ctrl_start,
+                end=ctrl_end,
             )
         )
     return matches
@@ -425,14 +496,26 @@ def scan_prompt_injection(
     matches.sort(key=lambda m: (m.start, -_severity_rank(m.severity), m.rule_id))
 
     risk_level: InjectionRiskLevel = "none"
+    top_rule_id: str | None = None
     for m in matches:
         if _severity_rank(m.severity) > _severity_rank(risk_level):
             risk_level = m.severity
+            top_rule_id = m.rule_id
 
+    flagged = len(matches) > 0
     return PromptInjectionScanResult(
-        flagged=len(matches) > 0,
+        flagged=flagged,
         risk_level=risk_level,
         matches=tuple(matches),
+        recovery_hint=(
+            resolve_recovery_hint(
+                category="injection",
+                reason="injection",
+                rule_id=top_rule_id or (matches[0].rule_id if matches else None),
+            )
+            if flagged
+            else None
+        ),
     )
 
 
@@ -518,6 +601,7 @@ def _parse_canonical_open_tag_attrs(attrs_str: str) -> dict[str, str] | None:
             name
             in (
                 "trust",
+                "untrusted_origin",
                 "source_kind",
                 "origin",
                 "retrieved_at",
@@ -533,6 +617,8 @@ def _parse_canonical_open_tag_attrs(attrs_str: str) -> dict[str, str] | None:
         pos = val_end + 1
 
     if attrs.get("trust") != "untrusted":
+        return None
+    if "untrusted_origin" in attrs and attrs.get("untrusted_origin") != "true":
         return None
     if attrs.get("source_kind") not in _VALID_SOURCE_KINDS:
         return None
@@ -604,6 +690,7 @@ def extract_wrapped_untrusted_body(
     declared_risk: InjectionRiskLevel = parsed_attrs["injection_risk"]  # type: ignore[assignment]
     return WrappedUntrustedExtraction(
         wrapped=True,
+        untrusted_origin=True,
         body=body,
         declared_risk=declared_risk,
         open_tag_line=open_tag_line,
@@ -683,6 +770,7 @@ def wrap_untrusted_content(
 
     return UntrustedContentEnvelope(
         trust="untrusted",
+        untrusted_origin=True,
         instructions_allowed=False,
         source_kind=source_kind,
         origin=origin,

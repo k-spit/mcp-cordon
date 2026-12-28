@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from .downloads import (
+    DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO,
+    DEFAULT_MAX_ARCHIVE_ENTRIES,
+    DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES,
     DEFAULT_MAX_DOWNLOAD_BYTES,
     DownloadInspectionInput,
     DownloadInspectionResult,
@@ -12,10 +15,12 @@ from .downloads import (
     DownloadSizeLimitError,
     DownloadVerdict,
     MagicFileType,
+    SafeDownloadWriteResult,
     SanitizedDownloadTarget,
     detect_magic_file_type,
     inspect_download,
     sanitize_download_target,
+    write_download_safe,
 )
 from .egress import (
     DEFAULT_ALLOWED_PROTOCOLS,
@@ -212,8 +217,10 @@ from .untrusted import (
     PromptInjectionScanResult,
     UntrustedContentEnvelope,
     UntrustedSourceKind,
+    UntrustedUtf8DecodeResult,
     WrappedUntrustedExtraction,
     compile_prompt_injection_rule,
+    decode_untrusted_bytes_strict,
     escape_boundary_delimiters,
     extract_wrapped_untrusted_body,
     has_invisible_characters,
@@ -221,6 +228,10 @@ from .untrusted import (
     scan_prompt_injection,
     validate_injection_rules_spec,
     wrap_untrusted_content,
+)
+from .recovery import (
+    RECOVERY_HINTS,
+    resolve_recovery_hint,
 )
 from .taint import (
     DEFAULT_MAX_NONCE_LENGTH,
@@ -420,6 +431,9 @@ __all__ = [
     "resolve_and_validate_host",
     "safe_request_with_pinned_dns",
     # downloads
+    "DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO",
+    "DEFAULT_MAX_ARCHIVE_ENTRIES",
+    "DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES",
     "DEFAULT_MAX_DOWNLOAD_BYTES",
     "DownloadInspectionInput",
     "DownloadInspectionResult",
@@ -429,10 +443,12 @@ __all__ = [
     "DownloadSizeLimiter",
     "DownloadVerdict",
     "MagicFileType",
+    "SafeDownloadWriteResult",
     "SanitizedDownloadTarget",
     "detect_magic_file_type",
     "inspect_download",
     "sanitize_download_target",
+    "write_download_safe",
     # untrusted
     "UNTRUSTED_ENVELOPE_HEADER",
     "CompiledPromptInjectionRule",
@@ -446,8 +462,10 @@ __all__ = [
     "PromptInjectionScanResult",
     "UntrustedContentEnvelope",
     "UntrustedSourceKind",
+    "UntrustedUtf8DecodeResult",
     "WrappedUntrustedExtraction",
     "compile_prompt_injection_rule",
+    "decode_untrusted_bytes_strict",
     "escape_boundary_delimiters",
     "extract_wrapped_untrusted_body",
     "has_invisible_characters",
@@ -455,6 +473,9 @@ __all__ = [
     "scan_prompt_injection",
     "validate_injection_rules_spec",
     "wrap_untrusted_content",
+    # recovery
+    "RECOVERY_HINTS",
+    "resolve_recovery_hint",
     # lanes
     "MCP_CORDON_LANE_DENIED_EXIT_CODE",
     "CanonicalizedLanePath",

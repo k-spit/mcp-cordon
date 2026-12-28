@@ -17,6 +17,8 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import AbstractSet, Any, Iterable, Literal, Mapping, Sequence
 
+from .recovery import resolve_recovery_hint
+
 IpBlockCategory = Literal[
     "loopback",
     "unspecified",
@@ -70,6 +72,11 @@ _DEFAULT_BLOCKED_EXACT_HOSTS: frozenset[str] = frozenset(
         "metadata",
         "metadata.google.internal",
         "metadata.goog",
+        "metadata.azure.com",
+        "metadata.tencentyun.com",
+        "metadata.aliyun.internal",
+        "metadata.packet.net",
+        "metadata.platformequinix.com",
         "instance-data",
         "instance-data.ec2.internal",
     }
@@ -161,6 +168,7 @@ class IpCheckResult:
     category: IpBlockCategory | None = None
     rule_id: str | None = None
     matched_cidr: str | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +182,7 @@ class OutboundUrlPolicy:
     block_sensitive_tlds: bool = False
     max_redirects: int | float = DEFAULT_MAX_REDIRECTS
     allow_https_downgrade: bool = False
+    allow_relative_redirects: bool = True
     max_url_length: int | float = DEFAULT_MAX_URL_LENGTH
 
 
@@ -256,6 +265,7 @@ class OutboundUrlCheckResult:
     blocked_ip: str | None = None
     ssrf_category: IpBlockCategory | None = None
     validated_ips: tuple[str, ...] | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -274,6 +284,7 @@ class RedirectChainCheckResult:
     reason: OutboundUrlDenyReason | None = None
     rule_id: str | None = None
     initial_validated_ips: tuple[str, ...] | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -282,6 +293,7 @@ class HttpHeaderValidationResult:
     reason: Literal["invalid_header_name", "invalid_header_value"] | None = None
     rule_id: str | None = None
     header_name: str | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -289,6 +301,7 @@ class UrlViolationFinding:
     field_path: str
     reason: OutboundUrlDenyReason | Literal["max_depth_exceeded"]
     rule_id: str
+    recovery_hint: str | None = None
 
 
 def _coerce_ip_check_options(
@@ -357,6 +370,11 @@ def _coerce_outbound_url_policy(
     allow_downgrade = bool(
         policy.get("allow_https_downgrade", policy.get("allowHttpsDowngrade", False))
     )
+    allow_relative_redirects = bool(
+        policy.get(
+            "allow_relative_redirects", policy.get("allowRelativeRedirects", True)
+        )
+    )
     raw_max_url_length = policy.get(
         "max_url_length", policy.get("maxUrlLength", DEFAULT_MAX_URL_LENGTH)
     )
@@ -384,6 +402,7 @@ def _coerce_outbound_url_policy(
         block_sensitive_tlds=block_sensitive,
         max_redirects=max_redirects,
         allow_https_downgrade=allow_downgrade,
+        allow_relative_redirects=allow_relative_redirects,
         max_url_length=max_url_length,
     )
 
@@ -519,7 +538,11 @@ def _parse_ipv6(text: str) -> ParsedIpAddress | None:
     zone_id: str | None = None
     if "%" in body:
         body, raw_zone = body.split("%", 1)
-        if not raw_zone or _ASCII_WHITESPACE_OR_CONTROL_RE.search(raw_zone):
+        if (
+            not raw_zone
+            or _ASCII_WHITESPACE_OR_CONTROL_RE.search(raw_zone)
+            or not _PRINTABLE_ASCII_ONLY_RE.match(raw_zone)
+        ):
             return None
         zone_id = raw_zone[2:] if len(raw_zone) > 2 and raw_zone[:2] == "25" else raw_zone
         if not zone_id:
@@ -688,11 +711,44 @@ def _ip_matches_cidr_symmetric(parsed: ParsedIpAddress, cidr: ParsedCidr) -> boo
     return False
 
 
+def _with_ip_recovery_hint(res: IpCheckResult) -> IpCheckResult:
+    if res.allowed or res.recovery_hint is not None:
+        return res
+    return replace(
+        res,
+        recovery_hint=resolve_recovery_hint(
+            category="egress",
+            reason="ssrf_blocked" if res.parsed is not None else "invalid_ip",
+            rule_id=res.rule_id,
+        ),
+    )
+
+
+def _with_url_recovery_hint(res: OutboundUrlCheckResult) -> OutboundUrlCheckResult:
+    if res.allowed or res.recovery_hint is not None:
+        return res
+    return replace(
+        res,
+        recovery_hint=resolve_recovery_hint(
+            category="egress",
+            reason=res.reason,
+            rule_id=res.rule_id,
+        ),
+    )
+
+
 def check_ip_address(
     ip_input: str,
     options: IpCheckOptions | Mapping[str, Any] | None = None,
 ) -> IpCheckResult:
     """Check an IP literal against default SSRF block ranges and optional custom CIDRs."""
+    return _with_ip_recovery_hint(_check_ip_address_core(ip_input, options))
+
+
+def _check_ip_address_core(
+    ip_input: str,
+    options: IpCheckOptions | Mapping[str, Any] | None = None,
+) -> IpCheckResult:
     opts = _coerce_ip_check_options(options)
     parsed = parse_ip_address(ip_input)
     if parsed is None:
@@ -1274,6 +1330,13 @@ def check_outbound_url(
     policy: OutboundUrlPolicyInput = None,
 ) -> OutboundUrlCheckResult:
     """Evaluate an outbound URL against deny-by-default allowlist, protocol/port, hygiene, and SSRF checks."""
+    return _with_url_recovery_hint(_check_outbound_url_core(raw_url, policy))
+
+
+def _check_outbound_url_core(
+    raw_url: str,
+    policy: OutboundUrlPolicyInput = None,
+) -> OutboundUrlCheckResult:
     pol = _coerce_outbound_url_policy(policy)
 
     if not isinstance(raw_url, str) or len(raw_url) == 0:
@@ -1816,6 +1879,20 @@ def validate_resolved_addresses(
     cname_chain: Sequence[str] | None = None,
 ) -> OutboundUrlCheckResult:
     """Validate an outbound URL together with DNS-resolved IPs and optional CNAME targets."""
+    return _with_url_recovery_hint(
+        _validate_resolved_addresses_core(
+            raw_url, resolved_ips, policy, cname_chain=cname_chain
+        )
+    )
+
+
+def _validate_resolved_addresses_core(
+    raw_url: str,
+    resolved_ips: Sequence[str],
+    policy: OutboundUrlPolicyInput = None,
+    *,
+    cname_chain: Sequence[str] | None = None,
+) -> OutboundUrlCheckResult:
     pol = _coerce_outbound_url_policy(policy)
     url_res = check_outbound_url(raw_url, pol)
     if not url_res.allowed:
@@ -1969,6 +2046,9 @@ def _resolve_location_header(current_normalized_url: str, location: str) -> str 
     return f"{current_protocol}//{authority}{resolved_path}{loc_suffix}"
 
 
+_ABSOLUTE_URL_SCHEME_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
 def validate_redirect_hop(
     current_url: str,
     location_header: Any,
@@ -1980,6 +2060,29 @@ def validate_redirect_hop(
     visited_urls: AbstractSet[str] | None = None,
 ) -> OutboundUrlCheckResult:
     """Validate a single HTTP redirect hop resolved against current_url."""
+    return _with_url_recovery_hint(
+        _validate_redirect_hop_core(
+            current_url,
+            location_header,
+            policy,
+            hop_index=hop_index,
+            resolved_ips=resolved_ips,
+            cname_chain=cname_chain,
+            visited_urls=visited_urls,
+        )
+    )
+
+
+def _validate_redirect_hop_core(
+    current_url: str,
+    location_header: Any,
+    policy: OutboundUrlPolicyInput = None,
+    *,
+    hop_index: int = 0,
+    resolved_ips: Sequence[str] | None = None,
+    cname_chain: Sequence[str] | None = None,
+    visited_urls: AbstractSet[str] | None = None,
+) -> OutboundUrlCheckResult:
     pol = _coerce_outbound_url_policy(policy)
     if (
         isinstance(pol.max_redirects, bool)
@@ -2013,6 +2116,21 @@ def validate_redirect_hop(
     current_check = check_outbound_url(current_url, pol)
     if not current_check.allowed or current_check.normalized_url is None:
         return current_check
+
+    if (
+        not pol.allow_relative_redirects
+        and isinstance(location_header, str)
+        and len(location_header) > 0
+        and not _ASCII_WHITESPACE_OR_CONTROL_RE.search(location_header)
+        and _PRINTABLE_ASCII_ONLY_RE.match(location_header) is not None
+        and "\\" not in location_header
+        and _ABSOLUTE_URL_SCHEME_RE.match(location_header) is None
+    ):
+        return OutboundUrlCheckResult(
+            allowed=False,
+            reason="invalid_url",
+            rule_id="egress_relative_redirect_not_allowed",
+        )
 
     target_url = _resolve_location_header(current_check.normalized_url, location_header)
     if target_url is None:
@@ -2102,6 +2220,12 @@ def validate_redirect_chain(
             hops=(),
             reason=initial_check.reason,
             rule_id=initial_check.rule_id,
+            recovery_hint=initial_check.recovery_hint
+            or resolve_recovery_hint(
+                category="egress",
+                reason=initial_check.reason,
+                rule_id=initial_check.rule_id,
+            ),
         )
 
     visited: set[str] = {initial_check.normalized_url}
@@ -2156,6 +2280,12 @@ def validate_redirect_chain(
                 blocked_at_hop=idx,
                 reason=hop_res.reason,
                 rule_id=hop_res.rule_id,
+                recovery_hint=hop_res.recovery_hint
+                or resolve_recovery_hint(
+                    category="egress",
+                    reason=hop_res.reason,
+                    rule_id=hop_res.rule_id,
+                ),
             )
 
         visited.add(hop_res.normalized_url)
@@ -2286,6 +2416,11 @@ def validate_http_headers(headers: Mapping[str, Any]) -> HttpHeaderValidationRes
             valid=False,
             reason="invalid_header_name",
             rule_id="egress_invalid_headers_object",
+            recovery_hint=resolve_recovery_hint(
+                category="egress",
+                reason="invalid_header_name",
+                rule_id="egress_invalid_headers_object",
+            ),
         )
 
     for name, raw_val in headers.items():
@@ -2295,6 +2430,11 @@ def validate_http_headers(headers: Mapping[str, Any]) -> HttpHeaderValidationRes
                 reason="invalid_header_name",
                 rule_id="egress_invalid_header_name",
                 header_name=str(name) if name is not None else None,
+                recovery_hint=resolve_recovery_hint(
+                    category="egress",
+                    reason="invalid_header_name",
+                    rule_id="egress_invalid_header_name",
+                ),
             )
 
         values: Sequence[Any]
@@ -2310,6 +2450,11 @@ def validate_http_headers(headers: Mapping[str, Any]) -> HttpHeaderValidationRes
                     reason="invalid_header_value",
                     rule_id="egress_invalid_header_value",
                     header_name=name,
+                    recovery_hint=resolve_recovery_hint(
+                        category="egress",
+                        reason="invalid_header_value",
+                        rule_id="egress_invalid_header_value",
+                    ),
                 )
 
     return HttpHeaderValidationResult(valid=True)
@@ -2526,6 +2671,12 @@ def inspect_value_urls(
                     field_path=field_path,
                     reason=res.reason or "invalid_url",
                     rule_id=res.rule_id or "egress_denied",
+                    recovery_hint=res.recovery_hint
+                    or resolve_recovery_hint(
+                        category="egress",
+                        reason=res.reason,
+                        rule_id=res.rule_id,
+                    ),
                 )
             )
 
@@ -2573,6 +2724,11 @@ def inspect_value_urls(
                     field_path=field_path,
                     reason="max_depth_exceeded",
                     rule_id="egress_max_depth_exceeded",
+                    recovery_hint=resolve_recovery_hint(
+                        category="egress",
+                        reason="max_depth_exceeded",
+                        rule_id="egress_max_depth_exceeded",
+                    ),
                 )
             )
             return

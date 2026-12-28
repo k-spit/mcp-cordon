@@ -11,6 +11,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import type * as net from 'node:net';
 import { createDownloadSizeLimiter } from './downloads.js';
+import { resolveRecoveryHint } from './recovery.js';
 import {
   checkOutboundUrl,
   parseIpAddress,
@@ -100,6 +101,7 @@ export class EgressBlockedError extends Error {
   public readonly reason?: string;
   public readonly ruleId?: string;
   public readonly result?: OutboundUrlCheckResult;
+  public readonly recoveryHint: string;
   public readonly code = 'MCP_CORDON_EGRESS_BLOCKED';
 
   constructor(
@@ -108,6 +110,7 @@ export class EgressBlockedError extends Error {
       reason?: string;
       ruleId?: string;
       result?: OutboundUrlCheckResult;
+      recoveryHint?: string;
     }
   ) {
     super(message);
@@ -115,6 +118,14 @@ export class EgressBlockedError extends Error {
     this.reason = options?.reason;
     this.ruleId = options?.ruleId;
     this.result = options?.result;
+    this.recoveryHint =
+      options?.recoveryHint ??
+      options?.result?.recoveryHint ??
+      resolveRecoveryHint({
+        category: 'egress',
+        reason: options?.reason ?? options?.result?.reason,
+        ruleId: options?.ruleId ?? options?.result?.ruleId,
+      });
   }
 }
 
@@ -138,7 +149,7 @@ function toLookupAddresses(
     const parsed = typeof rawAddr === 'string' ? parseIpAddress(rawAddr) : null;
     if (!parsed || parsed.zoneId !== undefined) {
       throw new EgressBlockedError(
-        `mcp-cordon: invalid pinned IP address "${String(rawAddr)}"`,
+        'mcp-cordon: invalid pinned IP address',
         { reason: 'invalid_ip', ruleId: 'egress_invalid_pinned_ip' }
       );
     }
@@ -265,6 +276,11 @@ export async function resolveAndValidateHost(
       protocol: urlResult.protocol,
       hostname: urlResult.hostname,
       port: urlResult.port,
+      recoveryHint: resolveRecoveryHint({
+        category: 'egress',
+        reason: 'invalid_host',
+        ruleId: 'egress_cname_resolver_missing',
+      }),
     };
   }
 
@@ -302,6 +318,11 @@ export async function resolveAndValidateHost(
         protocol: urlResult.protocol,
         hostname: urlResult.hostname,
         port: urlResult.port,
+        recoveryHint: resolveRecoveryHint({
+          category: 'egress',
+          reason: 'invalid_host',
+          ruleId: cnameRes.ruleId,
+        }),
       };
     }
     if (cnameRes.chain.length > 0) {
@@ -323,6 +344,11 @@ export async function resolveAndValidateHost(
       protocol: urlResult.protocol,
       hostname: urlResult.hostname,
       port: urlResult.port,
+      recoveryHint: resolveRecoveryHint({
+        category: 'egress',
+        reason: 'dns_resolution_empty',
+        ruleId: 'egress_dns_lookup_failed',
+      }),
     };
   }
 
@@ -334,6 +360,11 @@ export async function resolveAndValidateHost(
       protocol: urlResult.protocol,
       hostname: urlResult.hostname,
       port: urlResult.port,
+      recoveryHint: resolveRecoveryHint({
+        category: 'egress',
+        reason: 'dns_resolution_empty',
+        ruleId: 'egress_dns_resolution_empty',
+      }),
     };
   }
 
@@ -607,10 +638,11 @@ export async function safeFetchWithPinnedDns(
   const initialHeaderCheck = validateHttpHeaders(currentHeaders);
   if (!initialHeaderCheck.valid) {
     throw new EgressBlockedError(
-      `mcp-cordon: invalid HTTP header "${initialHeaderCheck.headerName ?? ''}"`,
+      'mcp-cordon: invalid HTTP header blocked by egress policy',
       {
         reason: initialHeaderCheck.reason,
         ruleId: initialHeaderCheck.ruleId,
+        recoveryHint: initialHeaderCheck.recoveryHint,
       }
     );
   }
@@ -647,7 +679,7 @@ export async function safeFetchWithPinnedDns(
 
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
       throw new EgressBlockedError(
-        `mcp-cordon: unsupported protocol for HTTP fetch "${resolved.protocol}"`,
+        'mcp-cordon: unsupported protocol for HTTP fetch',
         {
           reason: 'protocol_not_allowed',
           ruleId: `egress_protocol_not_allowed:${resolved.protocol}`,
@@ -676,7 +708,7 @@ export async function safeFetchWithPinnedDns(
           )
         ) {
           throw new EgressBlockedError(
-            `mcp-cordon: Host header "${String(v)}" does not match validated target "${expectedHost}"`,
+            'mcp-cordon: Host header does not match validated destination',
             {
               reason: 'invalid_header_value',
               ruleId: 'egress_host_header_mismatch',
@@ -693,10 +725,11 @@ export async function safeFetchWithPinnedDns(
     const headerCheck = validateHttpHeaders(requestHeaders);
     if (!headerCheck.valid) {
       throw new EgressBlockedError(
-        `mcp-cordon: invalid HTTP header "${headerCheck.headerName ?? ''}"`,
+        'mcp-cordon: invalid HTTP header blocked by egress policy',
         {
           reason: headerCheck.reason,
           ruleId: headerCheck.ruleId,
+          recoveryHint: headerCheck.recoveryHint,
         }
       );
     }

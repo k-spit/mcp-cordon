@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'no
 import { fileURLToPath } from 'node:url';
 import { resolvePathSymlinkSafe, SymlinkLoopError } from './paths.js';
 import { MCP_CORDON_BLOCKED_CODE, toolGlobToRegExp } from './policy.js';
+import { resolveRecoveryHint } from './recovery.js';
 import { redactTextWithUnderscoreBoundaries } from './secrets.js';
 import { parseJsonStrict, parseYamlStrict, YamlParseError } from './yaml.js';
 
@@ -156,6 +157,7 @@ export interface LaneCheckResult {
   resolvedLane?: string;
   matchedPath?: string;
   evaluatedPaths?: string[];
+  recoveryHint?: string;
 }
 
 export class LaneIsolationError extends Error {
@@ -163,6 +165,7 @@ export class LaneIsolationError extends Error {
   public readonly code: LaneDenyCode;
   public readonly rpcCode: number = MCP_CORDON_BLOCKED_CODE;
   public readonly reason: string;
+  public readonly recoveryHint: string;
   public readonly sink: string;
   public readonly matchedPath?: string;
   public readonly result: LaneCheckResult;
@@ -170,10 +173,14 @@ export class LaneIsolationError extends Error {
   constructor(result: LaneCheckResult) {
     const code: LaneDenyCode = result.code ?? 'LANE_ISOLATION_DENIED';
     const reason = result.reason ?? 'Blocked by fail-closed repo-lane isolation policy';
+    const recoveryHint =
+      result.recoveryHint ??
+      resolveRecoveryHint({ category: 'lane', reason: code, ruleId: code });
     super(`Blocked by mcp-cordon lane isolation (${code}): ${reason}`);
     this.name = 'LaneIsolationError';
     this.code = code;
     this.reason = reason;
+    this.recoveryHint = recoveryHint;
     this.sink = result.sink;
     this.matchedPath = result.matchedPath;
     this.result = {
@@ -181,6 +188,7 @@ export class LaneIsolationError extends Error {
       allowed: false,
       code,
       reason,
+      recoveryHint,
     };
   }
 }
@@ -3673,6 +3681,24 @@ function inspectGitAncestry(
  * - Path outside all allowed lanes or missing verifiable context -> `{ allowed: false, code: 'LANE_UNRESOLVED_FAIL_CLOSED', ... }`.
  */
 export function checkLaneIsolation(
+  input: LaneCheckInput,
+  options: LaneIsolationPolicyOptions
+): LaneCheckResult {
+  const res = checkLaneIsolationCore(input, options);
+  if (!res.allowed && res.recoveryHint === undefined) {
+    return {
+      ...res,
+      recoveryHint: resolveRecoveryHint({
+        category: 'lane',
+        reason: res.code,
+        ruleId: res.code,
+      }),
+    };
+  }
+  return res;
+}
+
+function checkLaneIsolationCore(
   input: LaneCheckInput,
   options: LaneIsolationPolicyOptions
 ): LaneCheckResult {

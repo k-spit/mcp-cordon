@@ -155,11 +155,15 @@ export {
 
 export {
   createDownloadSizeLimiter,
+  DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO,
+  DEFAULT_MAX_ARCHIVE_ENTRIES,
+  DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES,
   DEFAULT_MAX_DOWNLOAD_BYTES,
   detectMagicFileType,
   DownloadSizeLimitError,
   inspectDownload,
   sanitizeDownloadTarget,
+  writeDownloadSafe,
   type DownloadInspectionInput,
   type DownloadInspectionResult,
   type DownloadPolicyOptions,
@@ -167,11 +171,13 @@ export {
   type DownloadSizeLimiter,
   type DownloadVerdict,
   type MagicFileType,
+  type SafeDownloadWriteResult,
   type SanitizedDownloadTarget,
 } from './downloads.js';
 
 export {
   compilePromptInjectionRule,
+  decodeUntrustedBytesStrict,
   escapeBoundaryDelimiters,
   extractWrappedUntrustedBody,
   hasInvisibleCharacters,
@@ -192,8 +198,15 @@ export {
   type UntrustedContentEnvelope,
   type UntrustedEnvelopeOptions,
   type UntrustedSourceKind,
+  type UntrustedUtf8DecodeResult,
   type WrappedUntrustedExtraction,
 } from './untrusted.js';
+
+export {
+  RECOVERY_HINTS,
+  resolveRecoveryHint,
+  type RecoveryHintQuery,
+} from './recovery.js';
 
 export {
   assertLaneIsolation,

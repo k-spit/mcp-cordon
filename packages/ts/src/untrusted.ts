@@ -8,6 +8,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveRecoveryHint } from './recovery.js';
 import { redactText, type SecretScanOptions } from './secrets.js';
 
 export type UntrustedSourceKind =
@@ -72,6 +73,15 @@ export interface PromptInjectionScanResult {
   flagged: boolean;
   riskLevel: InjectionRiskLevel;
   matches: PromptInjectionMatch[];
+  /** Actionable, zero-echo SteerGen recovery hint populated when flagged is true. */
+  recoveryHint?: string;
+}
+
+export interface UntrustedUtf8DecodeResult {
+  ok: boolean;
+  text?: string;
+  ruleId?: string;
+  recoveryHint?: string;
 }
 
 export interface UntrustedEnvelopeOptions {
@@ -96,6 +106,8 @@ export interface UntrustedEnvelopeOptions {
 
 export interface UntrustedContentEnvelope {
   readonly trust: 'untrusted';
+  /** Monotonic provenance flag asserting external untrusted origin. */
+  readonly untrustedOrigin: true;
   /** Explicit invariant: untrusted data MUST never be interpreted as control instructions. */
   readonly instructionsAllowed: false;
   readonly sourceKind: UntrustedSourceKind;
@@ -143,9 +155,56 @@ const OPEN_TAG_CONTROL_RE = /[\x00-\x1f\x7f]/;
 
 export interface WrappedUntrustedExtraction {
   wrapped: boolean;
+  untrustedOrigin?: true;
   body?: string;
   declaredRisk?: InjectionRiskLevel;
   openTagLine?: string;
+}
+
+function isDangerousControlCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x00 && cp <= 0x08) ||
+    cp === 0x0b ||
+    cp === 0x0c ||
+    (cp >= 0x0e && cp <= 0x1f) ||
+    (cp >= 0x7f && cp <= 0x9f)
+  );
+}
+
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Strictly decodes untrusted external bytes as UTF-8, failing closed on any
+ * invalid/overlong byte sequence or lone surrogate instead of emitting U+FFFD.
+ */
+export function decodeUntrustedBytesStrict(
+  bytes: Uint8Array
+): UntrustedUtf8DecodeResult {
+  if (!(bytes instanceof Uint8Array)) {
+    return {
+      ok: false,
+      ruleId: 'pi_invalid_utf8_payload',
+      recoveryHint: resolveRecoveryHint({
+        category: 'injection',
+        reason: 'injection',
+        ruleId: 'pi_control_char_smuggling',
+      }),
+    };
+  }
+  try {
+    const text = STRICT_UTF8_DECODER.decode(bytes);
+    return { ok: true, text };
+  } catch {
+    return {
+      ok: false,
+      ruleId: 'pi_invalid_utf8_payload',
+      recoveryHint: resolveRecoveryHint({
+        category: 'injection',
+        reason: 'injection',
+        ruleId: 'pi_control_char_smuggling',
+      }),
+    };
+  }
 }
 
 export function hasInvisibleCharacters(input: string): boolean {
@@ -209,6 +268,7 @@ function parseCanonicalOpenTagAttrs(
 
     const isKnown =
       name === 'trust' ||
+      name === 'untrusted_origin' ||
       name === 'source_kind' ||
       name === 'origin' ||
       name === 'retrieved_at' ||
@@ -224,6 +284,12 @@ function parseCanonicalOpenTagAttrs(
   }
 
   if (attrs.get('trust') !== 'untrusted') {
+    return null;
+  }
+  if (
+    attrs.has('untrusted_origin') &&
+    attrs.get('untrusted_origin') !== 'true'
+  ) {
     return null;
   }
   const sourceKind = attrs.get('source_kind');
@@ -310,6 +376,7 @@ export function extractWrappedUntrustedBody(
 
   return {
     wrapped: true,
+    untrustedOrigin: true,
     body,
     declaredRisk,
     openTagLine,
@@ -358,7 +425,8 @@ function stripInvisibleCharacters(input: string): {
     if (
       isBidiControlCodePoint(cp) ||
       isZeroWidthCodePoint(cp) ||
-      isUnicodeTagCodePoint(cp)
+      isUnicodeTagCodePoint(cp) ||
+      isDangerousControlCodePoint(cp)
     ) {
       stripped = true;
     } else {
@@ -496,6 +564,8 @@ function scanInvisibleSmuggling(
   let bidiEnd = -1;
   let tagStart = -1;
   let tagEnd = -1;
+  let ctrlStart = -1;
+  let ctrlEnd = -1;
 
   for (let i = 0; i < text.length; ) {
     const cp = text.codePointAt(i)!;
@@ -507,6 +577,10 @@ function scanInvisibleSmuggling(
     if (isUnicodeTagCodePoint(cp)) {
       if (tagStart === -1) tagStart = i;
       tagEnd = i + step;
+    }
+    if (isDangerousControlCodePoint(cp)) {
+      if (ctrlStart === -1) ctrlStart = i;
+      ctrlEnd = i + step;
     }
     i += step;
   }
@@ -527,6 +601,15 @@ function scanInvisibleSmuggling(
       severity: 'high',
       start: tagStart,
       end: tagEnd,
+    });
+  }
+  if (ctrlStart !== -1 && !disabled.has('pi_control_char_smuggling')) {
+    matches.push({
+      ruleId: 'pi_control_char_smuggling',
+      category: 'encoding_evasion',
+      severity: 'high',
+      start: ctrlStart,
+      end: ctrlEnd,
     });
   }
 
@@ -610,16 +693,28 @@ export function scanPromptInjection(
   });
 
   let riskLevel: InjectionRiskLevel = 'none';
+  let topRuleId: string | undefined;
   for (const match of matches) {
     if (severityRank(match.severity) > severityRank(riskLevel)) {
       riskLevel = match.severity;
+      topRuleId = match.ruleId;
     }
   }
 
+  const flagged = matches.length > 0;
   return {
-    flagged: matches.length > 0,
+    flagged,
     riskLevel,
     matches,
+    ...(flagged
+      ? {
+          recoveryHint: resolveRecoveryHint({
+            category: 'injection',
+            reason: 'injection',
+            ruleId: topRuleId ?? matches[0]?.ruleId,
+          }),
+        }
+      : {}),
   };
 }
 
@@ -733,6 +828,7 @@ export function wrapUntrustedContent(
 
   return {
     trust: 'untrusted',
+    untrustedOrigin: true,
     instructionsAllowed: false,
     sourceKind: options.sourceKind,
     origin: options.origin,

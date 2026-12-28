@@ -60,19 +60,24 @@ describe('paths: confinement, symlinks, deny globs, and excludeProjects', () => 
   });
 
   it('rejects null bytes immediately (raw and percent-encoded)', () => {
-    expect(checkPath(`${allowRoot}/src/app.ts\0.txt`, { allowRoots: [allowRoot] })).toEqual({
+    const rawNull = checkPath(`${allowRoot}/src/app.ts\0.txt`, { allowRoots: [allowRoot] });
+    expect(rawNull).toMatchObject({
       allowed: false,
       reason: 'null_byte',
       ruleId: 'path_null_byte',
     });
+    expect(typeof rawNull.recoveryHint).toBe('string');
+    expect(rawNull.recoveryHint!.length).toBeGreaterThan(10);
 
-    expect(
-      checkPath(`file://${allowRoot}/src/app.ts%00.txt`, { allowRoots: [allowRoot] })
-    ).toEqual({
+    const encNull = checkPath(`file://${allowRoot}/src/app.ts%00.txt`, {
+      allowRoots: [allowRoot],
+    });
+    expect(encNull).toMatchObject({
       allowed: false,
       reason: 'null_byte',
       ruleId: 'path_null_byte',
     });
+    expect(typeof encNull.recoveryHint).toBe('string');
   });
 
   it('allows valid files and non-existent write targets inside allowRoots', () => {

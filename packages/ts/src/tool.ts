@@ -23,6 +23,7 @@ import {
   type GuardOptions,
   type ViolationCategory,
 } from './policy.js';
+import { resolveRecoveryHint } from './recovery.js';
 import { scanValue, type ValueSecretFinding } from './secrets.js';
 
 export interface GuardToolOptions extends GuardOptions {
@@ -38,17 +39,21 @@ export class McpCordonError extends Error {
   public readonly code: number = MCP_CORDON_BLOCKED_CODE;
   public readonly ruleId: string;
   public readonly category: ViolationCategory;
+  public readonly recoveryHint: string;
   public readonly details?: Record<string, unknown>;
 
   constructor(
     ruleId: string,
     category: ViolationCategory,
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    recoveryHint?: string
   ) {
     super(`Blocked by mcp-cordon policy (rule: ${ruleId})`);
     this.name = 'McpCordonError';
     this.ruleId = ruleId;
     this.category = category;
+    this.recoveryHint =
+      recoveryHint ?? resolveRecoveryHint({ category, ruleId });
     if (details !== undefined) {
       this.details = details;
     }
@@ -147,18 +152,19 @@ export function guardTool<TArgs extends unknown[], TResult>(
     category: ViolationCategory,
     details?: Record<string, unknown>
   ): TResult {
+    const recoveryHint = resolveRecoveryHint({ category, ruleId });
     if (onBlock === 'mcp-error') {
       return {
         isError: true,
         content: [
           {
             type: 'text',
-            text: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+            text: `Blocked by mcp-cordon policy (rule: ${ruleId}). Recovery hint: ${recoveryHint}`,
           },
         ],
       } as TResult;
     }
-    throw new McpCordonError(ruleId, category, details);
+    throw new McpCordonError(ruleId, category, details, recoveryHint);
   }
 
   return async (...callArgs: TArgs): Promise<TResult> => {

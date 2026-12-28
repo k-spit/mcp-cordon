@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 from .egress import OutboundUrlPolicy, coerce_outbound_url_policy
 from .paths import PathPolicyOptions, coerce_path_policy_options
+from .recovery import resolve_recovery_hint
 from .secrets import (
     SecretScanOptions,
     coerce_secret_scan_options,
@@ -149,6 +150,7 @@ class ViolationEvent:
     method: str | None = None
     tool_name: str | None = None
     field_path: str | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +222,7 @@ class AllowedArgKeysCheckResult:
     allowed: bool
     unknown_keys: tuple[str, ...] = ()
     invalid_shape: bool = False
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -235,6 +238,7 @@ class UntrustedApplyResult(Generic[T]):
 class ToolPolicyCheckResult:
     allowed: bool
     rule_id: str | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -430,24 +434,62 @@ def check_tool_policy(
 
     if not isinstance(tool_name, str):
         if has_allow:
-            return ToolPolicyCheckResult(allowed=False, rule_id="tool_not_in_allowlist")
+            return ToolPolicyCheckResult(
+                allowed=False,
+                rule_id="tool_not_in_allowlist",
+                recovery_hint=resolve_recovery_hint(
+                    category="tool",
+                    reason="tool_not_in_allowlist",
+                    rule_id="tool_not_in_allowlist",
+                ),
+            )
         if has_deny:
-            return ToolPolicyCheckResult(allowed=False, rule_id="tool_invalid_name")
+            return ToolPolicyCheckResult(
+                allowed=False,
+                rule_id="tool_invalid_name",
+                recovery_hint=resolve_recovery_hint(
+                    category="tool",
+                    reason="tool_invalid_name",
+                    rule_id="tool_invalid_name",
+                ),
+            )
         return ToolPolicyCheckResult(allowed=True)
 
     if has_deny and eff_policy.deny is not None:
         for pattern in eff_policy.deny:
             if tool_glob_to_regex(pattern).search(tool_name) is not None:
+                rule_id = f"tool_denied:{pattern}"
                 return ToolPolicyCheckResult(
                     allowed=False,
-                    rule_id=f"tool_denied:{pattern}",
+                    rule_id=rule_id,
+                    recovery_hint=resolve_recovery_hint(
+                        category="tool",
+                        reason="tool_denied",
+                        rule_id=rule_id,
+                    ),
                 )
 
     if tool_name == "":
         if has_allow:
-            return ToolPolicyCheckResult(allowed=False, rule_id="tool_not_in_allowlist")
+            return ToolPolicyCheckResult(
+                allowed=False,
+                rule_id="tool_not_in_allowlist",
+                recovery_hint=resolve_recovery_hint(
+                    category="tool",
+                    reason="tool_not_in_allowlist",
+                    rule_id="tool_not_in_allowlist",
+                ),
+            )
         if has_deny:
-            return ToolPolicyCheckResult(allowed=False, rule_id="tool_invalid_name")
+            return ToolPolicyCheckResult(
+                allowed=False,
+                rule_id="tool_invalid_name",
+                recovery_hint=resolve_recovery_hint(
+                    category="tool",
+                    reason="tool_invalid_name",
+                    rule_id="tool_invalid_name",
+                ),
+            )
         return ToolPolicyCheckResult(allowed=True)
 
     if has_allow and eff_policy.allow is not None:
@@ -456,7 +498,15 @@ def check_tool_policy(
             for pattern in eff_policy.allow
         )
         if not allowed:
-            return ToolPolicyCheckResult(allowed=False, rule_id="tool_not_in_allowlist")
+            return ToolPolicyCheckResult(
+                allowed=False,
+                rule_id="tool_not_in_allowlist",
+                recovery_hint=resolve_recovery_hint(
+                    category="tool",
+                    reason="tool_not_in_allowlist",
+                    rule_id="tool_not_in_allowlist",
+                ),
+            )
 
     return ToolPolicyCheckResult(allowed=True)
 
@@ -471,8 +521,12 @@ def create_violation_event(
     method: str | None = None,
     tool_name: str | None = None,
     field_path: str | None = None,
+    recovery_hint: str | None = None,
 ) -> ViolationEvent:
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    eff_hint = recovery_hint
+    if eff_hint is None and action == "blocked":
+        eff_hint = resolve_recovery_hint(category=category, rule_id=rule_id)
     return ViolationEvent(
         rule_id=rule_id,
         category=category,
@@ -483,6 +537,7 @@ def create_violation_event(
         method=method,
         tool_name=tool_name,
         field_path=field_path,
+        recovery_hint=eff_hint,
     )
 
 
@@ -528,13 +583,23 @@ _BLOCKED_DATA_OMITTED: Any = object()
 
 
 def create_blocked_jsonrpc_error(
-    rule_id: str, data: Any = _BLOCKED_DATA_OMITTED
+    rule_id: str,
+    data: Any = _BLOCKED_DATA_OMITTED,
+    *,
+    category: ViolationCategory | None = None,
 ) -> dict[str, Any]:
+    hint = resolve_recovery_hint(category=category, rule_id=rule_id)
     err: dict[str, Any] = {
         "code": MCP_CORDON_BLOCKED_CODE,
         "message": f"Blocked by mcp-cordon policy (rule: {rule_id})",
     }
-    if data is not _BLOCKED_DATA_OMITTED:
+    if data is _BLOCKED_DATA_OMITTED:
+        err["data"] = {"recovery_hint": hint}
+    elif isinstance(data, Mapping):
+        enriched = dict(data)
+        enriched.setdefault("recovery_hint", hint)
+        err["data"] = enriched
+    else:
         err["data"] = data
     return err
 
@@ -978,11 +1043,27 @@ def check_allowed_arg_keys(
     Fails closed on unknown keys or non-mapping argument payloads (including explicit `None`).
     """
     if not isinstance(args, Mapping):
-        return AllowedArgKeysCheckResult(allowed=False, invalid_shape=True)
+        return AllowedArgKeysCheckResult(
+            allowed=False,
+            invalid_shape=True,
+            recovery_hint=resolve_recovery_hint(
+                category="tool",
+                reason="unknown_arg_key",
+                rule_id="unknown_arg_key",
+            ),
+        )
     allowed_set = set(allowed_arg_keys)
     unknown = tuple(str(k) for k in args.keys() if str(k) not in allowed_set)
     if unknown:
-        return AllowedArgKeysCheckResult(allowed=False, unknown_keys=unknown)
+        return AllowedArgKeysCheckResult(
+            allowed=False,
+            unknown_keys=unknown,
+            recovery_hint=resolve_recovery_hint(
+                category="tool",
+                reason="unknown_arg_key",
+                rule_id="unknown_arg_key",
+            ),
+        )
     return AllowedArgKeysCheckResult(allowed=True)
 
 

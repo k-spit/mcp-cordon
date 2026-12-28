@@ -1,6 +1,7 @@
 import type { OutboundUrlPolicy } from './egress.js';
 import type { LaneIsolationPolicyOptions } from './lanes.js';
 import type { PathPolicyOptions } from './paths.js';
+import { resolveRecoveryHint } from './recovery.js';
 import {
   redactText,
   scanText,
@@ -47,6 +48,7 @@ export interface ViolationEvent {
   fieldPath?: string;
   matchCount: number;
   timestamp: string;
+  recoveryHint?: string;
 }
 
 export type UntrustedGuardMode = 'frame' | 'block-high' | 'audit';
@@ -149,11 +151,13 @@ export interface AllowedArgKeysCheckResult {
   allowed: boolean;
   unknownKeys: string[];
   invalidShape?: boolean;
+  recoveryHint?: string;
 }
 
 export interface ToolPolicyCheckResult {
   allowed: boolean;
   ruleId?: string;
+  recoveryHint?: string;
 }
 
 export interface OversizeCheckResult<T = unknown> {
@@ -201,9 +205,15 @@ export function checkToolPolicy(
   if (policy.deny && policy.deny.length > 0) {
     for (const pattern of policy.deny) {
       if (toolGlobToRegExp(pattern).test(toolName)) {
+        const ruleId = `tool_denied:${pattern}`;
         return {
           allowed: false,
-          ruleId: `tool_denied:${pattern}`,
+          ruleId,
+          recoveryHint: resolveRecoveryHint({
+            category: 'tool',
+            reason: 'tool_denied',
+            ruleId,
+          }),
         };
       }
     }
@@ -217,6 +227,11 @@ export function checkToolPolicy(
       return {
         allowed: false,
         ruleId: 'tool_not_in_allowlist',
+        recoveryHint: resolveRecoveryHint({
+          category: 'tool',
+          reason: 'tool_not_in_allowlist',
+          ruleId: 'tool_not_in_allowlist',
+        }),
       };
     }
   }
@@ -227,8 +242,17 @@ export function checkToolPolicy(
 export function createViolationEvent(
   event: Omit<ViolationEvent, 'timestamp'>
 ): ViolationEvent {
+  const recoveryHint =
+    event.recoveryHint ??
+    (event.action === 'blocked'
+      ? resolveRecoveryHint({
+          category: event.category,
+          ruleId: event.ruleId,
+        })
+      : undefined);
   return {
     ...event,
+    ...(recoveryHint !== undefined ? { recoveryHint } : {}),
     timestamp: new Date().toISOString(),
   };
 }
@@ -261,22 +285,29 @@ export function emitViolation(
 
 export function createBlockedJsonRpcError(
   ruleId: string,
-  data?: unknown
+  data?: unknown,
+  category?: ViolationCategory
 ): {
   code: number;
   message: string;
   data?: unknown;
 } {
-  return data !== undefined
-    ? {
-        code: MCP_CORDON_BLOCKED_CODE,
-        message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
-        data,
-      }
-    : {
-        code: MCP_CORDON_BLOCKED_CODE,
-        message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
-      };
+  const recoveryHint = resolveRecoveryHint({ category, ruleId });
+  let enrichedData: unknown;
+  if (data === undefined) {
+    enrichedData = { recoveryHint };
+  } else if (data !== null && typeof data === 'object' && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>;
+    enrichedData =
+      typeof rec.recoveryHint === 'string' ? rec : { ...rec, recoveryHint };
+  } else {
+    enrichedData = data;
+  }
+  return {
+    code: MCP_CORDON_BLOCKED_CODE,
+    message: `Blocked by mcp-cordon policy (rule: ${ruleId})`,
+    data: enrichedData,
+  };
 }
 
 export function resolveEffectivePathOptions(
@@ -745,7 +776,16 @@ export function checkAllowedArgKeys(
     return { allowed: true, unknownKeys: [] };
   }
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
-    return { allowed: false, unknownKeys: [], invalidShape: true };
+    return {
+      allowed: false,
+      unknownKeys: [],
+      invalidShape: true,
+      recoveryHint: resolveRecoveryHint({
+        category: 'tool',
+        reason: 'unknown_arg_key',
+        ruleId: 'unknown_arg_key',
+      }),
+    };
   }
   const allowedSet = new Set(allowedArgKeys);
   const unknownKeys: string[] = [];
@@ -755,7 +795,15 @@ export function checkAllowedArgKeys(
     }
   }
   if (unknownKeys.length > 0) {
-    return { allowed: false, unknownKeys };
+    return {
+      allowed: false,
+      unknownKeys,
+      recoveryHint: resolveRecoveryHint({
+        category: 'tool',
+        reason: 'unknown_arg_key',
+        ruleId: 'unknown_arg_key',
+      }),
+    };
   }
   return { allowed: true, unknownKeys: [] };
 }

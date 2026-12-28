@@ -7,7 +7,7 @@
  * Core `inspectDownload` and `detectMagicFileType` remain strictly zero-I/O.
  */
 
-import { lstatSync } from 'node:fs';
+import { closeSync, constants as fsConstants, lstatSync, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { Transform, type TransformCallback } from 'node:stream';
 import {
@@ -16,6 +16,7 @@ import {
   SymlinkLoopError,
   type PathDenyReason,
 } from './paths.js';
+import { resolveRecoveryHint } from './recovery.js';
 
 export type DownloadVerdict = 'allow' | 'quarantine' | 'block';
 
@@ -53,6 +54,8 @@ export type DownloadReason =
   | 'invalid_size'
   | 'invalid_filename'
   | 'archive_content'
+  | 'archive_bomb'
+  | 'zip_slip'
   | 'ole_compound_content'
   | 'content_type_not_allowed'
   | 'extension_not_allowed';
@@ -83,6 +86,12 @@ export interface DownloadPolicyOptions {
   archiveAction?: DownloadVerdict;
   /** Action for non-MSI, non-spoofed OLE2 compound files (e.g. legacy `.doc`/`.xls`). Defaults to `'quarantine'`. */
   oleAction?: DownloadVerdict;
+  /** Maximum cumulative declared uncompressed bytes permitted in ZIP archive headers. Defaults to `100 * 1024 * 1024` (100 MiB). */
+  maxArchiveUncompressedBytes?: number;
+  /** Maximum compression ratio (uncompressed / compressed) permitted in ZIP archive headers. Defaults to `100`. */
+  maxArchiveCompressionRatio?: number;
+  /** Maximum number of entries permitted in a ZIP archive. Defaults to `10_000`. */
+  maxArchiveEntries?: number;
 }
 
 export interface DownloadInspectionResult {
@@ -95,6 +104,8 @@ export interface DownloadInspectionResult {
   readonly normalizedContentType?: string;
   readonly extension?: string;
   readonly byteLength?: number;
+  /** Actionable, zero-echo SteerGen recovery hint populated whenever verdict !== 'allow'. */
+  readonly recoveryHint?: string;
 }
 
 export interface SanitizedDownloadTarget {
@@ -103,11 +114,26 @@ export interface SanitizedDownloadTarget {
   resolvedPath?: string;
   reason?: DownloadReason | PathDenyReason;
   ruleId?: string;
+  recoveryHint?: string;
+}
+
+export interface SafeDownloadWriteResult {
+  readonly allowed: boolean;
+  readonly written: boolean;
+  /** Hard invariant: written downloads are created mode 0o600 (non-executable) and NEVER auto-executed. */
+  readonly autoExecute: false;
+  readonly safeFilename?: string;
+  readonly resolvedPath?: string;
+  readonly inspection?: DownloadInspectionResult;
+  readonly reason?: DownloadReason | PathDenyReason;
+  readonly ruleId?: string;
+  readonly recoveryHint?: string;
 }
 
 export class DownloadSizeLimitError extends Error {
   public readonly maxBytes: number;
   public readonly bytesReceived: number;
+  public readonly recoveryHint: string;
   public readonly code = 'MCP_CORDON_DOWNLOAD_SIZE_EXCEEDED';
 
   constructor(maxBytes: number, bytesReceived: number, message?: string) {
@@ -118,6 +144,11 @@ export class DownloadSizeLimitError extends Error {
     this.name = 'DownloadSizeLimitError';
     this.maxBytes = maxBytes;
     this.bytesReceived = bytesReceived;
+    this.recoveryHint = resolveRecoveryHint({
+      category: 'download',
+      reason: 'max_bytes_exceeded',
+      ruleId: 'download_max_bytes_exceeded',
+    });
   }
 }
 
@@ -132,6 +163,9 @@ export interface DownloadSizeLimiter {
 }
 
 export const DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO = 100;
+export const DEFAULT_MAX_ARCHIVE_ENTRIES = 10_000;
 
 const EXECUTABLE_MAGIC_TYPES = new Set<MagicFileType>([
   'elf',
@@ -565,6 +599,346 @@ const UNICODE_DANGEROUS_NORMALIZED_RE = /[\/\\.:<>\x00-\x1f\x7f]/;
 const UNICODE_EXTRA_LOOKALIKE_RE = /[\u3002\uff61\u2215\u2216\u29f5]/;
 const ILLEGAL_FILENAME_CHARS_RE = /["<>|?*;]/;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const ZIP_DRIVE_LETTER_RE = /^[a-zA-Z]:/;
+const ZIP_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+
+function hasBidiOrInvisibleChar(value: string): boolean {
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (
+      cp === 0x061c ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      cp === 0x00ad ||
+      cp === 0x034f ||
+      cp === 0x180e ||
+      (cp >= 0x200b && cp <= 0x200d) ||
+      (cp >= 0x2060 && cp <= 0x2064) ||
+      cp === 0xfeff ||
+      (cp >= 0xe0000 && cp <= 0xe007f)
+    ) {
+      return true;
+    }
+    i += step;
+  }
+  return false;
+}
+
+function readUint16LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset]! | (bytes[offset + 1]! << 8);
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  );
+}
+
+function readUint64LEBigInt(bytes: Uint8Array, offset: number): bigint {
+  const lo = BigInt(readUint32LE(bytes, offset));
+  const hi = BigInt(readUint32LE(bytes, offset + 4));
+  return (hi << 32n) | lo;
+}
+
+function parseZip64Sizes(
+  bytes: Uint8Array,
+  extraOffset: number,
+  extraLen: number,
+  rawUncompressed: number,
+  rawCompressed: number
+): { uncompressed: bigint; compressed: bigint; found: boolean } {
+  let pos = extraOffset;
+  const end = Math.min(bytes.length, extraOffset + extraLen);
+  while (pos + 4 <= end) {
+    const headerId = readUint16LE(bytes, pos);
+    const dataSize = readUint16LE(bytes, pos + 2);
+    pos += 4;
+    if (pos + dataSize > end) break;
+    if (headerId === 0x0001) {
+      let cur = pos;
+      let uncompressed = BigInt(rawUncompressed);
+      let compressed = BigInt(rawCompressed);
+      if (rawUncompressed === 0xffffffff) {
+        if (cur + 8 > pos + dataSize) return { uncompressed: 0n, compressed: 0n, found: false };
+        uncompressed = readUint64LEBigInt(bytes, cur);
+        cur += 8;
+      }
+      if (rawCompressed === 0xffffffff) {
+        if (cur + 8 > pos + dataSize) return { uncompressed: 0n, compressed: 0n, found: false };
+        compressed = readUint64LEBigInt(bytes, cur);
+      }
+      return { uncompressed, compressed, found: true };
+    }
+    pos += dataSize;
+  }
+  return { uncompressed: BigInt(rawUncompressed), compressed: BigInt(rawCompressed), found: false };
+}
+
+function isZipSlipEntryName(nameBytes: Uint8Array, utf8Flag: boolean): boolean {
+  let name: string;
+  try {
+    name = UTF8_FATAL_DECODER.decode(nameBytes);
+  } catch {
+    if (utf8Flag) {
+      return true;
+    }
+    // Fallback Latin-1 decode for legacy non-UTF8 ZIP entries; still check traversal & controls.
+    let out = '';
+    for (let i = 0; i < nameBytes.length; i++) {
+      out += String.fromCharCode(nameBytes[i]!);
+    }
+    name = out;
+  }
+
+  if (
+    name.length === 0 ||
+    name.includes('\0') ||
+    ZIP_CONTROL_CHAR_RE.test(name) ||
+    hasBidiOrInvisibleChar(name) ||
+    name.startsWith('/') ||
+    name.startsWith('\\') ||
+    ZIP_DRIVE_LETTER_RE.test(name)
+  ) {
+    return true;
+  }
+  const normalized = name.replace(/\\/g, '/');
+  for (const seg of normalized.split('/')) {
+    if (seg === '..') {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface ZipHeaderInspectionFinding {
+  reason: 'archive_bomb' | 'zip_slip';
+  ruleId: string;
+}
+
+/**
+ * Strictly linear-time O(N), zero-decompression ZIP header inspector.
+ * Detects zip bombs (excessive uncompressed size, high compression ratio, excessive entry count,
+ * ZIP64 oversized sentinels) and zip-slip entry paths without ever decompressing archive payloads.
+ */
+function inspectZipArchiveHeaders(
+  bytes: Uint8Array,
+  maxUncompressedBytes: number,
+  maxCompressionRatio: number,
+  maxEntries: number
+): ZipHeaderInspectionFinding[] {
+  const findings: ZipHeaderInspectionFinding[] = [];
+  const push = (reason: 'archive_bomb' | 'zip_slip', ruleId: string): void => {
+    if (!findings.some((f) => f.ruleId === ruleId)) {
+      findings.push({ reason, ruleId });
+    }
+  };
+
+  if (bytes.byteLength < 30) {
+    return findings;
+  }
+
+  const maxUncompBig = BigInt(Math.max(0, Math.floor(maxUncompressedBytes)));
+  const maxRatioBig = BigInt(Math.max(1, Math.floor(maxCompressionRatio)));
+  const maxEntriesSafe = Math.max(0, Math.floor(maxEntries));
+
+  const checkSizes = (
+    method: number,
+    flags: number,
+    rawUncompressed: number,
+    rawCompressed: number,
+    extraOffset: number,
+    extraLen: number,
+    totalUncompressedRef: { value: bigint }
+  ): void => {
+    let uncompressed = BigInt(rawUncompressed);
+    let compressed = BigInt(rawCompressed);
+    if (rawUncompressed === 0xffffffff || rawCompressed === 0xffffffff) {
+      const z64 = parseZip64Sizes(
+        bytes,
+        extraOffset,
+        extraLen,
+        rawUncompressed,
+        rawCompressed
+      );
+      if (!z64.found) {
+        push('archive_bomb', 'download_archive_bomb_zip64_overflow');
+        return;
+      }
+      uncompressed = z64.uncompressed;
+      compressed = z64.compressed;
+    }
+
+    totalUncompressedRef.value += uncompressed;
+    if (uncompressed > maxUncompBig || totalUncompressedRef.value > maxUncompBig) {
+      push('archive_bomb', 'download_archive_bomb_uncompressed_size');
+    }
+
+    const usesDataDescriptor = (flags & 0x08) !== 0;
+    if (!usesDataDescriptor || uncompressed > 0n || compressed > 0n) {
+      if (method !== 0 && compressed === 0n && uncompressed > 0n) {
+        push('archive_bomb', 'download_archive_bomb_ratio');
+      } else if (
+        uncompressed > 65536n &&
+        compressed > 0n &&
+        uncompressed > compressed * maxRatioBig
+      ) {
+        push('archive_bomb', 'download_archive_bomb_ratio');
+      }
+    }
+  };
+
+  // 1. Search backward (bounded to max 65557 bytes per ZIP spec) for EOCD signature PK\x05\x06.
+  const minEocdPos = Math.max(0, bytes.byteLength - 65557);
+  let eocdPos = -1;
+  for (let i = bytes.byteLength - 22; i >= minEocdPos; i--) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x05 &&
+      bytes[i + 3] === 0x06
+    ) {
+      const commentLen = readUint16LE(bytes, i + 20);
+      if (i + 22 + commentLen === bytes.byteLength) {
+        eocdPos = i;
+        break;
+      }
+    }
+  }
+
+  const totalUncompressedRef = { value: 0n };
+
+  if (eocdPos !== -1) {
+    const totalEntries = readUint16LE(bytes, eocdPos + 10);
+    const cdSize = readUint32LE(bytes, eocdPos + 12);
+    const cdOffset = readUint32LE(bytes, eocdPos + 16);
+
+    if (totalEntries > maxEntriesSafe && totalEntries !== 0xffff) {
+      push('archive_bomb', 'download_archive_bomb_entry_count');
+    }
+
+    if (cdOffset <= bytes.byteLength && cdSize <= bytes.byteLength - cdOffset) {
+      const cdEnd = cdOffset + cdSize;
+      let pos = cdOffset;
+      let count = 0;
+      while (pos + 46 <= cdEnd) {
+        if (
+          bytes[pos] !== 0x50 ||
+          bytes[pos + 1] !== 0x4b ||
+          bytes[pos + 2] !== 0x01 ||
+          bytes[pos + 3] !== 0x02
+        ) {
+          break;
+        }
+        count++;
+        if (count > maxEntriesSafe) {
+          push('archive_bomb', 'download_archive_bomb_entry_count');
+          break;
+        }
+        const flags = readUint16LE(bytes, pos + 8);
+        const method = readUint16LE(bytes, pos + 10);
+        const rawCompressed = readUint32LE(bytes, pos + 20);
+        const rawUncompressed = readUint32LE(bytes, pos + 24);
+        const nameLen = readUint16LE(bytes, pos + 28);
+        const extraLen = readUint16LE(bytes, pos + 30);
+        const commentLen = readUint16LE(bytes, pos + 32);
+        const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+        if (nextPos > cdEnd || nextPos <= pos) {
+          break;
+        }
+
+        const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
+        if (isZipSlipEntryName(nameBytes, (flags & 0x0800) !== 0)) {
+          push('zip_slip', 'download_zip_slip_entry');
+        }
+
+        checkSizes(
+          method,
+          flags,
+          rawUncompressed,
+          rawCompressed,
+          pos + 46 + nameLen,
+          extraLen,
+          totalUncompressedRef
+        );
+        pos = nextPos;
+      }
+      return findings;
+    }
+  }
+
+  // 2. Fallback: strictly linear walk over Local File Headers (PK\x03\x04) when no EOCD is present.
+  let offset = 0;
+  let count = 0;
+  while (offset + 30 <= bytes.byteLength) {
+    if (
+      bytes[offset] !== 0x50 ||
+      bytes[offset + 1] !== 0x4b ||
+      bytes[offset + 2] !== 0x03 ||
+      bytes[offset + 3] !== 0x04
+    ) {
+      break;
+    }
+    count++;
+    if (count > maxEntriesSafe) {
+      push('archive_bomb', 'download_archive_bomb_entry_count');
+      break;
+    }
+    const flags = readUint16LE(bytes, offset + 6);
+    const method = readUint16LE(bytes, offset + 8);
+    const rawCompressed = readUint32LE(bytes, offset + 18);
+    const rawUncompressed = readUint32LE(bytes, offset + 22);
+    const nameLen = readUint16LE(bytes, offset + 26);
+    const extraLen = readUint16LE(bytes, offset + 28);
+    const dataStart = offset + 30 + nameLen + extraLen;
+    if (dataStart > bytes.byteLength) {
+      // Truncated local header: still validate sizes if header fields were readable.
+      checkSizes(
+        method,
+        flags,
+        rawUncompressed,
+        rawCompressed,
+        offset + 30 + nameLen,
+        Math.max(0, Math.min(extraLen, bytes.byteLength - (offset + 30 + nameLen))),
+        totalUncompressedRef
+      );
+      break;
+    }
+
+    const nameBytes = bytes.subarray(offset + 30, offset + 30 + nameLen);
+    if (isZipSlipEntryName(nameBytes, (flags & 0x0800) !== 0)) {
+      push('zip_slip', 'download_zip_slip_entry');
+    }
+
+    checkSizes(
+      method,
+      flags,
+      rawUncompressed,
+      rawCompressed,
+      offset + 30 + nameLen,
+      extraLen,
+      totalUncompressedRef
+    );
+
+    if ((flags & 0x08) !== 0 || rawCompressed === 0xffffffff) {
+      // Data descriptor / unknown compressed extent without EOCD: stop linear walk safely.
+      break;
+    }
+    const nextOffset = dataStart + rawCompressed;
+    if (nextOffset <= offset || nextOffset > bytes.byteLength) {
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  return findings;
+}
 
 function decodePercentRunsStrictUtf8(input: string): string | null {
   let failed = false;
@@ -643,6 +1017,10 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
 
   if (CONTROL_OR_CRLF_RE.test(rawName)) {
     pushRule('download_control_char_filename');
+  }
+
+  if (hasBidiOrInvisibleChar(rawName)) {
+    pushRule('download_bidi_or_invisible_filename');
   }
 
   if (
@@ -733,7 +1111,13 @@ function inspectFilenameCandidate(rawName: string): FilenameInspectionSummary {
       ) {
         pushRule('download_encoded_filename');
       }
+      if (hasBidiOrInvisibleChar(current)) {
+        pushRule('download_bidi_or_invisible_filename');
+      }
       const nfkcCurrent = current.normalize('NFKC');
+      if (hasBidiOrInvisibleChar(current)) {
+        pushRule('download_bidi_or_invisible_filename');
+      }
       if (hasUnicodeFilenameSpoof(current)) {
         pushRule('download_unicode_spoof_filename');
         pushExt(extractExtensionFromName(nfkcCurrent));
@@ -929,6 +1313,9 @@ function parseContentDisposition(header: string): {
   if (CONTROL_OR_CRLF_RE.test(header)) {
     pushRule('download_control_char_filename');
   }
+  if (hasBidiOrInvisibleChar(header)) {
+    pushRule('download_bidi_or_invisible_filename');
+  }
 
   const continuations = new Map<number, { encoded: boolean; rawVal: string }>();
 
@@ -1048,6 +1435,9 @@ function inspectUrlFilenameSegment(rawUrl: string): FilenameInspectionSummary {
   if (CONTROL_OR_CRLF_RE.test(rawUrl)) {
     pushRule('download_control_char_filename');
   }
+  if (hasBidiOrInvisibleChar(rawUrl)) {
+    pushRule('download_bidi_or_invisible_filename');
+  }
 
   let clean = rawUrl.trim();
   const qIdx = clean.indexOf('?');
@@ -1123,6 +1513,9 @@ function inspectUrlFilenameSegment(rawUrl: string): FilenameInspectionSummary {
         /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(current)
       ) {
         pushRule('download_encoded_filename');
+      }
+      if (hasBidiOrInvisibleChar(current)) {
+        pushRule('download_bidi_or_invisible_filename');
       }
       if (hasUnicodeFilenameSpoof(current)) {
         pushRule('download_unicode_spoof_filename');
@@ -1455,6 +1848,24 @@ export function inspectDownload(
     );
   }
 
+  // 5b. Zero-decompression O(N) ZIP archive bomb & zip-slip header inspection
+  if (detectedType === 'zip' && input.bytes !== undefined && input.bytes.byteLength >= 30) {
+    const maxUncompressed =
+      policy.maxArchiveUncompressedBytes ?? DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES;
+    const maxRatio =
+      policy.maxArchiveCompressionRatio ?? DEFAULT_MAX_ARCHIVE_COMPRESSION_RATIO;
+    const maxEntries = policy.maxArchiveEntries ?? DEFAULT_MAX_ARCHIVE_ENTRIES;
+    const zipFindings = inspectZipArchiveHeaders(
+      input.bytes,
+      maxUncompressed,
+      maxRatio,
+      maxEntries
+    );
+    for (const zf of zipFindings) {
+      addFinding(zf.reason, zf.ruleId, 'block');
+    }
+  }
+
   // 6. Archive & OLE2 handling (non-spoofed)
   const isArchiveDetected =
     (detectedType !== undefined && ARCHIVE_MAGIC_TYPES.has(detectedType)) ||
@@ -1526,6 +1937,15 @@ export function inspectDownload(
     }
   }
 
+  const recoveryHint =
+    verdict === 'allow'
+      ? undefined
+      : resolveRecoveryHint({
+          category: 'download',
+          reason: reasons[0],
+          ruleId: ruleIds[0],
+        });
+
   return {
     verdict,
     autoExecute: false,
@@ -1535,12 +1955,29 @@ export function inspectDownload(
     ...(normalizedContentType !== undefined ? { normalizedContentType } : {}),
     ...(extension !== undefined ? { extension } : {}),
     ...(effectiveByteLength !== undefined ? { byteLength: effectiveByteLength } : {}),
+    ...(recoveryHint !== undefined ? { recoveryHint } : {}),
+  };
+}
+
+function denySanitizedTarget(
+  reason: DownloadReason | PathDenyReason,
+  ruleId: string
+): SanitizedDownloadTarget {
+  return {
+    allowed: false,
+    reason,
+    ruleId,
+    recoveryHint: resolveRecoveryHint({
+      category: 'download',
+      reason,
+      ruleId,
+    }),
   };
 }
 
 /**
  * Validates and confines a download filename strictly inside `targetRoot` using symlink-safe
- * realpath resolution from `paths`. Fails closed on traversal, control/CRLF chars, Windows reserved
+ * realpath resolution from `paths`. Fails closed on traversal, control/CRLF/bidi chars, Windows reserved
  * or 8.3 short names, percent-encoded extensions, Unicode NFKC spoofs, deny-glob matches,
  * symlink escapes, or existing symlink targets.
  */
@@ -1553,36 +1990,33 @@ export function sanitizeDownloadTarget(
     targetRoot.trim().length === 0 ||
     hasNullByte(targetRoot)
   ) {
-    return {
-      allowed: false,
-      reason: 'outside_allow_roots',
-      ruleId: 'download_invalid_target_root',
-    };
+    return denySanitizedTarget('outside_allow_roots', 'download_invalid_target_root');
   }
 
   if (typeof filename !== 'string' || filename.length === 0) {
-    return {
-      allowed: false,
-      reason: 'invalid_filename',
-      ruleId: 'download_invalid_filename',
-    };
+    return denySanitizedTarget('invalid_filename', 'download_invalid_filename');
   }
 
   if (filename !== filename.trim() || /[. ]+$/.test(filename)) {
-    return {
-      allowed: false,
-      reason: 'invalid_filename',
-      ruleId: 'download_invalid_filename',
-    };
+    return denySanitizedTarget('invalid_filename', 'download_invalid_filename');
   }
 
   const fnSummary = inspectFilenameCandidate(filename);
   if (fnSummary.invalidRuleIds.length > 0) {
-    return {
-      allowed: false,
-      reason: 'invalid_filename',
-      ruleId: fnSummary.invalidRuleIds[0]!,
-    };
+    return denySanitizedTarget('invalid_filename', fnSummary.invalidRuleIds[0]!);
+  }
+
+  // Reject a symlinked targetRoot leaf directly.
+  try {
+    const rootStat = lstatSync(targetRoot);
+    if (rootStat.isSymbolicLink()) {
+      return denySanitizedTarget('outside_allow_roots', 'download_symlink_target');
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      return denySanitizedTarget('symlink_loop', 'path_symlink_loop');
+    }
   }
 
   let resolvedRoot: string;
@@ -1593,17 +2027,9 @@ export function sanitizeDownloadTarget(
       err instanceof SymlinkLoopError ||
       (err as NodeJS.ErrnoException)?.code === 'ELOOP'
     ) {
-      return {
-        allowed: false,
-        reason: 'symlink_loop',
-        ruleId: 'path_symlink_loop',
-      };
+      return denySanitizedTarget('symlink_loop', 'path_symlink_loop');
     }
-    return {
-      allowed: false,
-      reason: 'outside_allow_roots',
-      ruleId: 'download_invalid_target_root',
-    };
+    return denySanitizedTarget('outside_allow_roots', 'download_invalid_target_root');
   }
 
   const candidatePath = join(resolvedRoot, filename);
@@ -1612,20 +2038,12 @@ export function sanitizeDownloadTarget(
   try {
     const st = lstatSync(candidatePath);
     if (st.isSymbolicLink()) {
-      return {
-        allowed: false,
-        reason: 'outside_allow_roots',
-        ruleId: 'download_symlink_target',
-      };
+      return denySanitizedTarget('outside_allow_roots', 'download_symlink_target');
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ELOOP') {
-      return {
-        allowed: false,
-        reason: 'symlink_loop',
-        ruleId: 'path_symlink_loop',
-      };
+      return denySanitizedTarget('symlink_loop', 'path_symlink_loop');
     }
     // ENOENT / ENOTDIR is expected for a new download target.
   }
@@ -1637,17 +2055,116 @@ export function sanitizeDownloadTarget(
   });
 
   if (!pathCheck.allowed || !pathCheck.resolvedPath) {
-    return {
-      allowed: false,
-      reason: pathCheck.reason ?? 'outside_allow_roots',
-      ruleId: pathCheck.ruleId ?? 'path_outside_allow_roots',
-    };
+    return denySanitizedTarget(
+      pathCheck.reason ?? 'outside_allow_roots',
+      pathCheck.ruleId ?? 'path_outside_allow_roots'
+    );
   }
 
   return {
     allowed: true,
     safeFilename: filename,
     resolvedPath: pathCheck.resolvedPath,
+  };
+}
+
+/**
+ * Inspects a download payload and writes it atomically inside `targetRoot` using
+ * `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` with non-executable permissions (`0o600`),
+ * guaranteeing zero auto-execution and immunity to symlink-overwrite TOCTOU attacks.
+ */
+export function writeDownloadSafe(
+  targetRoot: string,
+  input: DownloadInspectionInput & { filename: string; bytes: Uint8Array },
+  policy: DownloadPolicyOptions = {}
+): SafeDownloadWriteResult {
+  const inspection = inspectDownload(input, policy);
+  if (inspection.verdict !== 'allow') {
+    const reason = inspection.reasons[0] ?? 'executable_magic';
+    const ruleId = inspection.ruleIds[0] ?? 'download_blocked';
+    return {
+      allowed: false,
+      written: false,
+      autoExecute: false,
+      inspection,
+      reason,
+      ruleId,
+      recoveryHint:
+        inspection.recoveryHint ??
+        resolveRecoveryHint({ category: 'download', reason, ruleId }),
+    };
+  }
+
+  const target = sanitizeDownloadTarget(input.filename, targetRoot);
+  if (!target.allowed || !target.resolvedPath || !target.safeFilename) {
+    const reason = target.reason ?? 'invalid_filename';
+    const ruleId = target.ruleId ?? 'download_invalid_filename';
+    return {
+      allowed: false,
+      written: false,
+      autoExecute: false,
+      inspection,
+      reason,
+      ruleId,
+      recoveryHint:
+        target.recoveryHint ??
+        resolveRecoveryHint({ category: 'download', reason, ruleId }),
+    };
+  }
+
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+
+  let fd: number | undefined;
+  try {
+    fd = openSync(target.resolvedPath, flags, 0o600);
+    let offset = 0;
+    while (offset < input.bytes.byteLength) {
+      const written = writeSync(
+        fd,
+        input.bytes,
+        offset,
+        input.bytes.byteLength - offset
+      );
+      if (written <= 0) {
+        throw new Error('short write');
+      }
+      offset += written;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const isSymlinkErr = code === 'ELOOP' || code === 'EEXIST';
+    const reason: PathDenyReason = code === 'ELOOP' ? 'symlink_loop' : 'outside_allow_roots';
+    const ruleId = isSymlinkErr ? 'download_symlink_target' : 'download_write_failed';
+    return {
+      allowed: false,
+      written: false,
+      autoExecute: false,
+      inspection,
+      reason,
+      ruleId,
+      recoveryHint: resolveRecoveryHint({ category: 'download', reason, ruleId }),
+    };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors on cleanup
+      }
+    }
+  }
+
+  return {
+    allowed: true,
+    written: true,
+    autoExecute: false,
+    safeFilename: target.safeFilename,
+    resolvedPath: target.resolvedPath,
+    inspection,
   };
 }
 

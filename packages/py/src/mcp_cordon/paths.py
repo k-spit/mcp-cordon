@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from .recovery import resolve_recovery_hint
 from .secrets import redact_text
 
 PathDenyReason = Literal[
@@ -152,6 +153,7 @@ class PathCheckResult:
     reason: PathDenyReason | None = None
     rule_id: str | None = None
     resolved_path: str | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,7 @@ class PathViolationFinding:
     field_path: str
     reason: PathDenyReason
     rule_id: str
+    recovery_hint: str | None = None
 
 
 def coerce_path_policy_options(
@@ -834,6 +837,43 @@ def check_path(
     max_path_length: int | float | None = None,
 ) -> PathCheckResult:
     """Evaluate a path or file:/non-file URI against confinement, deny globs, and excluded projects."""
+    res = _check_path_core(
+        input_path,
+        options,
+        allow_roots=allow_roots,
+        deny_globs=deny_globs,
+        use_default_deny_globs=use_default_deny_globs,
+        case_sensitive_globs=case_sensitive_globs,
+        exclude_projects=exclude_projects,
+        base_dir=base_dir,
+        max_depth=max_depth,
+        max_path_length=max_path_length,
+    )
+    if not res.allowed and res.recovery_hint is None:
+        return dataclasses.replace(
+            res,
+            recovery_hint=resolve_recovery_hint(
+                category="project" if res.reason == "excluded_project" else "path",
+                reason=res.reason,
+                rule_id=res.rule_id,
+            ),
+        )
+    return res
+
+
+def _check_path_core(
+    input_path: str,
+    options: PathPolicyOptions | Mapping[str, Any] | None = None,
+    *,
+    allow_roots: Sequence[str] | None = None,
+    deny_globs: Sequence[str] | None = None,
+    use_default_deny_globs: bool | None = None,
+    case_sensitive_globs: bool | None = None,
+    exclude_projects: Sequence[str] | None = None,
+    base_dir: str | None = None,
+    max_depth: int | None = None,
+    max_path_length: int | float | None = None,
+) -> PathCheckResult:
     if "\x00" in input_path or _ENCODED_NULL_RE.search(input_path) is not None:
         return PathCheckResult(
             allowed=False,
@@ -1402,6 +1442,14 @@ def inspect_value_paths(
                     field_path=safe_field_path(field_path),
                     reason=result.reason,
                     rule_id=result.rule_id,
+                    recovery_hint=result.recovery_hint
+                    or resolve_recovery_hint(
+                        category=(
+                            "project" if result.reason == "excluded_project" else "path"
+                        ),
+                        reason=result.reason,
+                        rule_id=result.rule_id,
+                    ),
                 )
             )
 
@@ -1420,6 +1468,11 @@ def inspect_value_paths(
                         field_path=safe_field_path(field_path),
                         reason="invalid_uri",
                         rule_id="path_invalid_uri",
+                        recovery_hint=resolve_recovery_hint(
+                            category="path",
+                            reason="invalid_uri",
+                            rule_id="path_invalid_uri",
+                        ),
                     )
                 )
                 return
@@ -1464,6 +1517,11 @@ def inspect_value_paths(
                     field_path=safe_field_path(field_path),
                     reason="max_depth_exceeded",
                     rule_id="path_max_depth_exceeded",
+                    recovery_hint=resolve_recovery_hint(
+                        category="path",
+                        reason="max_depth_exceeded",
+                        rule_id="path_max_depth_exceeded",
+                    ),
                 )
             )
             return

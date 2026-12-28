@@ -22,6 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 from .paths import SymlinkLoopError, resolve_path_symlink_safe
 from .policy import MCP_CORDON_BLOCKED_CODE, tool_glob_to_regex
+from .recovery import resolve_recovery_hint
 from .secrets import redact_text_with_underscore_boundaries
 
 MCP_CORDON_LANE_DENIED_EXIT_CODE = 3
@@ -974,6 +975,7 @@ class LaneCheckResult:
     resolved_lane: str | None = None
     matched_path: str | None = None
     evaluated_paths: tuple[str, ...] | None = None
+    recovery_hint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -991,6 +993,8 @@ class LaneCheckResult:
             out["matchedPath"] = self.matched_path
         if self.evaluated_paths is not None:
             out["evaluatedPaths"] = list(self.evaluated_paths)
+        if self.recovery_hint is not None:
+            out["recoveryHint"] = self.recovery_hint
         return out
 
 
@@ -1002,11 +1006,15 @@ class LaneIsolationError(Exception):
         reason = (
             result.reason or "Blocked by fail-closed repo-lane isolation policy"
         )
+        hint = result.recovery_hint or resolve_recovery_hint(
+            category="lane", reason=code, rule_id=code
+        )
         super().__init__(f"Blocked by mcp-cordon lane isolation ({code}): {reason}")
         self.allowed = False
         self.code: LaneDenyCode = code
         self.rpc_code: int = MCP_CORDON_BLOCKED_CODE
         self.reason: str = reason
+        self.recovery_hint: str = hint
         self.sink: str = result.sink
         self.matched_path: str | None = result.matched_path
         self.result = LaneCheckResult(
@@ -1018,6 +1026,7 @@ class LaneIsolationError(Exception):
             resolved_lane=result.resolved_lane,
             matched_path=result.matched_path,
             evaluated_paths=result.evaluated_paths,
+            recovery_hint=hint,
         )
 
 
@@ -4200,6 +4209,21 @@ def check_lane_isolation(
     - Denied root, denied lane, denied `.git` worktree/alternates/remote, or symlink/traversal escape -> `LANE_ISOLATION_DENIED`.
     - Path outside all allowed lanes or missing verifiable context -> `LANE_UNRESOLVED_FAIL_CLOSED`.
     """
+    res = _check_lane_isolation_core(input_val, options)
+    if not res.allowed and res.recovery_hint is None:
+        return dataclasses.replace(
+            res,
+            recovery_hint=resolve_recovery_hint(
+                category="lane", reason=res.code, rule_id=res.code
+            ),
+        )
+    return res
+
+
+def _check_lane_isolation_core(
+    input_val: LaneCheckInput | Mapping[str, Any] | None,
+    options: LaneIsolationPolicyOptions | Mapping[str, Any] | None,
+) -> LaneCheckResult:
     try:
         inp = coerce_lane_check_input(input_val)
         opts = coerce_lane_isolation_policy_options(options)

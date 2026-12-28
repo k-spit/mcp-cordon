@@ -16,6 +16,7 @@ from typing import Any, Generic, Literal, Sequence, TypeVar
 
 from .audit import encode_canonical_json_string
 from .policy import MCP_CORDON_BLOCKED_CODE
+from .recovery import resolve_recovery_hint
 from .untrusted import (
     UNTRUSTED_ENVELOPE_HEADER,
     UntrustedContentEnvelope,
@@ -219,6 +220,7 @@ class TaintVerificationResult:
     reason: str | None = None
     trust_tier: TaintTrustTier | None = None
     untrusted_origin: bool | None = None
+    recovery_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -237,6 +239,9 @@ class TaintVerificationError(ValueError):
     def __init__(self, result: TaintVerificationResult) -> None:
         code: TaintDenyCode = result.code or "TAINT_METADATA_INVALID"
         reason = result.reason or "Blocked by fail-closed taint verification"
+        hint = result.recovery_hint or resolve_recovery_hint(
+            category="taint", reason=code, rule_id=code
+        )
         super().__init__(
             f"Blocked by mcp-cordon taint verification ({code}): {reason}"
         )
@@ -244,12 +249,14 @@ class TaintVerificationError(ValueError):
         self.code: TaintDenyCode = code
         self.rpc_code: int = MCP_CORDON_BLOCKED_CODE
         self.reason = reason
+        self.recovery_hint: str = hint
         self.result = TaintVerificationResult(
             valid=False,
             code=code,
             reason=reason,
             trust_tier=result.trust_tier,
             untrusted_origin=result.untrusted_origin,
+            recovery_hint=hint,
         )
 
 
@@ -290,6 +297,9 @@ def _fail(
         reason=reason,
         trust_tier=trust_tier,
         untrusted_origin=untrusted_origin,
+        recovery_hint=resolve_recovery_hint(
+            category="taint", reason=code, rule_id=code
+        ),
     )
 
 

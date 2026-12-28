@@ -27,6 +27,7 @@ import {
   type OutboundUrlPolicy,
 } from './egress.js';
 import { checkPath } from './paths.js';
+import { resolveRecoveryHint } from './recovery.js';
 import {
   checkAllowedArgKeys,
   MCP_CORDON_BLOCKED_CODE,
@@ -158,6 +159,7 @@ export interface CapabilityDecision {
   readonly violations: readonly CapabilityViolation[];
   readonly timestamp: string;
   readonly auditEvent: AuditEventInput;
+  readonly recoveryHint?: string;
 }
 
 export class CapabilityDeniedError extends Error {
@@ -166,6 +168,7 @@ export class CapabilityDeniedError extends Error {
   public readonly rpcCode: number = MCP_CORDON_BLOCKED_CODE;
   public readonly ruleId: string;
   public readonly reason: string;
+  public readonly recoveryHint: string;
   public readonly decision: CapabilityDecision;
 
   constructor(decision: CapabilityDecision) {
@@ -176,6 +179,13 @@ export class CapabilityDeniedError extends Error {
     this.code = code;
     this.ruleId = decision.ruleId;
     this.reason = reason;
+    this.recoveryHint =
+      decision.recoveryHint ??
+      resolveRecoveryHint({
+        category: 'capability',
+        reason: code,
+        ruleId: decision.ruleId,
+      });
     this.decision = decision;
   }
 }
@@ -1142,6 +1152,13 @@ function makeDecision(params: {
     timestamp: params.timestamp,
     toolName: safeToolName,
   };
+  const recoveryHint = params.allowed
+    ? undefined
+    : resolveRecoveryHint({
+        category: primary?.category ?? 'capability',
+        reason: primary?.code,
+        ruleId: primary?.ruleId ?? ruleId,
+      });
   return {
     allowed: params.allowed,
     decision: params.allowed ? 'allow' : 'deny',
@@ -1155,6 +1172,7 @@ function makeDecision(params: {
     violations: params.violations,
     timestamp: params.timestamp,
     auditEvent,
+    ...(recoveryHint !== undefined ? { recoveryHint } : {}),
   };
 }
 

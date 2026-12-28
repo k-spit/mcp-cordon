@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { encodeCanonicalJsonString } from './audit.js';
 import { MCP_CORDON_BLOCKED_CODE } from './policy.js';
+import { resolveRecoveryHint } from './recovery.js';
 import {
   hasInvisibleCharacters,
   UNTRUSTED_ENVELOPE_HEADER,
@@ -168,6 +169,7 @@ export interface TaintVerificationResult {
   readonly reason?: string;
   readonly trustTier?: TaintTrustTier;
   readonly untrustedOrigin?: boolean;
+  readonly recoveryHint?: string;
 }
 
 export interface NestedTaintScanResult {
@@ -184,20 +186,26 @@ export class TaintVerificationError extends Error {
   public readonly code: TaintDenyCode;
   public readonly rpcCode: number = MCP_CORDON_BLOCKED_CODE;
   public readonly reason: string;
+  public readonly recoveryHint: string;
   public readonly result: TaintVerificationResult;
 
   constructor(result: TaintVerificationResult) {
     const code: TaintDenyCode = result.code ?? 'TAINT_METADATA_INVALID';
     const reason = result.reason ?? 'Blocked by fail-closed taint verification';
+    const recoveryHint =
+      result.recoveryHint ??
+      resolveRecoveryHint({ category: 'taint', reason: code, ruleId: code });
     super(`Blocked by mcp-cordon taint verification (${code}): ${reason}`);
     this.name = 'TaintVerificationError';
     this.code = code;
     this.reason = reason;
+    this.recoveryHint = recoveryHint;
     this.result = {
       ...result,
       valid: false,
       code,
       reason,
+      recoveryHint,
     };
   }
 }
@@ -284,6 +292,7 @@ function fail(
     ...(extra?.untrustedOrigin !== undefined
       ? { untrustedOrigin: extra.untrustedOrigin }
       : {}),
+    recoveryHint: resolveRecoveryHint({ category: 'taint', reason: code, ruleId: code }),
   };
 }
 

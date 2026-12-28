@@ -1,6 +1,7 @@
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, parse, posix as posixPath, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveRecoveryHint } from './recovery.js';
 
 export type PathDenyReason =
   | 'null_byte'
@@ -36,12 +37,14 @@ export interface PathCheckResult {
   reason?: PathDenyReason;
   ruleId?: string;
   resolvedPath?: string;
+  recoveryHint?: string;
 }
 
 export interface PathViolationFinding {
   fieldPath: string;
   reason: PathDenyReason;
   ruleId: string;
+  recoveryHint?: string;
 }
 
 export class SymlinkLoopError extends Error {
@@ -553,6 +556,24 @@ export function checkPath(
   inputPath: string,
   options?: PathPolicyOptions
 ): PathCheckResult {
+  const res = checkPathCore(inputPath, options);
+  if (!res.allowed && res.recoveryHint === undefined) {
+    return {
+      ...res,
+      recoveryHint: resolveRecoveryHint({
+        category: res.reason === 'excluded_project' ? 'project' : 'path',
+        reason: res.reason,
+        ruleId: res.ruleId,
+      }),
+    };
+  }
+  return res;
+}
+
+function checkPathCore(
+  inputPath: string,
+  options?: PathPolicyOptions
+): PathCheckResult {
   // 1. Immediate null-byte rejection (raw and percent-encoded)
   if (inputPath.includes('\0') || /%(?:25)*00/i.test(inputPath)) {
     return {
@@ -1004,6 +1025,13 @@ export function inspectValuePaths(
         fieldPath,
         reason: result.reason,
         ruleId: result.ruleId,
+        recoveryHint:
+          result.recoveryHint ??
+          resolveRecoveryHint({
+            category: result.reason === 'excluded_project' ? 'project' : 'path',
+            reason: result.reason,
+            ruleId: result.ruleId,
+          }),
       });
     }
   }
@@ -1030,6 +1058,11 @@ export function inspectValuePaths(
         fieldPath,
         reason: 'max_depth_exceeded',
         ruleId: 'path_max_depth_exceeded',
+        recoveryHint: resolveRecoveryHint({
+          category: 'path',
+          reason: 'max_depth_exceeded',
+          ruleId: 'path_max_depth_exceeded',
+        }),
       });
       return;
     }
