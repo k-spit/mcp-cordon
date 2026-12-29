@@ -467,7 +467,7 @@ def resolve_recovery_hint(
 
         if rule_base.startswith("pi_"):
             return RECOVERY_HINTS["injection"]
-        if rule_base == "untrusted_max_depth_exceeded":
+        if rule_base in ("untrusted_max_depth_exceeded", "max_scan_depth_exceeded"):
             return RECOVERY_HINTS["max_depth_exceeded"]
         if rule_base == "secret_detected":
             return RECOVERY_HINTS["secret"]

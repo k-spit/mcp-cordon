@@ -400,7 +400,10 @@ export function resolveRecoveryHint(query: RecoveryHintQuery): string {
     if (ruleBase.startsWith('pi_')) {
       return RECOVERY_HINTS['injection']!;
     }
-    if (ruleBase === 'untrusted_max_depth_exceeded') {
+    if (
+      ruleBase === 'untrusted_max_depth_exceeded' ||
+      ruleBase === 'max_scan_depth_exceeded'
+    ) {
       return RECOVERY_HINTS['max_depth_exceeded']!;
     }
     if (ruleBase === 'secret_detected') {

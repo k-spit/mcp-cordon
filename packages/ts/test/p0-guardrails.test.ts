@@ -1058,6 +1058,7 @@ describe('P0 Security Hardening: SSRF, Download Inspection, Prompt Injection & S
         ['path_unicode_compatibility', RECOVERY_HINTS['invalid_uri']!],
         ['path_unresolvable', RECOVERY_HINTS['outside_allow_roots']!],
         ['untrusted_max_depth_exceeded', RECOVERY_HINTS['max_depth_exceeded']!],
+        ['max_scan_depth_exceeded', RECOVERY_HINTS['max_depth_exceeded']!],
         ['secret_detected', RECOVERY_HINTS['secret']!],
       ];
       for (const [ruleId, expected] of specificMappings) {
@@ -1164,6 +1165,42 @@ describe('P0 Security Hardening: SSRF, Download Inspection, Prompt Injection & S
         `Recovery hint: ${RECOVERY_HINTS['max_response_bytes']}`
       );
       expect(outSizeText).not.toContain('x'.repeat(50));
+
+      // 5. Live secret-scanner depth block returns max_depth_exceeded hint (not secret removal hint)
+      let deep: unknown = 'leaf';
+      for (let i = 0; i < 70; i++) {
+        deep = { nested: deep };
+      }
+      const depthSecretGuard = createMessageGuard({
+        paths: false,
+        secrets: { mode: 'block' },
+      });
+      const depthWithId = depthSecretGuard.inspectOutbound({
+        jsonrpc: '2.0',
+        id: 103,
+        result: { content: [{ type: 'text', text: 'ok' }], extra: deep },
+      }) as { error?: { message?: string; data?: Record<string, unknown> } };
+      expect(depthWithId.error?.message).toBe(
+        'Blocked by mcp-cordon policy (rule: max_scan_depth_exceeded)'
+      );
+      expect(depthWithId.error?.data?.recoveryHint).toBe(
+        RECOVERY_HINTS['max_depth_exceeded']
+      );
+      expect(depthWithId.error?.data?.recoveryHint).not.toBe(
+        RECOVERY_HINTS['secret']
+      );
+
+      const depthNoId = depthSecretGuard.inspectOutbound({
+        jsonrpc: '2.0',
+        result: { content: [{ type: 'text', text: 'ok' }], extra: deep },
+      });
+      const depthNoIdText = (
+        depthNoId.result as { content: Array<{ text: string }> }
+      ).content[0]!.text;
+      expect(depthNoIdText).toContain(
+        `Recovery hint: ${RECOVERY_HINTS['max_depth_exceeded']}`
+      );
+      expect(depthNoIdText).not.toContain(RECOVERY_HINTS['secret']!);
     });
   });
 });

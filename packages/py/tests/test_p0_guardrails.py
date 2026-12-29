@@ -930,6 +930,7 @@ def test_miniwave3_recovery_hint_gaps_category_and_idless_notices() -> None:
         ("path_unicode_compatibility", RECOVERY_HINTS["invalid_uri"]),
         ("path_unresolvable", RECOVERY_HINTS["outside_allow_roots"]),
         ("untrusted_max_depth_exceeded", RECOVERY_HINTS["max_depth_exceeded"]),
+        ("max_scan_depth_exceeded", RECOVERY_HINTS["max_depth_exceeded"]),
         ("secret_detected", RECOVERY_HINTS["secret"]),
     )
     for rule_id, expected in specific_mappings:
@@ -1023,3 +1024,37 @@ def test_miniwave3_recovery_hint_gaps_category_and_idless_notices() -> None:
     out_size_text = out_size["result"]["content"][0]["text"]
     assert f"Recovery hint: {RECOVERY_HINTS['max_response_bytes']}" in out_size_text
     assert "x" * 50 not in out_size_text
+
+    # 5. Live secret-scanner depth block returns max_depth_exceeded hint (not secret removal hint)
+    deep: Any = "leaf"
+    for _ in range(70):
+        deep = {"nested": deep}
+    depth_secret_guard = create_message_guard(
+        {"paths": False, "secrets": {"mode": "block"}}
+    )
+    depth_with_id = depth_secret_guard.inspect_outbound(
+        {
+            "jsonrpc": "2.0",
+            "id": 103,
+            "result": {"content": [{"type": "text", "text": "ok"}], "extra": deep},
+        }
+    )
+    assert (
+        depth_with_id["error"]["message"]
+        == "Blocked by mcp-cordon policy (rule: max_scan_depth_exceeded)"
+    )
+    assert (
+        depth_with_id["error"]["data"]["recoveryHint"]
+        == RECOVERY_HINTS["max_depth_exceeded"]
+    )
+    assert depth_with_id["error"]["data"]["recoveryHint"] != RECOVERY_HINTS["secret"]
+
+    depth_no_id = depth_secret_guard.inspect_outbound(
+        {
+            "jsonrpc": "2.0",
+            "result": {"content": [{"type": "text", "text": "ok"}], "extra": deep},
+        }
+    )
+    depth_no_id_text = depth_no_id["result"]["content"][0]["text"]
+    assert f"Recovery hint: {RECOVERY_HINTS['max_depth_exceeded']}" in depth_no_id_text
+    assert RECOVERY_HINTS["secret"] not in depth_no_id_text
