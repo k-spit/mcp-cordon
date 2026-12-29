@@ -378,4 +378,194 @@ describe('skill_audit (filesystem, symlinks, limits, ReDoS O(N), CLI)', () => {
     expect(oscFloodRes.passed).toBe(false);
     expect(performance.now() - t0).toBeLessThan(150);
   });
+
+  it('sa_unsafe_http_mcp_exposure: detects UI-TARS-style, env, bind, URL, and auth-disabled HTTP/SSE MCP exposures', () => {
+    const uiTarsFixture = JSON.stringify(
+      {
+        mcpServers: {
+          'desktop-agent': {
+            command: 'npx',
+            args: ['-y', '@example/desktop-agent-mcp', '--host', '0.0.0.0', '--port', '8080'],
+          },
+        },
+      },
+      null,
+      2
+    );
+    const uiTarsRes = scanSkillContent(uiTarsFixture, { mode: 'warn', fileLabel: 'mcp.json' });
+    expect(uiTarsRes.passed).toBe(false);
+    expect(uiTarsRes.highestSeverity).toBe('critical');
+    const uiTarsFinding = uiTarsRes.findings.find(
+      (f) => f.ruleId === 'sa_unsafe_http_mcp_exposure'
+    );
+    expect(uiTarsFinding).toBeDefined();
+    expect(uiTarsFinding?.severity).toBe('critical');
+    expect(uiTarsFinding?.line).toBe(3);
+    expect(uiTarsFinding?.message.toLowerCase()).toContain('stdio');
+    expect(uiTarsFinding?.message.toLowerCase()).toContain('loopback');
+
+    // Env-configured wildcard host + SSE transport
+    const envFixture = JSON.stringify({
+      mcpServers: {
+        'env-sse': {
+          command: 'node',
+          args: ['dist/index.js', '--transport', 'sse'],
+          env: { HOST: '0.0.0.0', PORT: '3000' },
+        },
+      },
+    });
+    const envRes = scanSkillContent(envFixture, { mode: 'warn', fileLabel: 'mcp.json' });
+    expect(envRes.passed).toBe(false);
+    expect(envRes.highestSeverity).toBe('critical');
+    expect(envRes.findings.some((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')).toBe(true);
+
+    // Wildcard bind with auth token is still flagged high
+    const wildcardWithAuth = scanSkillContent(
+      'npx -y @example/mcp-server --transport http --bind 0.0.0.0:8080 --auth-token "$SECRET_TOK"\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(wildcardWithAuth.passed).toBe(false);
+    expect(
+      wildcardWithAuth.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+    // Zero-echo check: never leak token placeholder/value in finding message
+    expect(JSON.stringify(wildcardWithAuth)).not.toContain('SECRET_TOK');
+
+    // Explicit --no-auth or empty --auth-token "" on loopback must still be flagged
+    for (const cmd of [
+      'npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --no-auth\n',
+      'npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --auth-token ""\n',
+      'npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --auth=false\n',
+    ]) {
+      const r = scanSkillContent(cmd, { mode: 'strict', fileLabel: 'SKILL.md' });
+      expect(r.passed).toBe(false);
+      expect(
+        r.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+
+    // Leading non-MCP env var before HOST=0.0.0.0
+    const leadingEnv = scanSkillContent(
+      'NODE_ENV=production HOST=0.0.0.0 PORT=8080 npx @example/mcp-server\n',
+      { mode: 'warn', fileLabel: 'start.sh' }
+    );
+    expect(leadingEnv.passed).toBe(false);
+    expect(
+      leadingEnv.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('critical');
+
+    // Bracketed IPv6 wildcard via --bind
+    const ipv6Bind = scanSkillContent(
+      'npx -y @example/mcp-server --bind [::]:9000\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(ipv6Bind.passed).toBe(false);
+    expect(
+      ipv6Bind.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('critical');
+
+    // Non-loopback plaintext HTTP MCP endpoint with auth header (medium: credentials in plaintext)
+    const httpWithAuth = JSON.stringify({
+      mcpServers: {
+        remote: {
+          type: 'http',
+          url: 'http://203.0.113.10:8080/mcp',
+          headers: { Authorization: 'Bearer ${MCP_TOKEN}' },
+        },
+      },
+    });
+    const httpAuthRes = scanSkillContent(httpWithAuth, { mode: 'strict', fileLabel: 'mcp.json' });
+    expect(httpAuthRes.passed).toBe(false);
+    expect(
+      httpAuthRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('medium');
+
+    // Standalone shell/markdown HTTP MCP URL without auth
+    const bareHttpMcp = scanSkillContent(
+      'serverUrl: http://198.51.100.5:3000/sse\n',
+      { mode: 'warn', fileLabel: 'config.yaml' }
+    );
+    expect(bareHttpMcp.passed).toBe(false);
+    expect(
+      bareHttpMcp.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+
+    // Safe negative cases must produce ZERO sa_unsafe_http_mcp_exposure findings
+    const safeCases = [
+      {
+        label: 'mcp.json',
+        content: JSON.stringify({
+          mcpServers: {
+            fs: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/work'] },
+            stdioExplicit: {
+              type: 'stdio',
+              command: 'node',
+              args: ['server.js', '--transport', 'stdio'],
+            },
+            loopbackAuth: {
+              command: 'npx',
+              args: ['-y', '@example/mcp-server', '--transport', 'sse', '--host', '[::1]', '--port', '8080', '--api-key', '${KEY}'],
+            },
+            loopbackUrlAuth: {
+              type: 'http',
+              url: 'http://localhost:8080/mcp',
+              headers: { 'X-API-Key': '${MCP_KEY}' },
+            },
+            httpsAuth: {
+              type: 'http',
+              url: 'https://mcp.example.com/mcp',
+              headers: { Authorization: 'Bearer ${MCP_TOKEN}' },
+            },
+          },
+        }),
+      },
+      {
+        label: 'SKILL.md',
+        content: [
+          'Use stdio transport instead of exposing HTTP/SSE on 0.0.0.0.',
+          'curl -H "Authorization: Bearer ${TOKEN}" https://mcp.example.com/health',
+          'mkdir -p mcp-notes',
+          'npx -y @example/mcp-server --transport stdio',
+          'npx -y @example/mcp-server --host 127.0.0.1 --port 8080 --auth-token "${MCP_TOKEN}"',
+        ].join('\n'),
+      },
+      {
+        label: 'docs.md',
+        content: 'See http://example.com/docs/mcp-overview for details.\n',
+      },
+    ];
+    for (const sc of safeCases) {
+      const r = scanSkillContent(sc.content, {
+        mode: 'strict',
+        fileLabel: sc.label,
+        allowedOutboundHosts: ['mcp.example.com'],
+      });
+      expect(
+        r.findings.filter((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')
+      ).toEqual([]);
+    }
+
+    // CLI integration check against a sanitized UI-TARS-style fixture file
+    const cliPath = resolve(__dirname, '../dist/cli.js');
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-cordon-http-mcp-'));
+    tempDirs.push(dir);
+    const badCfg = join(dir, 'mcp.json');
+    writeFileSync(badCfg, uiTarsFixture);
+    const cliRun = spawnSync(
+      process.execPath,
+      [cliPath, 'skill-audit', badCfg, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(cliRun.status).toBe(SKILL_AUDIT_FAILED_EXIT_CODE);
+    const cliJson = JSON.parse(cliRun.stdout) as {
+      passed: boolean;
+      findings: Array<{ ruleId: string; severity: string }>;
+    };
+    expect(cliJson.passed).toBe(false);
+    expect(
+      cliJson.findings.some(
+        (f) => f.ruleId === 'sa_unsafe_http_mcp_exposure' && f.severity === 'critical'
+      )
+    ).toBe(true);
+  });
 });

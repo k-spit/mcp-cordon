@@ -23,7 +23,9 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
-from .egress import check_outbound_url
+from urllib.parse import urlsplit
+
+from .egress import check_ip_address, check_outbound_url
 from .secrets import scan_text
 from .untrusted import scan_prompt_injection
 
@@ -984,11 +986,935 @@ def _compute_line_col_from_offsets(
     return out
 
 
+_MCP_HTTP_TRANSPORTS = frozenset(
+    {"http", "sse", "streamable-http", "streamable_http"}
+)
+_MCP_HOST_FLAGS = frozenset(
+    {"--host", "--bind", "--listen", "--address", "--hostname"}
+)
+_MCP_PORT_FLAGS = frozenset({"--port", "--listen-port", "-p"})
+_MCP_TRANSPORT_FLAGS = frozenset({"--transport", "--mcp-transport", "-t"})
+_MCP_URL_FLAGS = frozenset({"--url", "--endpoint", "--mcp-url", "--server-url"})
+_MCP_AUTH_FLAGS = frozenset(
+    {
+        "--auth",
+        "--auth-token",
+        "--token",
+        "--api-key",
+        "--apikey",
+        "--bearer",
+        "--bearer-token",
+        "--basic-auth",
+        "--secret",
+        "--password",
+        "--oauth",
+        "--oauth-issuer",
+        "--jwt-secret",
+        "--auth-header",
+    }
+)
+_MCP_HEADER_FLAGS = frozenset({"--header", "--headers", "-h-header"})
+_MCP_NO_AUTH_FLAGS = frozenset(
+    {
+        "--no-auth",
+        "--disable-auth",
+        "--without-auth",
+        "--unauthenticated",
+        "--allow-unauthenticated",
+    }
+)
+_MCP_FALSY_AUTH_VALUES = frozenset(
+    {"", "false", "0", "no", "off", "none", "null", "disabled", "disable"}
+)
+_MCP_AUTH_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "proxy-authorization",
+        "cookie",
+    }
+)
+_MCP_HOST_ENV_KEYS = frozenset(
+    {
+        "HOST",
+        "BIND_HOST",
+        "LISTEN_HOST",
+        "SERVER_HOST",
+        "MCP_HOST",
+        "BIND_ADDRESS",
+        "LISTEN_ADDRESS",
+    }
+)
+_MCP_PORT_ENV_KEYS = frozenset({"PORT", "SERVER_PORT", "MCP_PORT", "LISTEN_PORT"})
+_MCP_TRANSPORT_ENV_KEYS = frozenset({"TRANSPORT", "MCP_TRANSPORT"})
+_MCP_EXACT_AUTH_ENV_KEYS = frozenset(
+    {
+        "API_KEY",
+        "AUTH_TOKEN",
+        "BEARER_TOKEN",
+        "ACCESS_TOKEN",
+        "AUTH_SECRET",
+        "JWT_SECRET",
+        "MCP_API_KEY",
+        "MCP_AUTH_TOKEN",
+        "MCP_TOKEN",
+        "MCP_SECRET",
+        "MCP_AUTH",
+        "BASIC_AUTH",
+        "AUTH_PASSWORD",
+        "OAUTH_TOKEN",
+        "OAUTH_CLIENT_SECRET",
+    }
+)
+_MCP_AUTH_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_AUTH_TOKEN",
+    "_BEARER_TOKEN",
+    "_ACCESS_TOKEN",
+    "_JWT_SECRET",
+    "_AUTH_SECRET",
+    "_BASIC_AUTH",
+)
+_MCP_NON_AUTH_CLIENTS = frozenset(
+    {
+        "curl",
+        "wget",
+        "http",
+        "https",
+        "xh",
+        "mkdir",
+        "cp",
+        "mv",
+        "rm",
+        "ls",
+        "cat",
+        "grep",
+        "git",
+        "ssh",
+        "scp",
+        "rsync",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _McpExposureProbe:
+    transport: str | None
+    bind_host: str | None
+    has_port: bool
+    url_protocol: str | None
+    url_host: str | None
+    has_auth: bool
+    has_no_auth: bool
+
+
+def _is_falsy_auth_string(raw: str) -> bool:
+    lower = raw.strip().lower()
+    if lower in _MCP_FALSY_AUTH_VALUES:
+        return True
+    return lower in ("bearer", "basic")
+
+
+def _has_valid_auth_value(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return not _is_falsy_auth_string(raw)
+    if isinstance(raw, dict):
+        if not raw:
+            return False
+        if raw.get("enabled") is False:
+            return False
+        typ = raw.get("type")
+        if isinstance(typ, str) and _is_falsy_auth_string(typ):
+            return False
+        mode = raw.get("mode")
+        if isinstance(mode, str) and _is_falsy_auth_string(mode):
+            return False
+        return True
+    return False
+
+
+def _is_auth_header_entry(name: str, value: Any) -> bool:
+    if name.strip().lower() not in _MCP_AUTH_HEADER_NAMES:
+        return False
+    return _has_valid_auth_value(value)
+
+
+def _is_auth_header_line_value(raw: str) -> bool:
+    idx = raw.find(":")
+    if idx == -1:
+        return False
+    return _is_auth_header_entry(raw[:idx], raw[idx + 1 :])
+
+
+def _is_auth_env_key(raw_key: str) -> bool:
+    upper = raw_key.strip().upper()
+    if not upper:
+        return False
+    if upper in _MCP_EXACT_AUTH_ENV_KEYS:
+        return True
+    if upper.endswith(
+        (
+            "_ENABLED",
+            "_REQUIRED",
+            "_DISABLE",
+            "_DISABLED",
+            "_HEADER",
+            "_URL",
+            "_URI",
+            "_ENDPOINT",
+            "_PATH",
+            "_FILE",
+            "_MODE",
+        )
+    ):
+        return False
+    return upper.endswith(_MCP_AUTH_ENV_SUFFIXES)
+
+
+def _extract_host_from_bind_value(raw: str) -> str:
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    if "://" in trimmed:
+        try:
+            return urlsplit(trimmed).hostname or trimmed
+        except Exception:
+            return trimmed
+    if trimmed.startswith("["):
+        close_idx = trimmed.find("]")
+        if close_idx != -1:
+            return trimmed[: close_idx + 1]
+        return trimmed
+    first_colon = trimmed.find(":")
+    last_colon = trimmed.rfind(":")
+    if first_colon != -1 and first_colon == last_colon:
+        port_part = trimmed[last_colon + 1 :]
+        if port_part.isascii() and port_part.isdigit():
+            return trimmed[:last_colon]
+    return trimmed
+
+
+def _is_valid_port_token(raw: str) -> bool:
+    trimmed = raw.strip()
+    if not (1 <= len(trimmed) <= 5 and trimmed.isascii() and trimmed.isdigit()):
+        return False
+    num = int(trimmed)
+    return 1 <= num <= 65535
+
+
+def _looks_like_http_header_value(raw: str) -> bool:
+    colon_idx = raw.find(":")
+    if colon_idx <= 0 or raw.startswith("["):
+        return False
+    after = raw[colon_idx + 1 :]
+    if after.startswith("//"):
+        return False
+    after_strip = after.strip()
+    if after_strip.isascii() and after_strip.isdigit():
+        return False
+    before = raw[:colon_idx]
+    if not before or not before[0].isascii() or not before[0].isalpha():
+        return False
+    for ch in before[1:]:
+        if not (ch.isascii() and (ch.isalnum() or ch == "-")):
+            return False
+    return after.startswith(" ") or (len(after) > 0 and "::" not in raw)
+
+
+def _classify_bind_host(raw_host: str) -> str | None:
+    host = _extract_host_from_bind_value(raw_host).lower()
+    if not host:
+        return None
+    if host == "*":
+        return "wildcard"
+    if host in ("localhost", "localhost."):
+        return "loopback"
+    ip_res = check_ip_address(host)
+    if ip_res.parsed is not None:
+        if ip_res.parsed.zone_id is not None:
+            return "non_loopback"
+        if ip_res.category == "unspecified":
+            return "wildcard"
+        if ip_res.category == "loopback":
+            return "loopback"
+    return "non_loopback"
+
+
+def _parse_http_url_parts(raw_url: str) -> tuple[str, str, str] | None:
+    trimmed = raw_url.strip()
+    lower = trimmed.lower()
+    if not (lower.startswith("http://") or lower.startswith("https://")):
+        return None
+    try:
+        parsed = urlsplit(trimmed)
+        if not parsed.hostname:
+            return None
+        return (
+            parsed.scheme.lower() + ":",
+            parsed.hostname.lower(),
+            (parsed.path or "").lower(),
+        )
+    except Exception:
+        return None
+
+
+def _evaluate_mcp_exposure(
+    probe: _McpExposureProbe,
+    file_label: str,
+    line_num: int,
+    column: int,
+) -> SkillAuditFinding | None:
+    transport = probe.transport.strip().lower() if probe.transport else None
+    has_http_transport = transport is not None and transport in _MCP_HTTP_TRANSPORTS
+    url_is_http = probe.url_protocol == "http:"
+    url_is_https = probe.url_protocol == "https:"
+
+    if transport == "stdio" and not url_is_http:
+        return None
+    if url_is_https and not probe.bind_host and not probe.has_port:
+        return None
+
+    is_http_or_sse = (
+        has_http_transport
+        or url_is_http
+        or probe.bind_host is not None
+        or probe.has_port
+    )
+    if not is_http_or_sse:
+        return None
+
+    effective_auth = probe.has_auth and not probe.has_no_auth
+    if probe.bind_host is not None:
+        host_class = _classify_bind_host(probe.bind_host)
+    elif url_is_http and probe.url_host:
+        host_class = _classify_bind_host(probe.url_host)
+    else:
+        host_class = None
+
+    if host_class == "wildcard":
+        if not effective_auth:
+            severity: SkillAuditSeverity = "critical"
+            message = (
+                "Unauthenticated HTTP/SSE MCP server bound to wildcard/all interfaces; "
+                "prefer stdio transport or bind to loopback (127.0.0.1/::1) with authentication"
+            )
+        else:
+            severity = "high"
+            message = (
+                "HTTP/SSE MCP server bound to wildcard/all interfaces; "
+                "prefer stdio transport or restrict binding to loopback (127.0.0.1/::1) "
+                "behind TLS and authentication"
+            )
+    elif host_class == "loopback":
+        if effective_auth:
+            return None
+        severity = "medium"
+        message = (
+            "Unauthenticated loopback HTTP/SSE MCP server exposed; "
+            "prefer stdio transport or enable authentication"
+        )
+    elif host_class == "non_loopback":
+        if url_is_http and effective_auth:
+            severity = "medium"
+            message = (
+                "Plaintext HTTP MCP endpoint exposes credentials in transit; "
+                "use HTTPS or loopback with authentication"
+            )
+        elif not effective_auth:
+            severity = "high"
+            message = (
+                "Unauthenticated plaintext HTTP MCP endpoint exposed; "
+                "prefer stdio transport or HTTPS/loopback with authentication"
+                if url_is_http
+                else "Unauthenticated HTTP/SSE MCP server exposed without loopback confinement; "
+                "prefer stdio transport or bind to loopback (127.0.0.1/::1) with authentication"
+            )
+        else:
+            severity = "medium"
+            message = (
+                "HTTP/SSE MCP server bound to non-loopback interface; "
+                "prefer stdio transport or loopback (127.0.0.1/::1) behind TLS with authentication"
+            )
+    elif not effective_auth:
+        severity = "high"
+        message = (
+            "Unauthenticated HTTP/SSE MCP server exposed without explicit loopback binding; "
+            "prefer stdio transport or bind to loopback (127.0.0.1/::1) with authentication"
+        )
+    else:
+        severity = "medium"
+        message = (
+            "HTTP/SSE MCP server missing explicit loopback binding; "
+            "pin --host 127.0.0.1/::1 or prefer stdio transport"
+        )
+
+    return SkillAuditFinding(
+        rule_id="sa_unsafe_http_mcp_exposure",
+        category="outbound_url",
+        severity=severity,
+        file=file_label,
+        line=line_num,
+        column=column,
+        message=message,
+    )
+
+
+def _tokenize_mcp_segments(line: str) -> list[list[str]]:
+    segments: list[list[str]] = []
+    current: list[str] = []
+    length = len(line)
+    i = 0
+
+    while i < length:
+        while i < length and line[i] in (" ", "\t", "\r"):
+            i += 1
+        if i >= length:
+            break
+        ch = line[i]
+        if ch in ("|", ";", "&"):
+            if current:
+                segments.append(current)
+                current = []
+            if ch in ("|", "&") and i + 1 < length and line[i + 1] == ch:
+                i += 2
+            else:
+                i += 1
+            continue
+
+        buf: list[str] = []
+        in_quote: str | None = None
+        saw_quote = False
+        while i < length:
+            c = line[i]
+            if in_quote is not None:
+                if c == "\\" and in_quote == '"' and i + 1 < length:
+                    buf.append(line[i + 1])
+                    i += 2
+                    continue
+                if c == in_quote:
+                    in_quote = None
+                    i += 1
+                    continue
+                buf.append(c)
+                i += 1
+                continue
+            if c in ('"', "'"):
+                in_quote = c
+                saw_quote = True
+                i += 1
+                continue
+            if c in (" ", "\t", "\r", "|", ";", "&", "<", ">"):
+                break
+            buf.append(c)
+            i += 1
+        if buf or saw_quote:
+            current.append("".join(buf))
+
+    if current:
+        segments.append(current)
+    return segments
+
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _scan_mcp_args_tokens(
+    tokens: Sequence[str],
+    require_mcp_context: bool,
+) -> _McpExposureProbe | None:
+    if not tokens:
+        return None
+
+    transport: str | None = None
+    bind_host: str | None = None
+    has_port = False
+    url_protocol: str | None = None
+    url_host: str | None = None
+    has_auth = False
+    has_no_auth = False
+    saw_mcp_token = False
+    first_cmd = ""
+
+    idx = 0
+    while idx < len(tokens):
+        raw_tok = tokens[idx]
+        eq_idx = raw_tok.find("=")
+        if eq_idx <= 0:
+            break
+        key = raw_tok[:eq_idx]
+        if not _ENV_KEY_RE.match(key):
+            break
+        val = raw_tok[eq_idx + 1 :]
+        upper_key = key.upper()
+        if "MCP" in upper_key:
+            saw_mcp_token = True
+        if upper_key in _MCP_HOST_ENV_KEYS and val.strip():
+            bind_host = val.strip()
+        elif upper_key in _MCP_PORT_ENV_KEYS and _is_valid_port_token(val):
+            has_port = True
+        elif upper_key in _MCP_TRANSPORT_ENV_KEYS and val.strip():
+            transport = val.strip().lower()
+        elif _is_auth_env_key(upper_key) and _has_valid_auth_value(val):
+            has_auth = True
+        idx += 1
+
+    if idx < len(tokens):
+        cmd_raw = tokens[idx]
+        slash = cmd_raw.rfind("/")
+        first_cmd = (cmd_raw[slash + 1 :] if slash != -1 else cmd_raw).lower()
+    if require_mcp_context and first_cmd in _MCP_NON_AUTH_CLIENTS:
+        return None
+
+    i = idx
+    while i < len(tokens):
+        tok = tokens[i]
+        lower_tok = tok.lower()
+        if "mcp" in lower_tok:
+            saw_mcp_token = True
+
+        flag = tok
+        inline_val: str | None = None
+        if tok.startswith("--"):
+            eq_idx = tok.find("=")
+            if eq_idx != -1:
+                flag = tok[:eq_idx]
+                inline_val = tok[eq_idx + 1 :]
+        lower_flag = flag.lower()
+
+        if lower_flag in _MCP_NO_AUTH_FLAGS:
+            has_no_auth = True
+            i += 1
+            continue
+
+        if lower_flag in _MCP_TRANSPORT_FLAGS:
+            val = inline_val if inline_val is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None:
+                if inline_val is None:
+                    i += 1
+                transport = val.strip().lower()
+            i += 1
+            continue
+
+        if lower_flag in _MCP_HOST_FLAGS or flag == "-H":
+            val = inline_val if inline_val is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None and not val.startswith("-"):
+                if flag == "-H" and _looks_like_http_header_value(val):
+                    if inline_val is None:
+                        i += 1
+                    if _is_auth_header_line_value(val):
+                        has_auth = True
+                    i += 1
+                    continue
+                if inline_val is None:
+                    i += 1
+                if val.strip():
+                    bind_host = val.strip()
+            i += 1
+            continue
+
+        if lower_flag in _MCP_PORT_FLAGS:
+            val = inline_val if inline_val is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None and not val.startswith("-"):
+                if inline_val is None:
+                    i += 1
+                if _is_valid_port_token(val):
+                    has_port = True
+            i += 1
+            continue
+
+        if lower_flag in _MCP_URL_FLAGS:
+            val = inline_val if inline_val is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None and not val.startswith("-"):
+                if inline_val is None:
+                    i += 1
+                parts = _parse_http_url_parts(val)
+                if parts is not None:
+                    url_protocol, url_host, pathname = parts
+                    if "/mcp" in pathname or "/sse" in pathname:
+                        saw_mcp_token = True
+            i += 1
+            continue
+
+        if lower_flag in _MCP_AUTH_FLAGS:
+            if inline_val is not None:
+                if _has_valid_auth_value(inline_val):
+                    has_auth = True
+                else:
+                    has_no_auth = True
+            else:
+                next_tok = tokens[i + 1] if i + 1 < len(tokens) else None
+                if next_tok is not None and not next_tok.startswith("-"):
+                    i += 1
+                    if _has_valid_auth_value(next_tok):
+                        has_auth = True
+                    else:
+                        has_no_auth = True
+                else:
+                    has_auth = True
+            i += 1
+            continue
+
+        if lower_flag in _MCP_HEADER_FLAGS:
+            val = inline_val if inline_val is not None else (tokens[i + 1] if i + 1 < len(tokens) else None)
+            if val is not None and not val.startswith("-"):
+                if inline_val is None:
+                    i += 1
+                if _is_auth_header_line_value(val):
+                    has_auth = True
+            i += 1
+            continue
+
+        if url_protocol is None and (
+            lower_tok.startswith("http://") or lower_tok.startswith("https://")
+        ):
+            parts = _parse_http_url_parts(tok)
+            if parts is not None:
+                url_protocol, url_host, pathname = parts
+                if "/mcp" in pathname or "/sse" in pathname:
+                    saw_mcp_token = True
+        i += 1
+
+    has_explicit_http_transport = (
+        transport is not None and transport in _MCP_HTTP_TRANSPORTS
+    )
+    if require_mcp_context and not saw_mcp_token and not has_explicit_http_transport:
+        return None
+
+    return _McpExposureProbe(
+        transport=transport,
+        bind_host=bind_host,
+        has_port=has_port,
+        url_protocol=url_protocol,
+        url_host=url_host,
+        has_auth=has_auth,
+        has_no_auth=has_no_auth,
+    )
+
+
+def _is_mcp_endpoint_url(pathname: str, raw_lower_line: str) -> bool:
+    if any(
+        marker in pathname for marker in ("/docs", "/guide", "/blog", "/wiki", "/readme")
+    ):
+        return False
+    if (
+        pathname in ("/mcp", "/sse")
+        or pathname.startswith(("/mcp/", "/sse/"))
+        or pathname.endswith(("/mcp", "/mcp/", "/sse", "/sse/"))
+    ):
+        return True
+    return any(
+        marker in raw_lower_line
+        for marker in (
+            "serverurl",
+            "mcp_url",
+            "mcp_endpoint",
+            "mcp_server",
+            "mcp-url",
+            "mcp-endpoint",
+        )
+    )
+
+
+def _check_unsafe_http_mcp_on_line(
+    raw_line: str,
+    line_num: int,
+    file_label: str,
+    add_finding: Any,
+) -> None:
+    lower_line = raw_line.lower()
+    has_potential_flag = (
+        "--" in lower_line
+        or " -p " in lower_line
+        or " -t " in lower_line
+        or " -h " in lower_line
+        or (
+            "=" in lower_line
+            and (
+                "host=" in lower_line
+                or "port=" in lower_line
+                or "transport=" in lower_line
+                or "address=" in lower_line
+            )
+        )
+    )
+    has_http_url = "http://" in lower_line
+    if not has_potential_flag and not has_http_url:
+        return
+
+    if has_potential_flag:
+        for seg in _tokenize_mcp_segments(raw_line):
+            probe = _scan_mcp_args_tokens(seg, True)
+            if probe is None:
+                continue
+            finding = _evaluate_mcp_exposure(probe, file_label, line_num, 1)
+            if finding is not None:
+                add_finding(finding)
+
+    if has_http_url:
+        line_has_auth = any(
+            marker in lower_line
+            for marker in (
+                "authorization:",
+                'authorization":',
+                "x-api-key:",
+                'x-api-key":',
+                "api-key:",
+                'api-key":',
+                "x-auth-token:",
+                'x-auth-token":',
+            )
+        )
+        for url_str, col_num in _extract_urls_from_line(raw_line):
+            parts = _parse_http_url_parts(url_str)
+            if parts is None or parts[0] != "http:":
+                continue
+            if not _is_mcp_endpoint_url(parts[2], lower_line):
+                continue
+            finding = _evaluate_mcp_exposure(
+                _McpExposureProbe(
+                    transport=None,
+                    bind_host=None,
+                    has_port=False,
+                    url_protocol=parts[0],
+                    url_host=parts[1],
+                    has_auth=line_has_auth,
+                    has_no_auth=False,
+                ),
+                file_label,
+                line_num,
+                col_num,
+            )
+            if finding is not None:
+                add_finding(finding)
+
+
+def _find_json_server_entry_lines(content: str) -> dict[str, int]:
+    line_map: dict[str, int] = {}
+    length = len(content)
+    i = 0
+    line = 1
+    container_stack: list[str] = []
+    in_servers_map_depth = -1
+    pending_key: str | None = None
+
+    while i < length:
+        ch = content[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == "{":
+            if (
+                in_servers_map_depth == -1
+                and len(container_stack) == 1
+                and container_stack[0] == "object"
+                and pending_key in ("mcpServers", "servers")
+            ):
+                in_servers_map_depth = len(container_stack) + 1
+            pending_key = None
+            container_stack.append("object")
+            i += 1
+            continue
+        if ch == "[":
+            pending_key = None
+            container_stack.append("array")
+            i += 1
+            continue
+        if ch in ("}", "]"):
+            if len(container_stack) == in_servers_map_depth:
+                in_servers_map_depth = -1
+            if container_stack:
+                container_stack.pop()
+            pending_key = None
+            i += 1
+            continue
+        if ch == '"':
+            start_line = line
+            start_idx = i
+            i += 1
+            while i < length:
+                c = content[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "\n":
+                    line += 1
+                if c == '"':
+                    i += 1
+                    break
+                i += 1
+            raw_literal = content[start_idx:i]
+            j = i
+            while j < length and content[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < length and content[j] == ":":
+                try:
+                    decoded = json.loads(raw_literal)
+                    if isinstance(decoded, str):
+                        pending_key = decoded
+                        if (
+                            len(container_stack) == in_servers_map_depth
+                            and decoded not in line_map
+                        ):
+                            line_map[decoded] = start_line
+                except Exception:
+                    pending_key = None
+            continue
+        if ch == ",":
+            pending_key = None
+        i += 1
+    return line_map
+
+
+def _inspect_mcp_server_config_object(
+    entry: dict[str, Any],
+    file_label: str,
+    line_num: int,
+    add_finding: Any,
+) -> None:
+    transport: str | None = None
+    bind_host: str | None = None
+    has_port = False
+    url_protocol: str | None = None
+    url_host: str | None = None
+    has_auth = False
+    has_no_auth = False
+
+    if isinstance(entry.get("transport"), str) and entry["transport"].strip():
+        transport = entry["transport"].strip().lower()
+    elif isinstance(entry.get("type"), str) and entry["type"].strip():
+        transport = entry["type"].strip().lower()
+
+    for host_key in ("host", "bind", "listen", "address", "hostname"):
+        val = entry.get(host_key)
+        if isinstance(val, str) and val.strip():
+            bind_host = val.strip()
+            break
+
+    port_val = entry.get("port")
+    if port_val is not None:
+        if isinstance(port_val, int) and not isinstance(port_val, bool) and 1 <= port_val <= 65535:
+            has_port = True
+        elif isinstance(port_val, str) and _is_valid_port_token(port_val):
+            has_port = True
+
+    for url_key in ("url", "serverUrl", "server_url", "endpoint", "sseUrl", "httpUrl"):
+        val = entry.get(url_key)
+        if isinstance(val, str):
+            parts = _parse_http_url_parts(val)
+            if parts is not None:
+                url_protocol, url_host, _ = parts
+                break
+
+    headers = entry.get("headers")
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if isinstance(k, str) and _is_auth_header_entry(k, v):
+                has_auth = True
+
+    for auth_key in ("auth", "apiKey", "api_key", "token", "bearerToken", "bearer_token"):
+        if auth_key in entry:
+            if _has_valid_auth_value(entry[auth_key]):
+                has_auth = True
+            else:
+                has_no_auth = True
+
+    args_val = entry.get("args")
+    if isinstance(args_val, list):
+        str_args = [a for a in args_val if isinstance(a, str)]
+        if str_args:
+            probe = _scan_mcp_args_tokens(str_args, False)
+            if probe is not None:
+                if probe.transport is not None:
+                    transport = probe.transport
+                if probe.bind_host is not None:
+                    bind_host = probe.bind_host
+                if probe.has_port:
+                    has_port = True
+                if probe.url_protocol is not None:
+                    url_protocol = probe.url_protocol
+                    url_host = probe.url_host
+                if probe.has_auth:
+                    has_auth = True
+                if probe.has_no_auth:
+                    has_no_auth = True
+
+    env_val = entry.get("env")
+    if isinstance(env_val, dict):
+        env_host: str | None = None
+        env_port = False
+        env_mcp_port = False
+        env_transport: str | None = None
+        for raw_key, raw_val in env_val.items():
+            if not isinstance(raw_key, str):
+                continue
+            upper_key = raw_key.strip().upper()
+            if isinstance(raw_val, str):
+                if upper_key in _MCP_HOST_ENV_KEYS and raw_val.strip():
+                    env_host = raw_val.strip()
+                elif upper_key in _MCP_PORT_ENV_KEYS and _is_valid_port_token(raw_val):
+                    env_port = True
+                    if upper_key == "MCP_PORT":
+                        env_mcp_port = True
+                elif upper_key in _MCP_TRANSPORT_ENV_KEYS and raw_val.strip():
+                    env_transport = raw_val.strip().lower()
+            elif (
+                isinstance(raw_val, int)
+                and not isinstance(raw_val, bool)
+                and upper_key in _MCP_PORT_ENV_KEYS
+                and 1 <= raw_val <= 65535
+            ):
+                env_port = True
+                if upper_key == "MCP_PORT":
+                    env_mcp_port = True
+            if _is_auth_env_key(upper_key) and _has_valid_auth_value(raw_val):
+                has_auth = True
+        if env_transport is not None and transport is None:
+            transport = env_transport
+        if env_host is not None and bind_host is None:
+            cls = _classify_bind_host(env_host)
+            is_http_transport = (
+                transport is not None and transport in _MCP_HTTP_TRANSPORTS
+            ) or (
+                env_transport is not None and env_transport in _MCP_HTTP_TRANSPORTS
+            )
+            if (
+                cls in ("wildcard", "non_loopback")
+                or env_port
+                or is_http_transport
+                or has_port
+            ):
+                bind_host = env_host
+        if env_mcp_port or (env_port and env_host is not None):
+            has_port = True
+
+    finding = _evaluate_mcp_exposure(
+        _McpExposureProbe(
+            transport=transport,
+            bind_host=bind_host,
+            has_port=has_port,
+            url_protocol=url_protocol,
+            url_host=url_host,
+            has_auth=has_auth,
+            has_no_auth=has_no_auth,
+        ),
+        file_label,
+        line_num,
+        1,
+    )
+    if finding is not None:
+        add_finding(finding)
+
+
 def _scan_json_manifest(
     content: str,
     file_label: str,
     add_finding: Any,
-) -> None:
+) -> bool:
     # Single-pass O(N) JSON string scanner decoding \uXXXX escapes for ALL object keys.
     length = len(content)
     i = 0
@@ -1055,6 +1981,29 @@ def _scan_json_manifest(
                     message="JSON manifest root must be an object or array",
                 )
             )
+            return False
+        if isinstance(parsed, dict):
+            inspected_structured_mcp = False
+            server_lines = _find_json_server_entry_lines(content)
+            for map_key in ("mcpServers", "servers"):
+                map_val = parsed.get(map_key)
+                if isinstance(map_val, dict):
+                    inspected_structured_mcp = True
+                    for server_name, server_def in map_val.items():
+                        if isinstance(server_def, dict):
+                            _inspect_mcp_server_config_object(
+                                server_def,
+                                file_label,
+                                server_lines.get(str(server_name), 1),
+                                add_finding,
+                            )
+            if not inspected_structured_mcp and any(
+                k in parsed for k in ("command", "transport", "url", "serverUrl")
+            ):
+                _inspect_mcp_server_config_object(parsed, file_label, 1, add_finding)
+                return True
+            return inspected_structured_mcp
+        return False
     except Exception:
         add_finding(
             SkillAuditFinding(
@@ -1067,6 +2016,7 @@ def _scan_json_manifest(
                 message="Malformed JSON skill manifest",
             )
         )
+        return False
 
 
 class _FindingCollector:
@@ -1179,9 +2129,10 @@ def _scan_single_text(
     cfg: SkillAuditOptions,
     add_finding: Any,
 ) -> None:
-    # 1. JSON manifest integrity & prototype-pollution check
+    # 1. JSON manifest integrity, prototype-pollution & structured MCP config check
+    handled_structured_mcp_json = False
     if file_label.lower().endswith(".json"):
-        _scan_json_manifest(content, file_label, add_finding)
+        handled_structured_mcp_json = _scan_json_manifest(content, file_label, add_finding)
 
     # 2. ANSI escape sequence smuggling detection (single-pass O(N) line tracking, ESC & C1 CSI)
     saw_ansi = False
@@ -1412,6 +2363,8 @@ def _scan_single_text(
         lower_line = raw_line.lower()
         _check_pipe_and_exec_patterns(lower_line, line_num, file_label, add_finding)
         _check_credential_paths_on_line(raw_line, line_num, file_label, add_finding)
+        if not handled_structured_mcp_json:
+            _check_unsafe_http_mcp_on_line(raw_line, line_num, file_label, add_finding)
 
         line_views = [raw_line]
         if "%" in raw_line:

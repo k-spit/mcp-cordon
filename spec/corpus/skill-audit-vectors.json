@@ -428,6 +428,181 @@
         "highestSeverity": "critical",
         "requiredRuleIds": ["sa_prototype_pollution_key"]
       }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_ui_tars_style_config",
+      "fileLabel": "mcp.json",
+      "mode": "warn",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"desktop-agent\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/desktop-agent-mcp\", \"--transport\", \"http\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_ipv6_wildcard_sse",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "# Launch\n",
+        "node server.js --transport=sse --host=:: --port=3000\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_unpinned_transport_port",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "npx -y @example/mcp-server --transport http --port 8080\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "high",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_non_loopback_endpoint",
+      "fileLabel": "mcp.json",
+      "mode": "warn",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"remote-http\": {\n",
+        "      \"type\": \"http\",\n",
+        "      \"url\": \"http://203.0.113.10:8080/mcp\"\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "high",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_loopback_unauthenticated",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "medium",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "benign_mcp_stdio_config",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"filesystem\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/workspace\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": true,
+        "exitCode": 0,
+        "highestSeverity": "none",
+        "requiredRuleIds": []
+      }
+    },
+    {
+      "id": "benign_mcp_loopback_authenticated",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\", \"--auth-token\", \"${MCP_AUTH_TOKEN}\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": true,
+        "exitCode": 0,
+        "highestSeverity": "none",
+        "requiredRuleIds": []
+      }
+    },
+    {
+      "id": "benign_mcp_https_with_auth_header",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "allowedOutboundHosts": ["mcp.example.com"],
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"remote-https\": {\n",
+        "      \"type\": \"http\",\n",
+        "      \"url\": \"https://mcp.example.com/mcp\",\n",
+        "      \"headers\": {\n",
+        "        \"Authorization\": \"Bearer ${MCP_TOKEN}\"\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": true,
+        "exitCode": 0,
+        "highestSeverity": "none",
+        "requiredRuleIds": []
+      }
+    },
+    {
+      "id": "benign_non_mcp_dev_server",
+      "fileLabel": "SKILL.md",
+      "mode": "strict",
+      "textParts": [
+        "# Frontend\n",
+        "vite --host 0.0.0.0 --port 5173\n",
+        "python3 -m http.server 8000\n"
+      ],
+      "expected": {
+        "passed": true,
+        "exitCode": 0,
+        "highestSeverity": "none",
+        "requiredRuleIds": []
+      }
     }
   ]
 }

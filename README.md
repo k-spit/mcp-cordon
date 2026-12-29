@@ -232,7 +232,13 @@ npx mcp-cordon wrap \
 
 # Exit 0 intact, exit 1 tampered/truncated/bad-HMAC, exit 2 usage/IO error
 npx mcp-cordon verify-audit --hmac-key-env CORDON_AUDIT_HMAC_KEY --json ./cordon-audit.jsonl
+
+# Static audit of skill manifests / MCP configs (flags prompt injection, secrets, SSRF,
+# and unsafe HTTP/SSE MCP exposure such as unauthenticated 0.0.0.0/:: or plaintext HTTP bindings)
+npx mcp-cordon skill-audit ./mcp.json --json
 ```
+
+`skill-audit` includes the `sa_unsafe_http_mcp_exposure` rule (`category: 'outbound_url'`), which flags unauthenticated or wildcard-bound HTTP/SSE MCP launch arguments (`--host`/`--bind`/`--listen`/`--port`/`--transport http|sse|streamable-http`), `env` bindings, and plaintext non-loopback `http://` MCP endpoints (`critical` for unauthenticated wildcard bindings, `high` for non-loopback/unpinned unauthenticated exposure or wildcard with auth, `medium` for unauthenticated loopback or plaintext authenticated non-loopback endpoints). Pure `stdio` configs, loopback-bound (`127.0.0.1`/`localhost`/`::1`) authenticated setups, and `https://` endpoints with auth headers are not flagged.
 
 ---
 

@@ -182,7 +182,10 @@ CLI parity (`check-lane` exits `3` on lane violation; `verify-audit` exits `0` i
 mcp-cordon check-lane --sink restricted-sink --cwd /workspace/personal/app --policy ./lane-policy.json --json
 mcp-cordon wrap --audit-log ./audit.jsonl --audit-hmac-key-env AUDIT_KEY -- python my_mcp_server.py
 mcp-cordon verify-audit --hmac-key-env AUDIT_KEY --json ./audit.jsonl
+mcp-cordon skill-audit ./mcp.json --json
 ```
+
+`skill-audit` includes `sa_unsafe_http_mcp_exposure` (category `outbound_url`) to flag unauthenticated, wildcard-bound (`0.0.0.0`/`::`), unpinned HTTP/SSE MCP launch args/`env` bindings, and plaintext non-loopback `http://` MCP endpoints while allowing `stdio`, loopback + auth, and `https://` + auth configs.
 
 ## License
 

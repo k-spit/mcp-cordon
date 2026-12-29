@@ -350,3 +350,215 @@ def test_r3_b1_unterminated_osc_never_erases_content() -> None:
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     assert osc_flood_res.passed is False
     assert elapsed_ms < 750.0
+
+
+def test_unsafe_http_mcp_exposure_positive_negative_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ui_tars_fixture = json.dumps(
+        {
+            "mcpServers": {
+                "desktop-agent": {
+                    "command": "npx",
+                    "args": [
+                        "-y",
+                        "@example/desktop-agent-mcp",
+                        "--host",
+                        "0.0.0.0",
+                        "--port",
+                        "8080",
+                    ],
+                }
+            }
+        },
+        indent=2,
+    )
+    res = scan_skill_content(
+        ui_tars_fixture, {"mode": "warn", "fileLabel": "mcp.json"}
+    )
+    assert res.passed is False
+    assert res.highest_severity == "critical"
+    finding = next(
+        f for f in res.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+    )
+    assert finding.severity == "critical"
+    assert finding.line == 3
+    assert "stdio" in finding.message.lower()
+    assert "loopback" in finding.message.lower()
+
+    # Env-configured wildcard host + SSE transport
+    env_fixture = json.dumps(
+        {
+            "mcpServers": {
+                "env-sse": {
+                    "command": "node",
+                    "args": ["dist/index.js", "--transport", "sse"],
+                    "env": {"HOST": "0.0.0.0", "PORT": "3000"},
+                }
+            }
+        }
+    )
+    env_res = scan_skill_content(env_fixture, {"mode": "warn", "fileLabel": "mcp.json"})
+    assert env_res.passed is False
+    assert env_res.highest_severity == "critical"
+    assert any(f.rule_id == "sa_unsafe_http_mcp_exposure" for f in env_res.findings)
+
+    # Wildcard with auth token stays high and zero-echo
+    wildcard_auth = scan_skill_content(
+        'npx -y @example/mcp-server --transport http --bind 0.0.0.0:8080 --auth-token "$SECRET_TOK"\n',
+        {"mode": "warn", "fileLabel": "SKILL.md"},
+    )
+    assert wildcard_auth.passed is False
+    wa_finding = next(
+        f for f in wildcard_auth.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+    )
+    assert wa_finding.severity == "high"
+    assert "SECRET_TOK" not in json.dumps(wildcard_auth.to_dict())
+
+    # Explicitly disabled or empty auth on loopback stays flagged
+    for cmd in (
+        "npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --no-auth\n",
+        'npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --auth-token ""\n',
+        "npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --auth=false\n",
+    ):
+        r = scan_skill_content(cmd, {"mode": "strict", "fileLabel": "SKILL.md"})
+        assert r.passed is False
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in r.findings
+        )
+
+    # Leading non-MCP env var before HOST=0.0.0.0
+    leading_env = scan_skill_content(
+        "NODE_ENV=production HOST=0.0.0.0 PORT=8080 npx @example/mcp-server\n",
+        {"mode": "warn", "fileLabel": "start.sh"},
+    )
+    assert leading_env.passed is False
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "critical"
+        for f in leading_env.findings
+    )
+
+    # Bracketed IPv6 wildcard via --bind
+    ipv6_bind = scan_skill_content(
+        "npx -y @example/mcp-server --bind [::]:9000\n",
+        {"mode": "warn", "fileLabel": "SKILL.md"},
+    )
+    assert ipv6_bind.passed is False
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "critical"
+        for f in ipv6_bind.findings
+    )
+
+    # Non-loopback plaintext HTTP MCP endpoint with auth header
+    http_auth_cfg = json.dumps(
+        {
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "http://203.0.113.10:8080/mcp",
+                    "headers": {"Authorization": "Bearer ${MCP_TOKEN}"},
+                }
+            }
+        }
+    )
+    http_auth_res = scan_skill_content(
+        http_auth_cfg, {"mode": "strict", "fileLabel": "mcp.json"}
+    )
+    assert http_auth_res.passed is False
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+        for f in http_auth_res.findings
+    )
+
+    # Standalone YAML/Markdown HTTP MCP URL without auth
+    bare_http_mcp = scan_skill_content(
+        "serverUrl: http://198.51.100.5:3000/sse\n",
+        {"mode": "warn", "fileLabel": "config.yaml"},
+    )
+    assert bare_http_mcp.passed is False
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "high"
+        for f in bare_http_mcp.findings
+    )
+
+    # Safe negative cases must produce ZERO sa_unsafe_http_mcp_exposure findings
+    safe_json = json.dumps(
+        {
+            "mcpServers": {
+                "fs": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/work"],
+                },
+                "stdioExplicit": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": ["server.js", "--transport", "stdio"],
+                },
+                "loopbackAuth": {
+                    "command": "npx",
+                    "args": [
+                        "-y",
+                        "@example/mcp-server",
+                        "--transport",
+                        "sse",
+                        "--host",
+                        "[::1]",
+                        "--port",
+                        "8080",
+                        "--api-key",
+                        "${KEY}",
+                    ],
+                },
+                "loopbackUrlAuth": {
+                    "type": "http",
+                    "url": "http://localhost:8080/mcp",
+                    "headers": {"X-API-Key": "${MCP_KEY}"},
+                },
+                "httpsAuth": {
+                    "type": "http",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": {"Authorization": "Bearer ${MCP_TOKEN}"},
+                },
+            }
+        }
+    )
+    for label, content in (
+        ("mcp.json", safe_json),
+        (
+            "SKILL.md",
+            "\n".join(
+                [
+                    "Use stdio transport instead of exposing HTTP/SSE on 0.0.0.0.",
+                    'curl -H "Authorization: Bearer ${TOKEN}" https://mcp.example.com/health',
+                    "mkdir -p mcp-notes",
+                    "npx -y @example/mcp-server --transport stdio",
+                    'npx -y @example/mcp-server --host 127.0.0.1 --port 8080 --auth-token "${MCP_TOKEN}"',
+                ]
+            ),
+        ),
+        ("docs.md", "See http://example.com/docs/mcp-overview for details.\n"),
+    ):
+        r = scan_skill_content(
+            content,
+            {
+                "mode": "strict",
+                "fileLabel": label,
+                "allowedOutboundHosts": ["mcp.example.com"],
+            },
+        )
+        assert [
+            f for f in r.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+        ] == []
+
+    # CLI check
+    bad_cfg = tmp_path / "mcp.json"
+    bad_cfg.write_text(ui_tars_fixture, encoding="utf-8")
+    exit_code = cli_main(["skill-audit", str(bad_cfg), "--json"])
+    assert exit_code == SKILL_AUDIT_FAILED_EXIT_CODE
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False
+    assert any(
+        f["ruleId"] == "sa_unsafe_http_mcp_exposure" and f["severity"] == "critical"
+        for f in payload["findings"]
+    )
