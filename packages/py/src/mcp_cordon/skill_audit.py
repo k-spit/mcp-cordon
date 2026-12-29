@@ -22,9 +22,10 @@ import re
 import stat
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal, Mapping, Sequence
 
-from .egress import check_ip_address, check_outbound_url, parse_ip_address
+from .egress import OutboundUrlPolicy, check_ip_address, check_outbound_url, parse_ip_address
 from .secrets import scan_text
 from .untrusted import scan_prompt_injection
 
@@ -485,7 +486,16 @@ def _is_url_stop_char(code: int, in_ipv6_bracket: bool) -> bool:
     )
 
 
+_URL_NON_IPV6_STOP_RE = re.compile(r'[\x00-\x20"\'<>`{}\[\](),;]')
+
+
 def _scan_url_end_linear(text: str, after_scheme_sep: int) -> int:
+    m = _URL_NON_IPV6_STOP_RE.search(text, after_scheme_sep)
+    if m is None:
+        return len(text)
+    if text[m.start()] != "[":
+        return m.start()
+
     length = len(text)
     end = after_scheme_sep
     in_authority = True
@@ -635,6 +645,9 @@ def _collapse_horizontal_spaces(text: str) -> str:
     return "".join(out)
 
 
+_CMD_TOKEN_STOP_RE = re.compile(r"[\x00-\x20|&;<>`()]")
+
+
 def _tokenize_command_line(lower_line: str) -> list[str]:
     tokens: list[str] = []
     length = len(lower_line)
@@ -670,16 +683,8 @@ def _tokenize_command_line(lower_line: str) -> list[str]:
             i += 1
             continue
         start = i
-        while i < length:
-            code = ord(lower_line[i])
-            cur = lower_line[i]
-            if (
-                code <= 0x20
-                or cur in ("|", "&", ";", "<", ">")
-                or code in (0x60, 0x28, 0x29)
-            ):
-                break
-            i += 1
+        m_stop = _CMD_TOKEN_STOP_RE.search(lower_line, i)
+        i = length if m_stop is None else m_stop.start()
         if start < i:
             norm = _normalize_shell_command_token(lower_line[start:i])
             if norm:
@@ -1293,7 +1298,7 @@ def _has_valid_auth_value(raw: Any, depth: int = 0) -> bool:
             en = raw["enabled"]
             if (
                 en is False
-                or (isinstance(en, int) and not isinstance(en, bool) and en == 0)
+                or (isinstance(en, (int, float)) and not isinstance(en, bool) and en == 0)
                 or en is None
                 or (isinstance(en, str) and en.strip().lower() in _MCP_FALSY_AUTH_VALUES)
             ):
@@ -1302,7 +1307,7 @@ def _has_valid_auth_value(raw: Any, depth: int = 0) -> bool:
             req = raw["required"]
             if (
                 req is False
-                or (isinstance(req, int) and not isinstance(req, bool) and req == 0)
+                or (isinstance(req, (int, float)) and not isinstance(req, bool) and req == 0)
                 or req is None
                 or (isinstance(req, str) and req.strip().lower() in _MCP_FALSY_AUTH_VALUES)
             ):
@@ -1311,7 +1316,7 @@ def _has_valid_auth_value(raw: Any, depth: int = 0) -> bool:
             dis = raw["disabled"]
             if (
                 dis is True
-                or (isinstance(dis, int) and not isinstance(dis, bool) and dis == 1)
+                or (isinstance(dis, (int, float)) and not isinstance(dis, bool) and dis == 1)
                 or (
                     isinstance(dis, str)
                     and dis.strip().lower() not in _MCP_FALSY_AUTH_VALUES
@@ -1482,6 +1487,7 @@ def _looks_like_http_header_value(raw: str) -> bool:
     return after.startswith(" ") or (len(after) > 0 and "::" not in raw)
 
 
+@lru_cache(maxsize=256)
 def _classify_bind_host(raw_host: str) -> str | None:
     trimmed = raw_host.strip()
     if not trimmed:
@@ -1513,42 +1519,13 @@ def _is_strict_url_port_digits(raw: str) -> bool:
     return 1 <= num <= 65535
 
 
-def _parse_http_url_parts(raw_url: str) -> tuple[str, str, str] | None:
-    trimmed = raw_url.strip()
-    if not trimmed:
-        return None
-    for ch in trimmed:
-        code = ord(ch)
-        if code <= 0x20 or (0x7F <= code <= 0x9F) or code == 0x5C:
-            return None
-    lower = trimmed.lower()
-    if lower.startswith("http://"):
-        protocol = "http:"
-        after_slashes = trimmed[7:]
-    elif lower.startswith("https://"):
-        protocol = "https:"
-        after_slashes = trimmed[8:]
-    else:
-        return None
+_INVALID_URL_CHAR_RE = re.compile(r"[\x00-\x20\x5c\x7f-\x9f]")
+_URL_DELIM_RE = re.compile(r"[/?#]")
+_PATH_DELIM_RE = re.compile(r"[?#]")
 
-    authority_end = len(after_slashes)
-    for idx, ch in enumerate(after_slashes):
-        if ch in "/?#":
-            authority_end = idx
-            break
-    raw_authority = after_slashes[:authority_end]
-    rest = after_slashes[authority_end:]
-    if not raw_authority:
-        return None
 
-    path_end = len(rest)
-    for idx, ch in enumerate(rest):
-        if ch in "?#":
-            path_end = idx
-            break
-    raw_path = rest[:path_end]
-    pathname = ("/" if raw_path == "" else raw_path).lower()
-
+@lru_cache(maxsize=512)
+def _parse_http_authority_host(raw_authority: str) -> str | None:
     at_idx = raw_authority.rfind("@")
     host_port = raw_authority[at_idx + 1 :] if at_idx != -1 else raw_authority
     if not host_port:
@@ -1568,12 +1545,11 @@ def _parse_http_url_parts(raw_url: str) -> tuple[str, str, str] | None:
         parsed_ip = parse_ip_address(bracket_host)
         if parsed_ip is None or parsed_ip.version != 6:
             return None
-        hostname = (
+        return (
             f"[{parsed_ip.canonical}%25{parsed_ip.zone_id.lower()}]"
             if parsed_ip.zone_id is not None
             else f"[{parsed_ip.canonical}]"
         )
-        return (protocol, hostname, pathname)
 
     if "[" in host_port or "]" in host_port:
         return None
@@ -1609,7 +1585,7 @@ def _parse_http_url_parts(raw_url: str) -> tuple[str, str, str] | None:
     if parsed_ip is not None:
         if parsed_ip.version != 4:
             return None
-        return (protocol, parsed_ip.canonical, pathname)
+        return parsed_ip.canonical
 
     stripped_host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if not stripped_host:
@@ -1619,7 +1595,40 @@ def _parse_http_url_parts(raw_url: str) -> tuple[str, str, str] | None:
     if _LAST_LABEL_MALFORMED_IPV4_RE.match(last_label) is not None:
         return None
 
-    return (protocol, raw_host.lower(), pathname)
+    return raw_host.lower()
+
+
+def _parse_http_url_parts(raw_url: str) -> tuple[str, str, str] | None:
+    trimmed = raw_url.strip()
+    if not trimmed or _INVALID_URL_CHAR_RE.search(trimmed) is not None:
+        return None
+    if trimmed[:7].lower() == "http://":
+        protocol = "http:"
+        after_slashes = trimmed[7:]
+    elif trimmed[:8].lower() == "https://":
+        protocol = "https:"
+        after_slashes = trimmed[8:]
+    else:
+        return None
+
+    m_auth = _URL_DELIM_RE.search(after_slashes)
+    if m_auth is None:
+        raw_authority = after_slashes
+        pathname = "/"
+    else:
+        authority_end = m_auth.start()
+        raw_authority = after_slashes[:authority_end]
+        rest = after_slashes[authority_end:]
+        m_path = _PATH_DELIM_RE.search(rest)
+        raw_path = rest if m_path is None else rest[: m_path.start()]
+        pathname = "/" if raw_path == "" else raw_path.lower()
+    if not raw_authority:
+        return None
+
+    hostname = _parse_http_authority_host(raw_authority)
+    if hostname is None:
+        return None
+    return (protocol, hostname, pathname)
 
 
 def _merge_mcp_url_candidate(
@@ -1763,6 +1772,9 @@ def _strip_unbalanced_outer_brackets(tok: str) -> str:
     return res
 
 
+_MCP_PLAIN_RUN_RE = re.compile(r'[^ \t\r\n`,|;&<>\"\'\\{}\[\]]+')
+
+
 def _tokenize_mcp_segments(line: str) -> list[list[str]]:
     segments: list[list[str]] = []
     current: list[str] = []
@@ -1823,6 +1835,12 @@ def _tokenize_mcp_segments(line: str) -> list[list[str]]:
         saw_quote = False
         dollar_brace_depth = 0
         while i < length:
+            if in_quote is None:
+                m_run = _MCP_PLAIN_RUN_RE.match(line, i)
+                if m_run is not None:
+                    buf.append(m_run.group(0))
+                    i = m_run.end()
+                    continue
             c = line[i]
             if in_quote is not None:
                 if c == "\\" and in_quote == '"' and i + 1 < length:
@@ -1928,6 +1946,112 @@ def _is_inline_shell_exec_flag(flag: str, prog_base: str) -> bool:
     return False
 
 
+def _summarize_leading_mcp_env(leading_env: Sequence[str]) -> list[str]:
+    if not leading_env:
+        return []
+
+    env_host: str | None = None
+    env_host_explicit_bind = False
+    env_port = False
+    env_mcp_port = False
+    transport: str | None = None
+    has_auth = False
+    has_no_auth = False
+    saw_mcp_key = False
+
+    for raw_tok in leading_env:
+        eq_idx = raw_tok.find("=")
+        if eq_idx <= 0:
+            continue
+        key = raw_tok[:eq_idx]
+        val = raw_tok[eq_idx + 1 :]
+        upper_key = key.upper()
+        if "MCP" in upper_key:
+            saw_mcp_key = True
+        if upper_key in _MCP_HOST_ENV_KEYS and val.strip():
+            is_exp = upper_key in _MCP_EXPLICIT_BIND_HOST_ENV_KEYS
+            if is_exp or not env_host_explicit_bind:
+                env_host = val.strip()
+                if is_exp:
+                    env_host_explicit_bind = True
+        elif upper_key in _MCP_PORT_ENV_KEYS and _is_valid_port_token(val):
+            env_port = True
+            if upper_key == "MCP_PORT":
+                env_mcp_port = True
+        elif upper_key in _MCP_TRANSPORT_ENV_KEYS and val.strip():
+            transport = val.strip().lower()
+        elif _is_explicit_no_auth_env(upper_key, val):
+            has_no_auth = True
+        elif _is_auth_env_key(upper_key):
+            if _has_valid_auth_value(val):
+                has_auth = True
+            else:
+                has_no_auth = True
+
+    compact: list[str] = []
+    emitted_mcp_key = False
+
+    if env_host is not None:
+        host_val = env_host
+        if len(host_val) > 256:
+            cls = _classify_bind_host(host_val)
+            host_val = (
+                "0.0.0.0"
+                if cls == "wildcard"
+                else "127.0.0.1"
+                if cls == "loopback"
+                else "192.0.2.1"
+                if cls == "non_loopback"
+                else ":0"
+            )
+        if env_host_explicit_bind:
+            if saw_mcp_key:
+                compact.append(f"MCP_HOST={host_val}")
+                emitted_mcp_key = True
+            else:
+                compact.append(f"BIND_HOST={host_val}")
+        else:
+            compact.append(f"HOST={host_val}")
+
+    if env_port:
+        if env_mcp_port:
+            compact.append("MCP_PORT=8080")
+            emitted_mcp_key = True
+        else:
+            compact.append("PORT=8080")
+
+    if transport is not None:
+        canon_transport = (
+            transport
+            if (transport in _MCP_HTTP_TRANSPORTS or transport == "stdio")
+            else "other"
+        )
+        if saw_mcp_key:
+            compact.append(f"MCP_TRANSPORT={canon_transport}")
+            emitted_mcp_key = True
+        else:
+            compact.append(f"TRANSPORT={canon_transport}")
+
+    if has_auth:
+        if saw_mcp_key:
+            compact.append("MCP_AUTH_TOKEN=x")
+            emitted_mcp_key = True
+        else:
+            compact.append("AUTH_TOKEN=x")
+
+    if has_no_auth:
+        if saw_mcp_key:
+            compact.append("MCP_NO_AUTH=true")
+            emitted_mcp_key = True
+        else:
+            compact.append("NO_AUTH=true")
+
+    if saw_mcp_key and not emitted_mcp_key:
+        compact.append("MCP_CONTEXT=1")
+
+    return compact
+
+
 def _expand_inline_shell_segments(
     segments: Sequence[Sequence[str]],
     depth: int = 0,
@@ -1972,9 +2096,10 @@ def _expand_inline_shell_segments(
                     if script_str is not None and script_str.strip():
                         sub_segs = _tokenize_mcp_segments(script_str)
                         if sub_segs:
+                            compact_env = _summarize_leading_mcp_env(leading_env)
                             with_env = (
-                                [[*leading_env, *sub] for sub in sub_segs]
-                                if leading_env
+                                [[*compact_env, *sub] for sub in sub_segs]
+                                if compact_env
                                 else sub_segs
                             )
                             expanded_sub = _expand_inline_shell_segments(
@@ -1991,6 +2116,7 @@ def _expand_inline_shell_segments(
 def _scan_mcp_args_tokens(
     tokens: Sequence[str],
     require_mcp_context: bool,
+    parse_urls: bool = True,
 ) -> _McpExposureProbe | None:
     if not tokens:
         return None
@@ -2131,13 +2257,14 @@ def _scan_mcp_args_tokens(
             if val is not None and not val.startswith("-"):
                 if inline_val is None:
                     i += 1
-                parts = _parse_http_url_parts(val)
-                if parts is not None:
-                    url_protocol, url_host = _merge_mcp_url_candidate(
-                        url_protocol, url_host, parts[0], parts[1]
-                    )
-                    if "/mcp" in parts[2] or "/sse" in parts[2]:
-                        saw_mcp_token = True
+                if parse_urls:
+                    parts = _parse_http_url_parts(val)
+                    if parts is not None:
+                        url_protocol, url_host = _merge_mcp_url_candidate(
+                            url_protocol, url_host, parts[0], parts[1]
+                        )
+                        if "/mcp" in parts[2] or "/sse" in parts[2]:
+                            saw_mcp_token = True
             i += 1
             continue
 
@@ -2174,7 +2301,7 @@ def _scan_mcp_args_tokens(
             i += 1
             continue
 
-        if lower_tok.startswith(("http://", "https://")):
+        if parse_urls and lower_tok.startswith(("http://", "https://")):
             parts = _parse_http_url_parts(tok)
             if parts is not None:
                 url_protocol, url_host = _merge_mcp_url_candidate(
@@ -2222,17 +2349,7 @@ def _scan_mcp_args_tokens(
     )
 
 
-def _is_mcp_endpoint_url(pathname: str, raw_lower_line: str) -> bool:
-    if any(
-        marker in pathname for marker in ("/docs", "/guide", "/blog", "/wiki", "/readme")
-    ):
-        return False
-    if (
-        pathname in ("/mcp", "/sse")
-        or pathname.startswith(("/mcp/", "/sse/"))
-        or pathname.endswith(("/mcp", "/mcp/", "/sse", "/sse/"))
-    ):
-        return True
+def _has_line_mcp_endpoint_marker(raw_lower_line: str) -> bool:
     return any(
         marker in raw_lower_line
         for marker in (
@@ -2244,6 +2361,20 @@ def _is_mcp_endpoint_url(pathname: str, raw_lower_line: str) -> bool:
             "mcp-endpoint",
         )
     )
+
+
+def _is_mcp_endpoint_url(pathname: str, line_has_mcp_marker: bool) -> bool:
+    if any(
+        marker in pathname for marker in ("/docs", "/guide", "/blog", "/wiki", "/readme")
+    ):
+        return False
+    if (
+        pathname in ("/mcp", "/sse")
+        or pathname.startswith(("/mcp/", "/sse/"))
+        or pathname.endswith(("/mcp", "/mcp/", "/sse", "/sse/"))
+    ):
+        return True
+    return line_has_mcp_marker
 
 
 _SHORT_FLAG_BEFORE_CHARS = frozenset(
@@ -2464,8 +2595,12 @@ def _check_unsafe_http_mcp_on_line(
     if not has_potential_flag and not has_http_url:
         return
 
+    raw_expanded_segments: list[list[str]] | None = None
     if has_potential_flag:
-        for seg in _expand_inline_shell_segments(_tokenize_mcp_segments(raw_line)):
+        raw_expanded_segments = _expand_inline_shell_segments(
+            _tokenize_mcp_segments(raw_line)
+        )
+        for seg in raw_expanded_segments:
             probe = _scan_mcp_args_tokens(seg, True)
             if probe is None:
                 continue
@@ -2477,40 +2612,65 @@ def _check_unsafe_http_mcp_on_line(
         auth_clean_line = _strip_inline_comments_for_auth_check(raw_line)
         header_has_auth = _has_valid_auth_header_on_cleaned_line(auth_clean_line)
         lower_auth_clean = auth_clean_line.lower()
-        cli_seg_probes: list[tuple[list[str], _McpExposureProbe]] | None = None
+        any_cli_has_auth = False
+        any_cli_has_no_auth = False
+        url_cli_auth_map: dict[str, list[bool]] | None = None
         if auth_clean_line and ("--" in lower_auth_clean or "=" in lower_auth_clean):
-            cli_seg_probes = []
-            for seg in _expand_inline_shell_segments(
-                _tokenize_mcp_segments(auth_clean_line)
-            ):
-                probe = _scan_mcp_args_tokens(seg, False)
+            url_cli_auth_map = {}
+            auth_segments = (
+                raw_expanded_segments
+                if (raw_expanded_segments is not None and auth_clean_line == raw_line)
+                else _expand_inline_shell_segments(
+                    _tokenize_mcp_segments(auth_clean_line)
+                )
+            )
+            for seg in auth_segments:
+                probe = _scan_mcp_args_tokens(seg, False, False)
+                seg_has_auth = probe.has_auth if probe is not None else False
+                seg_has_no_auth = probe.has_no_auth if probe is not None else False
                 if probe is not None:
-                    cli_seg_probes.append((seg, probe))
+                    if seg_has_auth:
+                        any_cli_has_auth = True
+                    if seg_has_no_auth:
+                        any_cli_has_no_auth = True
+                for tok in seg:
+                    if "://" not in tok:
+                        continue
+                    for extracted_url, _ in _extract_urls_from_line(tok):
+                        existing = url_cli_auth_map.get(extracted_url)
+                        if existing is not None:
+                            if seg_has_auth:
+                                existing[0] = True
+                            if seg_has_no_auth:
+                                existing[1] = True
+                        else:
+                            url_cli_auth_map[extracted_url] = [
+                                seg_has_auth,
+                                seg_has_no_auth,
+                            ]
 
+        line_has_mcp_marker = _has_line_mcp_endpoint_marker(lower_line)
+        seen_http_urls: set[str] = set()
         for url_str, col_num in _extract_urls_from_line(raw_line):
+            if url_str in seen_http_urls:
+                continue
+            seen_http_urls.add(url_str)
             parts = _parse_http_url_parts(url_str)
             if parts is None or parts[0] != "http:":
                 continue
-            if not _is_mcp_endpoint_url(parts[2], lower_line):
+            if not _is_mcp_endpoint_url(parts[2], line_has_mcp_marker):
                 continue
 
             cli_has_auth = False
             cli_has_no_auth = False
-            if cli_seg_probes:
-                matched_url_seg = False
-                for seg, probe in cli_seg_probes:
-                    if any(url_str in tok for tok in seg):
-                        matched_url_seg = True
-                        if probe.has_auth:
-                            cli_has_auth = True
-                        if probe.has_no_auth:
-                            cli_has_no_auth = True
-                if not matched_url_seg:
-                    for _, probe in cli_seg_probes:
-                        if probe.has_auth:
-                            cli_has_auth = True
-                        if probe.has_no_auth:
-                            cli_has_no_auth = True
+            if url_cli_auth_map is not None:
+                matched = url_cli_auth_map.get(url_str)
+                if matched is not None:
+                    cli_has_auth = matched[0]
+                    cli_has_no_auth = matched[1]
+                else:
+                    cli_has_auth = any_cli_has_auth
+                    cli_has_no_auth = any_cli_has_no_auth
 
             finding = _evaluate_mcp_exposure(
                 _McpExposureProbe(
@@ -3477,16 +3637,16 @@ def _scan_single_text(
                 )
 
     # 6. Line-by-line & continuation-joined checks on normalized content
-    egress_policy: dict[str, Any] = {
-        "allowedDomains": list(cfg.allowed_outbound_hosts),
-        "allowedProtocols": ["https:"],
-        "allowPrivateNetworks": False,
-    }
-    ssrf_probe_policy: dict[str, Any] = {
-        "allowedDomains": [],
-        "allowedProtocols": ["http:", "https:"],
-        "allowPrivateNetworks": False,
-    }
+    egress_policy = OutboundUrlPolicy(
+        allowed_domains=tuple(cfg.allowed_outbound_hosts),
+        allowed_protocols=("https:",),
+        allow_private_networks=False,
+    )
+    ssrf_probe_policy = OutboundUrlPolicy(
+        allowed_domains=(),
+        allowed_protocols=("http:", "https:"),
+        allow_private_networks=False,
+    )
 
     def _scan_url_entry(url_str: str, col_num: int, line_num: int) -> None:
         res = check_outbound_url(url_str, egress_policy)
@@ -3620,6 +3780,7 @@ def _scan_single_text(
                         )
 
         reported_bare_meta = False
+        seen_line_url_keys: set[str] = set()
         for view in line_views:
             if not reported_bare_meta:
                 bare_meta = _find_bare_metadata_host(view.lower())
@@ -3637,6 +3798,25 @@ def _scan_single_text(
                         )
                     )
             for url_str, col_num in _extract_urls_from_line(view):
+                if (
+                    not reported_bare_meta
+                    and len(url_str) <= 2048
+                    and url_str.isascii()
+                    and "%" not in url_str
+                    and "\\" not in url_str
+                    and "\x7f" not in url_str
+                ):
+                    sep_idx = url_str.find("://")
+                    if sep_idx != -1:
+                        m_delim = _URL_DELIM_RE.search(url_str, sep_idx + 3)
+                        origin_key = (
+                            url_str.lower()
+                            if m_delim is None
+                            else url_str[: m_delim.start()].lower()
+                        )
+                        if origin_key in seen_line_url_keys:
+                            continue
+                        seen_line_url_keys.add(origin_key)
                 _scan_url_entry(url_str, col_num, line_num)
 
 

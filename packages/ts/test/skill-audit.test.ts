@@ -1296,4 +1296,139 @@ describe('skill_audit (filesystem, symlinks, limits, ReDoS O(N), CLI)', () => {
     );
     expect(nb3Good.passed).toBe(true);
   });
+
+  it('Strike-4 regressions: O(N) URL auth map without cross-segment curl bleed, O(N) leadingEnv*subSegs canonicalization, and float auth toggle parity', () => {
+    scanSkillContent('warmup');
+
+    // Defect 1 + Pass 3 NB1: curl/wget unauthenticated URLs do NOT inherit auth from sibling npx segment
+    for (const crossSegLine of [
+      'curl http://127.0.0.1:8080/mcp; npx @example/mcp --auth-token "$TOK"\n',
+      'npx @example/mcp --auth-token "$TOK"; curl http://127.0.0.1:8080/mcp\n',
+      'wget -qO- http://127.0.0.1:8080/sse && npx @example/mcp --api-key "$KEY"\n',
+    ]) {
+      const crossRes = scanSkillContent(crossSegLine, {
+        mode: 'strict',
+        fileLabel: 'SKILL.md',
+      });
+      expect(
+        crossRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+
+    // Same-segment --url=... with auth flag remains suppressed on loopback
+    const inlineEqAuth = scanSkillContent(
+      'npx -y @example/mcp-proxy --url=http://127.0.0.1:8080/mcp --auth-token="${MCP_TOKEN}"\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(
+      inlineEqAuth.findings.filter((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')
+    ).toEqual([]);
+
+    // Probe A: "-- " + "http://127.0.0.1:8080/mcp; " * N (N=1000, 2000, 4000 -> 108 KB) linear < 200ms
+    for (const n of [1_000, 2_000, 4_000]) {
+      const probeA = '-- ' + 'http://127.0.0.1:8080/mcp; '.repeat(n);
+      const t0 = performance.now();
+      const resA = scanSkillContent(probeA, { mode: 'strict', fileLabel: 'SKILL.md' });
+      const elapsedA = performance.now() - t0;
+      expect(elapsedA).toBeLessThan(200);
+      expect(
+        resA.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+
+    // Probe B: "-- " + 4000 distinct URLs (123 KB) linear < 200ms
+    const probeB =
+      '-- ' + Array.from({ length: 4_000 }, (_, i) => `http://127.0.0.1:8080/mcp/${i}`).join(' ');
+    const tB = performance.now();
+    const resB = scanSkillContent(probeB, { mode: 'strict', fileLabel: 'SKILL.md' });
+    const elapsedB = performance.now() - tB;
+    expect(elapsedB).toBeLessThan(200);
+    expect(
+      resB.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('medium');
+
+    // Defect 2 (Probe C): "HOST=1 " * k + 'sh -c "' + "a;" * k + '"' (k=500, 1000, 2000) & mcp.json (k=1000) < 100ms
+    for (const k of [500, 1_000, 2_000]) {
+      const probeC = 'HOST=1 '.repeat(k) + 'sh -c "' + 'a;'.repeat(k) + '"';
+      const tC = performance.now();
+      const resC = scanSkillContent(probeC, { mode: 'strict', fileLabel: 'SKILL.md' });
+      const elapsedC = performance.now() - tC;
+      expect(elapsedC).toBeLessThan(100);
+      expect(resC.passed).toBe(true);
+    }
+
+    const probeCMcpCmd = 'HOST=1 '.repeat(1_000) + 'sh -c "' + 'a;'.repeat(1_000) + '"';
+    const probeCMcpJson = JSON.stringify({ mcpServers: { s: { command: probeCMcpCmd } } });
+    const tCMcp = performance.now();
+    const resCMcp = scanSkillContent(probeCMcpJson, { mode: 'warn', fileLabel: 'mcp.json' });
+    const elapsedCMcp = performance.now() - tCMcp;
+    expect(elapsedCMcp).toBeLessThan(100);
+    expect(resCMcp.highestSeverity).toBe('critical');
+
+    // Defect 2: 5,000 distinct MCP_*_TOKEN env keys before depth=2 nested sh -c stays fast and preserves auth
+    const manyMcpTokens =
+      Array.from({ length: 5_000 }, (_, i) => `MCP_WORKER_${i}_TOKEN=tok`).join(' ') +
+      ' sh -c \'bash -c "' +
+      'echo ok; '.repeat(500) +
+      'npx @example/mcp-server --transport http --host 127.0.0.1 --port 8080"\'';
+    const tNested = performance.now();
+    const resNested = scanSkillContent(manyMcpTokens, { mode: 'strict', fileLabel: 'SKILL.md' });
+    const elapsedNested = performance.now() - tNested;
+    expect(elapsedNested).toBeLessThan(200);
+    expect(resNested.passed).toBe(true);
+
+    // Defect 2 semantic preservation across all 6 canonical slots without false MCP context leak
+    expect(
+      scanSkillContent(
+        'BIND_HOST=0.0.0.0 HOST=127.0.0.1 sh -c "npx -y @example/mcp-server"\n',
+        { mode: 'warn', fileLabel: 'SKILL.md' }
+      ).highestSeverity
+    ).toBe('critical');
+    expect(
+      scanSkillContent('BIND_HOST=0.0.0.0 sh -c "python app.py"\n', {
+        mode: 'strict',
+        fileLabel: 'SKILL.md',
+      }).passed
+    ).toBe(true);
+    expect(
+      scanSkillContent('TRANSPORT=custom sh -c "node app.js --port 8080"\n', {
+        mode: 'strict',
+        fileLabel: 'SKILL.md',
+      }).passed
+    ).toBe(true);
+    expect(
+      scanSkillContent('MCP_CUSTOM_FLAG=1 sh -c "node server.js --port 8080"\n', {
+        mode: 'warn',
+        fileLabel: 'SKILL.md',
+      }).highestSeverity
+    ).toBe('high');
+    expect(
+      scanSkillContent(
+        'MCP_AUTH_TOKEN="$TOK" MCP_NO_AUTH=true sh -c "npx @example/mcp --transport http --host 127.0.0.1 --port 8080"\n',
+        { mode: 'strict', fileLabel: 'SKILL.md' }
+      ).findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('medium');
+
+    // Pass 3 NB2: whole-number JSON float 0.0 / 1.0 auth toggles
+    for (const rawFloatToggleJson of [
+      '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"enabled":0.0,"token":"${MCP_TOKEN}"}}}}',
+      '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"required":0.0,"token":"${MCP_TOKEN}"}}}}',
+      '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"disabled":1.0,"token":"${MCP_TOKEN}"}}}}',
+    ]) {
+      const toggleRes = scanSkillContent(rawFloatToggleJson, {
+        mode: 'strict',
+        fileLabel: 'mcp.json',
+      });
+      expect(toggleRes.passed).toBe(false);
+      expect(
+        toggleRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+
+    const enabledFloatOk = scanSkillContent(
+      '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"enabled":1.0,"disabled":0.0,"token":"${MCP_TOKEN}"}}}}',
+      { mode: 'strict', fileLabel: 'mcp.json' }
+    );
+    expect(enabledFloatOk.passed).toBe(true);
+  });
 });

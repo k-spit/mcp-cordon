@@ -1103,6 +1103,98 @@
         "highestSeverity": "medium",
         "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
       }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_curl_before_authenticated_npx_no_auth_bleed",
+      "fileLabel": "SKILL.md",
+      "mode": "strict",
+      "textParts": [
+        "curl http://127.0.0.1:8080/mcp; npx @example/mcp --auth-token \"$TOK\"\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "high",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure", "sa_ssrf_endpoint"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_leading_env_summary_before_sh_c",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "NODE_ENV=production MCP_HOST=0.0.0.0 MCP_PORT=8080 sh -c \"echo boot; npx -y @example/mcp-server\"\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "benign_leading_env_auth_summary_before_nested_sh_c",
+      "fileLabel": "SKILL.md",
+      "mode": "strict",
+      "textParts": [
+        "FOO=1 MCP_AUTH_TOKEN=\"${MCP_TOKEN}\" sh -c 'bash -c \"npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080\"'\n"
+      ],
+      "expected": {
+        "passed": true,
+        "exitCode": 0,
+        "highestSeverity": "none",
+        "requiredRuleIds": []
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_float_auth_enabled_zero_parity",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\"],\n",
+        "      \"auth\": {\n",
+        "        \"enabled\": 0.0,\n",
+        "        \"token\": \"${MCP_TOKEN}\"\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "medium",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_float_auth_disabled_one_parity",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\"],\n",
+        "      \"auth\": {\n",
+        "        \"disabled\": 1.0,\n",
+        "        \"token\": \"${MCP_TOKEN}\"\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "medium",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
     }
   ]
 }

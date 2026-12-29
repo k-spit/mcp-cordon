@@ -1475,3 +1475,155 @@ def test_strike3_regressions_b1_dos_b2_no_auth_b3_multiline_b4_backticks_b5_json
         {"mode": "strict", "fileLabel": "mcp.json"},
     )
     assert nb3_good.passed is True
+
+
+def test_strike4_regressions_linear_url_auth_map_curl_isolation_leading_env_summary_and_float_toggles() -> None:
+    from mcp_cordon.skill_audit import _summarize_leading_mcp_env
+
+    scan_skill_content("warmup")
+
+    # Defect 1 + Pass 3 NB1: curl/wget unauthenticated URLs do NOT inherit auth from sibling npx segment
+    for cross_seg_line in (
+        'curl http://127.0.0.1:8080/mcp; npx @example/mcp --auth-token "$TOK"\n',
+        'npx @example/mcp --auth-token "$TOK"; curl http://127.0.0.1:8080/mcp\n',
+        'wget -qO- http://127.0.0.1:8080/sse && npx @example/mcp --api-key "$KEY"\n',
+    ):
+        cross_res = scan_skill_content(
+            cross_seg_line, {"mode": "strict", "fileLabel": "SKILL.md"}
+        )
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in cross_res.findings
+        )
+
+    # Same-segment --url=... with auth flag remains suppressed on loopback
+    inline_eq_auth = scan_skill_content(
+        'npx -y @example/mcp-proxy --url=http://127.0.0.1:8080/mcp --auth-token="${MCP_TOKEN}"\n',
+        {"mode": "warn", "fileLabel": "SKILL.md"},
+    )
+    assert [
+        f for f in inline_eq_auth.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+    ] == []
+
+    # Probe A: "-- " + "http://127.0.0.1:8080/mcp; " * N (N=1000, 2000, 4000 -> 108 KB) linear < 200ms
+    for n in (1_000, 2_000, 4_000):
+        probe_a = "-- " + ("http://127.0.0.1:8080/mcp; " * n)
+        t0 = time.perf_counter()
+        res_a = scan_skill_content(probe_a, {"mode": "strict", "fileLabel": "SKILL.md"})
+        elapsed_a = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_a < 200.0
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in res_a.findings
+        )
+
+    # Probe B: "-- " + 4000 distinct URLs (123 KB) linear < 200ms
+    probe_b = "-- " + " ".join(
+        f"http://127.0.0.1:8080/mcp/{i}" for i in range(4_000)
+    )
+    t_b = time.perf_counter()
+    res_b = scan_skill_content(probe_b, {"mode": "strict", "fileLabel": "SKILL.md"})
+    elapsed_b = (time.perf_counter() - t_b) * 1000.0
+    assert elapsed_b < 200.0
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+        for f in res_b.findings
+    )
+
+    # Defect 2 (Probe C): "HOST=1 " * k + 'sh -c "' + "a;" * k + '"' (k=500, 1000, 2000) & mcp.json (k=1000) < 100ms
+    for k in (500, 1_000, 2_000):
+        probe_c = ("HOST=1 " * k) + 'sh -c "' + ("a;" * k) + '"'
+        t_c = time.perf_counter()
+        res_c = scan_skill_content(probe_c, {"mode": "strict", "fileLabel": "SKILL.md"})
+        elapsed_c = (time.perf_counter() - t_c) * 1000.0
+        assert elapsed_c < 100.0
+        assert res_c.passed is True
+
+    probe_c_mcp_cmd = ("HOST=1 " * 1_000) + 'sh -c "' + ("a;" * 1_000) + '"'
+    probe_c_mcp_json = json.dumps({"mcpServers": {"s": {"command": probe_c_mcp_cmd}}})
+    t_cmcp = time.perf_counter()
+    res_cmcp = scan_skill_content(
+        probe_c_mcp_json, {"mode": "warn", "fileLabel": "mcp.json"}
+    )
+    elapsed_cmcp = (time.perf_counter() - t_cmcp) * 1000.0
+    assert elapsed_cmcp < 100.0
+    assert res_cmcp.highest_severity == "critical"
+
+    # Defect 2: <= 6 canonical summary bound even with 10,000 distinct MCP_*_TOKEN keys + depth=2 nested sh -c
+    ten_k_tokens = [f"MCP_WORKER_{i}_TOKEN=tok" for i in range(10_000)]
+    summarized = _summarize_leading_mcp_env(ten_k_tokens)
+    assert len(summarized) <= 6
+    assert summarized == ["MCP_AUTH_TOKEN=x"]
+
+    many_mcp_tokens = (
+        " ".join(f"MCP_WORKER_{i}_TOKEN=tok" for i in range(5_000))
+        + " sh -c 'bash -c \""
+        + ("echo ok; " * 500)
+        + "npx @example/mcp-server --transport http --host 127.0.0.1 --port 8080\"'"
+    )
+    t_nested = time.perf_counter()
+    res_nested = scan_skill_content(
+        many_mcp_tokens, {"mode": "strict", "fileLabel": "SKILL.md"}
+    )
+    elapsed_nested = (time.perf_counter() - t_nested) * 1000.0
+    assert elapsed_nested < 200.0
+    assert res_nested.passed is True
+
+    # Defect 2 semantic preservation across all 6 canonical slots without false MCP context leak
+    assert (
+        scan_skill_content(
+            'BIND_HOST=0.0.0.0 HOST=127.0.0.1 sh -c "npx -y @example/mcp-server"\n',
+            {"mode": "warn", "fileLabel": "SKILL.md"},
+        ).highest_severity
+        == "critical"
+    )
+    assert (
+        scan_skill_content(
+            'BIND_HOST=0.0.0.0 sh -c "python app.py"\n',
+            {"mode": "strict", "fileLabel": "SKILL.md"},
+        ).passed
+        is True
+    )
+    assert (
+        scan_skill_content(
+            'TRANSPORT=custom sh -c "node app.js --port 8080"\n',
+            {"mode": "strict", "fileLabel": "SKILL.md"},
+        ).passed
+        is True
+    )
+    assert (
+        scan_skill_content(
+            'MCP_CUSTOM_FLAG=1 sh -c "node server.js --port 8080"\n',
+            {"mode": "warn", "fileLabel": "SKILL.md"},
+        ).highest_severity
+        == "high"
+    )
+    no_auth_override = scan_skill_content(
+        'MCP_AUTH_TOKEN="$TOK" MCP_NO_AUTH=true sh -c "npx @example/mcp --transport http --host 127.0.0.1 --port 8080"\n',
+        {"mode": "strict", "fileLabel": "SKILL.md"},
+    )
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+        for f in no_auth_override.findings
+    )
+
+    # Pass 3 NB2: whole-number JSON float 0.0 / 1.0 auth toggles
+    for raw_float_toggle_json in (
+        '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"enabled":0.0,"token":"${MCP_TOKEN}"}}}}',
+        '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"required":0.0,"token":"${MCP_TOKEN}"}}}}',
+        '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"disabled":1.0,"token":"${MCP_TOKEN}"}}}}',
+    ):
+        toggle_res = scan_skill_content(
+            raw_float_toggle_json, {"mode": "strict", "fileLabel": "mcp.json"}
+        )
+        assert toggle_res.passed is False
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in toggle_res.findings
+        )
+
+    enabled_float_ok = scan_skill_content(
+        '{"mcpServers":{"local":{"command":"npx","args":["@example/mcp","--transport","http","--host","127.0.0.1","--port","8080"],"auth":{"enabled":1.0,"disabled":0.0,"token":"${MCP_TOKEN}"}}}}',
+        {"mode": "strict", "fileLabel": "mcp.json"},
+    )
+    assert enabled_float_ok.passed is True

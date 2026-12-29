@@ -567,6 +567,27 @@ function extractUrlsFromLine(line: string): Array<{ url: string; column: number 
   return out;
 }
 
+function extractCleanUrlOriginCacheKey(url: string): string | null {
+  if (url.length > 2048 || url.includes('%') || url.includes('\\')) {
+    return null;
+  }
+  for (let i = 0; i < url.length; i++) {
+    const code = url.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) return null;
+  }
+  const sepIdx = url.indexOf('://');
+  if (sepIdx === -1) return null;
+  let authEnd = url.length;
+  for (let i = sepIdx + 3; i < url.length; i++) {
+    const code = url.charCodeAt(i);
+    if (code === 0x2f || code === 0x3f || code === 0x23) {
+      authEnd = i;
+      break;
+    }
+  }
+  return url.slice(0, authEnd).toLowerCase();
+}
+
 function findBareMetadataHost(lowerLine: string): { host: string; col: number } | undefined {
   for (const host of METADATA_HOST_LITERALS) {
     let idx = lowerLine.indexOf(host);
@@ -2115,6 +2136,124 @@ function isInlineShellExecFlag(flag: string, progBase: string): boolean {
   return false;
 }
 
+function summarizeLeadingMcpEnv(leadingEnv: readonly string[]): string[] {
+  if (leadingEnv.length === 0) return [];
+
+  let envHost: string | null = null;
+  let envHostExplicitBind = false;
+  let envPort = false;
+  let envMcpPort = false;
+  let transport: string | null = null;
+  let hasAuth = false;
+  let hasNoAuth = false;
+  let sawMcpKey = false;
+
+  for (const rawTok of leadingEnv) {
+    const eqIdx = rawTok.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = rawTok.slice(0, eqIdx);
+    const val = rawTok.slice(eqIdx + 1);
+    const upperKey = key.toUpperCase();
+    if (upperKey.includes('MCP')) {
+      sawMcpKey = true;
+    }
+    if (MCP_HOST_ENV_KEYS.has(upperKey) && val.trim()) {
+      const isExp = MCP_EXPLICIT_BIND_HOST_ENV_KEYS.has(upperKey);
+      if (isExp || !envHostExplicitBind) {
+        envHost = val.trim();
+        if (isExp) envHostExplicitBind = true;
+      }
+    } else if (MCP_PORT_ENV_KEYS.has(upperKey) && isValidPortToken(val)) {
+      envPort = true;
+      if (upperKey === 'MCP_PORT') envMcpPort = true;
+    } else if (MCP_TRANSPORT_ENV_KEYS.has(upperKey) && val.trim()) {
+      transport = val.trim().toLowerCase();
+    } else if (isExplicitNoAuthEnv(upperKey, val)) {
+      hasNoAuth = true;
+    } else if (isAuthEnvKey(upperKey)) {
+      if (hasValidAuthValue(val)) {
+        hasAuth = true;
+      } else {
+        hasNoAuth = true;
+      }
+    }
+  }
+
+  const compact: string[] = [];
+  let emittedMcpKey = false;
+
+  if (envHost !== null) {
+    let hostVal = envHost;
+    if (hostVal.length > 256) {
+      const cls = classifyBindHost(hostVal);
+      hostVal =
+        cls === 'wildcard'
+          ? '0.0.0.0'
+          : cls === 'loopback'
+            ? '127.0.0.1'
+            : cls === 'non_loopback'
+              ? '192.0.2.1'
+              : ':0';
+    }
+    if (envHostExplicitBind) {
+      if (sawMcpKey) {
+        compact.push(`MCP_HOST=${hostVal}`);
+        emittedMcpKey = true;
+      } else {
+        compact.push(`BIND_HOST=${hostVal}`);
+      }
+    } else {
+      compact.push(`HOST=${hostVal}`);
+    }
+  }
+
+  if (envPort) {
+    if (envMcpPort) {
+      compact.push('MCP_PORT=8080');
+      emittedMcpKey = true;
+    } else {
+      compact.push('PORT=8080');
+    }
+  }
+
+  if (transport !== null) {
+    const canonTransport =
+      MCP_HTTP_TRANSPORTS.has(transport) || transport === 'stdio'
+        ? transport
+        : 'other';
+    if (sawMcpKey) {
+      compact.push(`MCP_TRANSPORT=${canonTransport}`);
+      emittedMcpKey = true;
+    } else {
+      compact.push(`TRANSPORT=${canonTransport}`);
+    }
+  }
+
+  if (hasAuth) {
+    if (sawMcpKey) {
+      compact.push('MCP_AUTH_TOKEN=x');
+      emittedMcpKey = true;
+    } else {
+      compact.push('AUTH_TOKEN=x');
+    }
+  }
+
+  if (hasNoAuth) {
+    if (sawMcpKey) {
+      compact.push('MCP_NO_AUTH=true');
+      emittedMcpKey = true;
+    } else {
+      compact.push('NO_AUTH=true');
+    }
+  }
+
+  if (sawMcpKey && !emittedMcpKey) {
+    compact.push('MCP_CONTEXT=1');
+  }
+
+  return compact;
+}
+
 function expandInlineShellSegments(
   segments: readonly string[][],
   depth = 0
@@ -2160,9 +2299,10 @@ function expandInlineShellSegments(
           if (scriptStr !== undefined && scriptStr.trim()) {
             const subSegs = tokenizeMcpSegments(scriptStr);
             if (subSegs.length > 0) {
+              const compactEnv = summarizeLeadingMcpEnv(leadingEnv);
               const withEnv =
-                leadingEnv.length > 0
-                  ? subSegs.map((sub) => [...leadingEnv, ...sub])
+                compactEnv.length > 0
+                  ? subSegs.map((sub) => [...compactEnv, ...sub])
                   : subSegs;
               expandedSub = expandInlineShellSegments(withEnv, depth + 1);
             }
@@ -2184,7 +2324,8 @@ function expandInlineShellSegments(
 
 function scanMcpArgsTokens(
   tokens: readonly string[],
-  requireMcpContext: boolean
+  requireMcpContext: boolean,
+  parseUrls = true
 ): McpExposureProbe | null {
   if (tokens.length === 0) return null;
 
@@ -2322,13 +2463,15 @@ function scanMcpArgsTokens(
       const val = inlineVal !== undefined ? inlineVal : tokens[i + 1];
       if (val !== undefined && !val.startsWith('-')) {
         if (inlineVal === undefined) i++;
-        const parts = parseHttpUrlParts(val);
-        if (parts) {
-          const merged = mergeMcpUrlCandidate(urlProtocol, urlHost, parts.protocol, parts.hostname);
-          urlProtocol = merged.protocol;
-          urlHost = merged.host;
-          if (parts.pathname.includes('/mcp') || parts.pathname.includes('/sse')) {
-            sawMcpToken = true;
+        if (parseUrls) {
+          const parts = parseHttpUrlParts(val);
+          if (parts) {
+            const merged = mergeMcpUrlCandidate(urlProtocol, urlHost, parts.protocol, parts.hostname);
+            urlProtocol = merged.protocol;
+            urlHost = merged.host;
+            if (parts.pathname.includes('/mcp') || parts.pathname.includes('/sse')) {
+              sawMcpToken = true;
+            }
           }
         }
       }
@@ -2370,7 +2513,7 @@ function scanMcpArgsTokens(
       continue;
     }
 
-    if (/^https?:\/\//i.test(tok)) {
+    if (parseUrls && /^https?:\/\//i.test(tok)) {
       const parts = parseHttpUrlParts(tok);
       if (parts) {
         const merged = mergeMcpUrlCandidate(urlProtocol, urlHost, parts.protocol, parts.hostname);
@@ -2417,7 +2560,18 @@ function scanMcpArgsTokens(
   };
 }
 
-function isMcpEndpointUrl(parts: { pathname: string }, rawLowerLine: string): boolean {
+function hasLineMcpEndpointMarker(rawLowerLine: string): boolean {
+  return (
+    rawLowerLine.includes('serverurl') ||
+    rawLowerLine.includes('mcp_url') ||
+    rawLowerLine.includes('mcp_endpoint') ||
+    rawLowerLine.includes('mcp_server') ||
+    rawLowerLine.includes('mcp-url') ||
+    rawLowerLine.includes('mcp-endpoint')
+  );
+}
+
+function isMcpEndpointUrl(parts: { pathname: string }, lineHasMcpMarker: boolean): boolean {
   const path = parts.pathname;
   if (
     path.includes('/docs') ||
@@ -2440,14 +2594,7 @@ function isMcpEndpointUrl(parts: { pathname: string }, rawLowerLine: string): bo
   if (hasMcpPath) {
     return true;
   }
-  return (
-    rawLowerLine.includes('serverurl') ||
-    rawLowerLine.includes('mcp_url') ||
-    rawLowerLine.includes('mcp_endpoint') ||
-    rawLowerLine.includes('mcp_server') ||
-    rawLowerLine.includes('mcp-url') ||
-    rawLowerLine.includes('mcp-endpoint')
-  );
+  return lineHasMcpMarker;
 }
 
 function hasShortMcpFlagCandidate(lowerLine: string): boolean {
@@ -2709,9 +2856,10 @@ function checkUnsafeHttpMcpOnLine(
     return;
   }
 
+  let rawExpandedSegments: string[][] | null = null;
   if (hasPotentialFlag) {
-    const segments = expandInlineShellSegments(tokenizeMcpSegments(rawLine));
-    for (const seg of segments) {
+    rawExpandedSegments = expandInlineShellSegments(tokenizeMcpSegments(rawLine));
+    for (const seg of rawExpandedSegments) {
       const probe = scanMcpArgsTokens(seg, true);
       if (!probe) continue;
       const finding = evaluateMcpExposure(probe, file, lineNum, 1);
@@ -2725,41 +2873,63 @@ function checkUnsafeHttpMcpOnLine(
     const authCleanLine = stripInlineCommentsForAuthCheck(rawLine);
     const headerHasAuth = hasValidAuthHeaderOnCleanedLine(authCleanLine);
     const lowerAuthClean = authCleanLine.toLowerCase();
-    let cliSegProbes: Array<{ seg: string[]; probe: McpExposureProbe }> | null = null;
+    let anyCliHasAuth = false;
+    let anyCliHasNoAuth = false;
+    let urlCliAuthMap: Map<string, { hasAuth: boolean; hasNoAuth: boolean }> | null = null;
     if (
       authCleanLine &&
       (lowerAuthClean.includes('--') || lowerAuthClean.includes('='))
     ) {
-      cliSegProbes = [];
-      for (const seg of expandInlineShellSegments(tokenizeMcpSegments(authCleanLine))) {
-        const probe = scanMcpArgsTokens(seg, false);
-        if (probe) {
-          cliSegProbes.push({ seg, probe });
+      urlCliAuthMap = new Map();
+      const authSegments =
+        rawExpandedSegments !== null && authCleanLine === rawLine
+          ? rawExpandedSegments
+          : expandInlineShellSegments(tokenizeMcpSegments(authCleanLine));
+      for (const seg of authSegments) {
+        const probe = scanMcpArgsTokens(seg, false, false);
+        const segHasAuth = probe !== null ? probe.hasAuth : false;
+        const segHasNoAuth = probe !== null ? probe.hasNoAuth : false;
+        if (probe !== null) {
+          if (segHasAuth) anyCliHasAuth = true;
+          if (segHasNoAuth) anyCliHasNoAuth = true;
+        }
+        for (const tok of seg) {
+          if (!tok.includes('://')) continue;
+          for (const extracted of extractUrlsFromLine(tok)) {
+            const existing = urlCliAuthMap.get(extracted.url);
+            if (existing !== undefined) {
+              if (segHasAuth) existing.hasAuth = true;
+              if (segHasNoAuth) existing.hasNoAuth = true;
+            } else {
+              urlCliAuthMap.set(extracted.url, {
+                hasAuth: segHasAuth,
+                hasNoAuth: segHasNoAuth,
+              });
+            }
+          }
         }
       }
     }
 
+    const lineHasMcpMarker = hasLineMcpEndpointMarker(lowerLine);
+    const seenHttpUrls = new Set<string>();
     for (const entry of extractUrlsFromLine(rawLine)) {
+      if (seenHttpUrls.has(entry.url)) continue;
+      seenHttpUrls.add(entry.url);
       const parts = parseHttpUrlParts(entry.url);
       if (!parts || parts.protocol !== 'http:') continue;
-      if (!isMcpEndpointUrl(parts, lowerLine)) continue;
+      if (!isMcpEndpointUrl(parts, lineHasMcpMarker)) continue;
 
       let cliHasAuth = false;
       let cliHasNoAuth = false;
-      if (cliSegProbes !== null && cliSegProbes.length > 0) {
-        let matchedUrlSeg = false;
-        for (const item of cliSegProbes) {
-          if (item.seg.some((tok) => tok.includes(entry.url))) {
-            matchedUrlSeg = true;
-            if (item.probe.hasAuth) cliHasAuth = true;
-            if (item.probe.hasNoAuth) cliHasNoAuth = true;
-          }
-        }
-        if (!matchedUrlSeg) {
-          for (const item of cliSegProbes) {
-            if (item.probe.hasAuth) cliHasAuth = true;
-            if (item.probe.hasNoAuth) cliHasNoAuth = true;
-          }
+      if (urlCliAuthMap !== null) {
+        const matched = urlCliAuthMap.get(entry.url);
+        if (matched !== undefined) {
+          cliHasAuth = matched.hasAuth;
+          cliHasNoAuth = matched.hasNoAuth;
+        } else {
+          cliHasAuth = anyCliHasAuth;
+          cliHasNoAuth = anyCliHasNoAuth;
         }
       }
 
@@ -4032,6 +4202,7 @@ function scanSingleTextInternal(
     }
 
     let reportedBareMeta = false;
+    const seenLineUrlKeys = new Set<string>();
     for (const view of lineViews) {
       if (!reportedBareMeta) {
         const bareMeta = findBareMetadataHost(view.toLowerCase());
@@ -4049,6 +4220,13 @@ function scanSingleTextInternal(
         }
       }
       for (const entry of extractUrlsFromLine(view)) {
+        if (!reportedBareMeta) {
+          const originKey = extractCleanUrlOriginCacheKey(entry.url);
+          if (originKey !== null) {
+            if (seenLineUrlKeys.has(originKey)) continue;
+            seenLineUrlKeys.add(originKey);
+          }
+        }
         scanUrlEntry(entry, lineNum);
       }
     }
