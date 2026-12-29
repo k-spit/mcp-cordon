@@ -215,7 +215,12 @@ def decode_untrusted_bytes_strict(
         )
 
 
+_DANGEROUS_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
 def _strip_invisible_characters(text: str) -> tuple[str, bool, list[int]]:
+    if text.isascii() and _DANGEROUS_ASCII_CTRL_RE.search(text) is None:
+        return text, False, []
     out: list[str] = []
     index_map: list[int] = []
     stripped = False
@@ -377,6 +382,8 @@ def _severity_rank(severity: InjectionSeverity | InjectionRiskLevel) -> int:
 def _scan_invisible_smuggling(
     text: str, disabled: set[str]
 ) -> list[PromptInjectionMatch]:
+    if text.isascii() and _DANGEROUS_ASCII_CTRL_RE.search(text) is None:
+        return []
     matches: list[PromptInjectionMatch] = []
     bidi_start = -1
     bidi_end = -1

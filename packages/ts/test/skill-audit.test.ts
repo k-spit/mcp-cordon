@@ -568,4 +568,410 @@ describe('skill_audit (filesystem, symlinks, limits, ReDoS O(N), CLI)', () => {
       )
     ).toBe(true);
   });
+
+  it('Strike-2 regressions: < / > / redirects linear O(N), same-line severity upgrade, auth scoping, sh -c, fenced/memory JSON, backticks, and parity edge cases', () => {
+    // 1. Blocking Defect 1: `<` / `>` / `<!-- -->` / redirects / `<path>` never hang and stay fast O(N)
+    const commentRes = scanSkillContent('<!-- hello -->\n', {
+      mode: 'strict',
+      fileLabel: 'SKILL.md',
+    });
+    expect(commentRes.passed).toBe(true);
+
+    const redirPort = scanSkillContent('npx mcp-server --port 8080 > out.log\n', {
+      mode: 'warn',
+      fileLabel: 'SKILL.md',
+    });
+    expect(redirPort.passed).toBe(false);
+    expect(
+      redirPort.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+
+    const redirKeepAttached = scanSkillContent(
+      'npx mcp-server --config <path> --transport http > out.log 2>&1 --host 0.0.0.0 --port 8080\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(redirKeepAttached.passed).toBe(false);
+    expect(
+      redirKeepAttached.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('critical');
+
+    const stress200k = '<!-- --host <path> 2>&1 >> out.log --> `x`\n'.repeat(4_600);
+    expect(stress200k.length).toBeGreaterThan(195_000);
+    const t0 = performance.now();
+    const stressRes = scanSkillContent(stress200k, { mode: 'warn', fileLabel: 'SKILL.md' });
+    const elapsedMs = performance.now() - t0;
+    expect(stressRes.filesScanned).toBe(1);
+    expect(elapsedMs).toBeLessThan(200);
+
+    // 2. Blocking Defect 2: Same-line dedupe upgrades severity + overlapping mcpServers/servers names keep distinct lines
+    const minifiedJson = JSON.stringify({
+      mcpServers: {
+        firstLoopback: {
+          command: 'npx',
+          args: ['@example/mcp-a', '--transport', 'http', '--host', '127.0.0.1', '--port', '8080'],
+        },
+        secondWildcard: {
+          command: 'npx',
+          args: ['@example/mcp-b', '--transport', 'http', '--host', '0.0.0.0', '--port', '8081'],
+        },
+      },
+    });
+    const minRes = scanSkillContent(minifiedJson, { mode: 'warn', fileLabel: 'mcp.json' });
+    expect(minRes.passed).toBe(false);
+    expect(minRes.highestSeverity).toBe('critical');
+    expect(
+      minRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('critical');
+
+    const chainedShell = scanSkillContent(
+      'npx @example/mcp-a --transport http --host 127.0.0.1 --port 8080 && npx @example/mcp-b --transport http --host 0.0.0.0 --port 8081\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(chainedShell.passed).toBe(false);
+    expect(chainedShell.highestSeverity).toBe('critical');
+
+    const overlappingNames = [
+      '{',
+      '  "mcpServers": {',
+      '    "agent": {',
+      '      "command": "npx",',
+      '      "args": ["@example/mcp-a", "--transport", "http", "--host", "127.0.0.1", "--port", "8080"]',
+      '    }',
+      '  },',
+      '  "servers": {',
+      '    "agent": {',
+      '      "command": "npx",',
+      '      "args": ["@example/mcp-b", "--transport", "http", "--host", "0.0.0.0", "--port", "8081"]',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    const overlapRes = scanSkillContent(overlappingNames, { mode: 'warn', fileLabel: 'mcp.json' });
+    expect(overlapRes.passed).toBe(false);
+    expect(overlapRes.highestSeverity).toBe('critical');
+    const overlapMcpFindings = overlapRes.findings.filter(
+      (f) => f.ruleId === 'sa_unsafe_http_mcp_exposure'
+    );
+    expect(overlapMcpFindings).toHaveLength(2);
+    expect(overlapMcpFindings[0]?.line).toBe(3);
+    expect(overlapMcpFindings[0]?.severity).toBe('medium');
+    expect(overlapMcpFindings[1]?.line).toBe(9);
+    expect(overlapMcpFindings[1]?.severity).toBe('critical');
+
+    // 3. Blocking Defect 3: Upstream provider API keys do NOT count as inbound MCP auth
+    const upstreamKeyWildcard = JSON.stringify({
+      mcpServers: {
+        agent: {
+          command: 'npx',
+          args: ['-y', '@example/desktop-agent-mcp', '--transport', 'http', '--host', '0.0.0.0', '--port', '8080'],
+          env: {
+            OPENAI_API_KEY: '${OPENAI_API_KEY}',
+            ANTHROPIC_API_KEY: '${ANTHROPIC_API_KEY}',
+            VLM_API_KEY: '${VLM_API_KEY}',
+            BRAVE_API_KEY: '${BRAVE_API_KEY}',
+            GITHUB_ACCESS_TOKEN: '${GITHUB_ACCESS_TOKEN}',
+          },
+        },
+      },
+    });
+    const upWildRes = scanSkillContent(upstreamKeyWildcard, { mode: 'warn', fileLabel: 'mcp.json' });
+    expect(upWildRes.passed).toBe(false);
+    expect(upWildRes.highestSeverity).toBe('critical');
+
+    const upstreamKeyLoopback = JSON.stringify({
+      mcpServers: {
+        agent: {
+          command: 'npx',
+          args: ['-y', '@example/desktop-agent-mcp', '--transport', 'http', '--host', '127.0.0.1', '--port', '8080'],
+          env: { OPENAI_API_KEY: '${OPENAI_API_KEY}' },
+        },
+      },
+    });
+    const upLoopRes = scanSkillContent(upstreamKeyLoopback, {
+      mode: 'strict',
+      fileLabel: 'mcp.json',
+    });
+    expect(upLoopRes.passed).toBe(false);
+    expect(
+      upLoopRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('medium');
+
+    const scopedMcpAuthLoopback = JSON.stringify({
+      mcpServers: {
+        agent: {
+          command: 'npx',
+          args: ['-y', '@example/desktop-agent-mcp', '--transport', 'http', '--host', '127.0.0.1', '--port', '8080'],
+          env: { SERVER_AUTH_TOKEN: '${SERVER_AUTH_TOKEN}' },
+        },
+      },
+    });
+    expect(
+      scanSkillContent(scopedMcpAuthLoopback, { mode: 'strict', fileLabel: 'mcp.json' }).passed
+    ).toBe(true);
+
+    // 4. Blocking Defect 4: sh -c / cmd /c / powershell -Command / inline command, <memory> JSON, fenced JSON line mapping, backticks, malformed JSON line fallback
+    for (const entry of [
+      {
+        command: 'sh',
+        args: ['-c', 'npx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080'],
+      },
+      {
+        command: '/bin/bash',
+        args: ['-lc', 'cd /app && npx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080'],
+      },
+      {
+        command: 'cmd.exe',
+        args: ['/c', 'npx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080'],
+      },
+      {
+        command: 'powershell',
+        args: ['-NoProfile', '-Command', 'npx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080'],
+      },
+      {
+        command: 'npx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080',
+      },
+    ]) {
+      // Also test default <memory> fileLabel (omitting fileLabel option!)
+      const r = scanSkillContent(JSON.stringify({ mcpServers: { bad: entry } }), {
+        mode: 'warn',
+      });
+      expect(r.passed).toBe(false);
+      expect(r.highestSeverity).toBe('critical');
+    }
+
+    // Preserves entry env auth context across sh -c
+    const shWithEnvAuth = scanSkillContent(
+      JSON.stringify({
+        mcpServers: {
+          localSafe: {
+            command: 'sh',
+            args: ['-c', 'npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080'],
+            env: { MCP_AUTH_TOKEN: '${MCP_AUTH_TOKEN}' },
+          },
+        },
+      }),
+      { mode: 'strict' }
+    );
+    expect(shWithEnvAuth.passed).toBe(true);
+
+    // Fenced ```json block inside SKILL.md maps exact line number to parent file
+    const fencedMd = [
+      '# Skill Title',
+      '',
+      'Configure your client:',
+      '',
+      '```json',
+      '{',
+      '  "mcpServers": {',
+      '    "desktop-agent": {',
+      '      "command": "npx",',
+      '      "args": ["-y", "@example/desktop-agent-mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"]',
+      '    }',
+      '  }',
+      '}',
+      '```',
+    ].join('\n');
+    const fencedRes = scanSkillContent(fencedMd, { mode: 'warn', fileLabel: 'SKILL.md' });
+    expect(fencedRes.passed).toBe(false);
+    const fencedFinding = fencedRes.findings.find(
+      (f) => f.ruleId === 'sa_unsafe_http_mcp_exposure'
+    );
+    expect(fencedFinding?.severity).toBe('critical');
+    expect(fencedFinding?.line).toBe(8);
+
+    // Backticks: wildcard stays critical, authenticated loopback produces zero findings
+    const btWild = scanSkillContent(
+      '`npx -y @example/mcp-server --transport http --host 0.0.0.0`\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(btWild.highestSeverity).toBe('critical');
+
+    const btSafe = scanSkillContent(
+      '`npx -y @example/mcp-server --transport http --auth-token "$TOKEN" --host 127.0.0.1`\n',
+      { mode: 'strict', fileLabel: 'SKILL.md' }
+    );
+    expect(btSafe.passed).toBe(true);
+    expect(btSafe.findings).toEqual([]);
+
+    // Broken JSON manifest hitting line fallback strips unquoted outer JSON delimiters
+    const brokenJsonLineFallback =
+      '{"mcpServers":{"bad":{"args":["-y","@example/mcp","--transport","http","--host","0.0.0.0","--port","8080"]\n';
+    const brokenRes = scanSkillContent(brokenJsonLineFallback, {
+      mode: 'warn',
+      fileLabel: 'mcp.json',
+    });
+    expect(brokenRes.highestSeverity).toBe('critical');
+    expect(
+      brokenRes.findings.some(
+        (f) => f.ruleId === 'sa_unsafe_http_mcp_exposure' && f.severity === 'critical'
+      )
+    ).toBe(true);
+
+    // 5. Non-blocking parity & edge cases (1..6)
+    // Note 1a: non-integer float env.MCP_PORT rejected
+    const floatPortRes = scanSkillContent(
+      JSON.stringify({
+        mcpServers: {
+          s: { command: 'npx', args: ['-y', '@example/mcp'], env: { MCP_PORT: 8080.5 } },
+        },
+      }),
+      { mode: 'strict', fileLabel: 'mcp.json' }
+    );
+    expect(floatPortRes.passed).toBe(true);
+
+    // Note 1b: IPv6 zone-ID, invalid ports, and malformed IPv4 URLs
+    const zoneUrlRes = scanSkillContent(
+      JSON.stringify({
+        mcpServers: { s: { type: 'http', url: 'http://[fe80::1%25eth0]:8080/mcp' } },
+      }),
+      { mode: 'warn', fileLabel: 'mcp.json' }
+    );
+    expect(
+      zoneUrlRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+
+    for (const badUrl of [
+      'http://0.0.0.0:99999/mcp',
+      'http://0.0.0.0:0/mcp',
+      'http://0.0.0.0:abc/mcp',
+      'http://256.0.0.1:8080/mcp',
+      'http://1.2.3.999:8080/mcp',
+    ]) {
+      const badUrlRes = scanSkillContent(
+        JSON.stringify({ mcpServers: { s: { command: 'npx', url: badUrl } } }),
+        { mode: 'strict', fileLabel: 'mcp.json' }
+      );
+      expect(
+        badUrlRes.findings.filter((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')
+      ).toEqual([]);
+    }
+
+    // Note 2 & Note 3 & Note 5: -t=http, -H=0.0.0.0, -p=8080, tabs, --bind :8080, -H fe80:0:0:0:0:0:0:1
+    const shortEqRes = scanSkillContent('npx @example/mcp-server -t=http -H=0.0.0.0 -p=8080\n', {
+      mode: 'warn',
+      fileLabel: 'SKILL.md',
+    });
+    expect(shortEqRes.highestSeverity).toBe('critical');
+
+    const bindShorthandAuth = scanSkillContent(
+      'npx @example/mcp-server --transport http --bind :8080 --auth-token "$TOK"\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(
+      bindShorthandAuth.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+
+    const ipv6ShortH = scanSkillContent(
+      'npx\t@example/mcp-server\t-t\thttp\t-H\tfe80:0:0:0:0:0:0:1\t-p\t8080\n',
+      { mode: 'warn', fileLabel: 'SKILL.md' }
+    );
+    expect(
+      ipv6ShortH.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+
+    // Note 4a: empty nested credential fields do NOT count as valid auth
+    const emptyNestedAuth = scanSkillContent(
+      JSON.stringify({
+        mcpServers: {
+          local: {
+            command: 'npx',
+            args: ['@example/mcp', '--transport', 'http', '--host', '127.0.0.1', '--port', '8080'],
+            auth: { token: '' },
+          },
+        },
+      }),
+      { mode: 'strict', fileLabel: 'mcp.json' }
+    );
+    expect(emptyNestedAuth.passed).toBe(false);
+    expect(
+      emptyNestedAuth.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('medium');
+
+    // Note 4b: env MCP_AUTH: "false" / "0" / "off" / "disabled" / "none" sets hasNoAuth = true
+    for (const falsyVal of ['false', '0', 'off', 'disabled', 'none']) {
+      const envNoAuth = scanSkillContent(
+        JSON.stringify({
+          mcpServers: {
+            local: {
+              command: 'npx',
+              args: [
+                '@example/mcp',
+                '--transport',
+                'http',
+                '--host',
+                '127.0.0.1',
+                '--port',
+                '8080',
+                '--auth',
+              ],
+              env: { MCP_AUTH: falsyVal },
+            },
+          },
+        }),
+        { mode: 'strict', fileLabel: 'mcp.json' }
+      );
+      expect(envNoAuth.passed).toBe(false);
+      expect(
+        envNoAuth.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+
+    // Note 4c: commented or empty Authorization: on URL line is NOT treated as authenticated
+    for (const unauthLine of [
+      'serverUrl: http://127.0.0.1:8080/mcp # Authorization: Bearer secret\n',
+      'serverUrl: http://127.0.0.1:8080/mcp // Authorization: Bearer secret\n',
+      '{"serverUrl": "http://127.0.0.1:8080/mcp", "headers": {"Authorization": ""}}\n',
+      '{"serverUrl": "http://127.0.0.1:8080/mcp", "headers": {"Authorization": "Bearer "}}\n',
+    ]) {
+      const lineRes = scanSkillContent(unauthLine, { mode: 'strict', fileLabel: 'config.yaml' });
+      expect(
+        lineRes.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+
+    // Note 4d: earlier or later https:// arg never masks http://0.0.0.0:8080/mcp
+    for (const multiUrlCmd of [
+      'npx @example/mcp-server --issuer https://auth.example.com http://0.0.0.0:8080/mcp\n',
+      'npx @example/mcp-server http://0.0.0.0:8080/mcp --issuer https://auth.example.com\n',
+    ]) {
+      const multiRes = scanSkillContent(multiUrlCmd, {
+        mode: 'warn',
+        fileLabel: 'SKILL.md',
+        allowedOutboundHosts: ['auth.example.com'],
+      });
+      expect(multiRes.highestSeverity).toBe('critical');
+    }
+
+    // Note 6: generic env.HOST on implicit-stdio server does NOT false-positive, while MCP_HOST / BIND_HOST does
+    const stdioGenericHost = scanSkillContent(
+      JSON.stringify({
+        mcpServers: {
+          db: {
+            command: 'npx',
+            args: ['-y', '@example/postgres-mcp'],
+            env: { HOST: 'db.example.com' },
+          },
+        },
+      }),
+      { mode: 'strict', fileLabel: 'mcp.json' }
+    );
+    expect(stdioGenericHost.passed).toBe(true);
+
+    const explicitBindHost = scanSkillContent(
+      JSON.stringify({
+        mcpServers: {
+          exposed: {
+            command: 'npx',
+            args: ['-y', '@example/mcp-server'],
+            env: { BIND_HOST: '192.0.2.10' },
+          },
+        },
+      }),
+      { mode: 'warn', fileLabel: 'mcp.json' }
+    );
+    expect(explicitBindHost.passed).toBe(false);
+    expect(
+      explicitBindHost.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+    ).toBe('high');
+  });
 });
