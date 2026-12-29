@@ -29,8 +29,9 @@ import {
   resolveEffectiveUntrustedOptionsForTool,
   resolveToolContract,
   type GuardOptions,
+  type ViolationCategory,
 } from './policy.js';
-import { sanitizePublicRuleId } from './recovery.js';
+import { resolveRecoveryHint, sanitizePublicRuleId } from './recovery.js';
 import { scanValue, type ValueSecretFinding } from './secrets.js';
 
 export type JsonRpcId = string | number;
@@ -195,7 +196,8 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
   function blockInbound(
     message: JsonRpcMessageLike,
     ruleId: string,
-    data?: unknown
+    data?: unknown,
+    category?: ViolationCategory
   ): InboundDecision {
     if (hasValidRequestId(message.id)) {
       return {
@@ -203,7 +205,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         errorResponse: {
           jsonrpc: '2.0',
           id: message.id,
-          error: createBlockedJsonRpcError(ruleId, data),
+          error: createBlockedJsonRpcError(ruleId, data, category),
         },
       };
     }
@@ -256,7 +258,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         reason: laneRes.reason,
         sink: laneRes.sink,
         ...(laneRes.matchedPath ? { matchedPath: laneRes.matchedPath } : {}),
-      });
+      }, 'lane');
     }
 
     return undefined;
@@ -276,7 +278,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         errorResponse: {
           jsonrpc: '2.0',
           id: null,
-          error: createBlockedJsonRpcError('invalid_message'),
+          error: createBlockedJsonRpcError('invalid_message', undefined, 'tool'),
         },
       };
     }
@@ -402,7 +404,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             toolName,
             matchCount: 1,
           });
-          return blockInbound(msg, ruleId);
+          return blockInbound(msg, ruleId, undefined, 'tool');
         }
       } else {
         if (rawToolName === '') {
@@ -417,7 +419,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               method,
               matchCount: 1,
             });
-            return blockInbound(msg, ruleId);
+            return blockInbound(msg, ruleId, undefined, 'tool');
           }
         }
         const hasAllow = Boolean(options?.tools?.allow && options.tools.allow.length > 0);
@@ -433,7 +435,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             method,
             matchCount: 1,
           });
-          return blockInbound(msg, ruleId);
+          return blockInbound(msg, ruleId, undefined, 'tool');
         }
       }
 
@@ -471,7 +473,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               matchCount: 1,
             });
           }
-          return blockInbound(msg, 'unknown_arg_key');
+          return blockInbound(msg, 'unknown_arg_key', undefined, 'tool');
         }
       }
 
@@ -501,7 +503,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               matchCount: 1,
             });
           }
-          return blockInbound(msg, urlFindings[0]!.ruleId);
+          return blockInbound(msg, urlFindings[0]!.ruleId, undefined, 'egress');
         }
       }
 
@@ -527,7 +529,13 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               matchCount: 1,
             });
           }
-          return blockInbound(msg, pathFindings[0]!.ruleId);
+          const firstPath = pathFindings[0]!;
+          return blockInbound(
+            msg,
+            firstPath.ruleId,
+            undefined,
+            firstPath.reason === 'excluded_project' ? 'project' : 'path'
+          );
         }
       }
 
@@ -541,7 +549,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               method,
               toolName,
             });
-            return blockInbound(msg, firstSecretRuleId(scanRes.findings));
+            return blockInbound(msg, firstSecretRuleId(scanRes.findings), undefined, 'secret');
           }
           if (mode === 'redact') {
             emitSecretFindings(options, scanRes.findings, 'inbound', 'redacted', {
@@ -603,7 +611,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             fieldPath: 'uri',
             matchCount: 1,
           });
-          return blockInbound(msg, ruleId);
+          return blockInbound(msg, ruleId, undefined, 'egress');
         }
       }
 
@@ -611,16 +619,17 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         const check = checkPath(uriStr, pathOptions);
         if (!check.allowed) {
           const ruleId = check.ruleId ?? 'path_denied';
+          const pathCategory = check.reason === 'excluded_project' ? 'project' : 'path';
           emitViolation(options, {
             ruleId,
-            category: check.reason === 'excluded_project' ? 'project' : 'path',
+            category: pathCategory,
             direction: 'inbound',
             action: 'blocked',
             method,
             fieldPath: 'uri',
             matchCount: 1,
           });
-          return blockInbound(msg, ruleId);
+          return blockInbound(msg, ruleId, undefined, pathCategory);
         }
       }
 
@@ -638,7 +647,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             fieldPath: 'uri',
             matchCount: 1,
           });
-          return blockInbound(msg, ruleId);
+          return blockInbound(msg, ruleId, undefined, 'egress');
         }
       }
 
@@ -650,7 +659,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             emitSecretFindings(options, scanRes.findings, 'inbound', 'blocked', {
               method,
             });
-            return blockInbound(msg, firstSecretRuleId(scanRes.findings));
+            return blockInbound(msg, firstSecretRuleId(scanRes.findings), undefined, 'secret');
           }
           if (mode === 'redact') {
             emitSecretFindings(options, scanRes.findings, 'inbound', 'redacted', {
@@ -703,7 +712,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               matchCount: 1,
             });
           }
-          return blockInbound(msg, urlFindings[0]!.ruleId);
+          return blockInbound(msg, urlFindings[0]!.ruleId, undefined, 'egress');
         }
       }
 
@@ -721,7 +730,13 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               matchCount: 1,
             });
           }
-          return blockInbound(msg, pathFindings[0]!.ruleId);
+          const firstPromptPath = pathFindings[0]!;
+          return blockInbound(
+            msg,
+            firstPromptPath.ruleId,
+            undefined,
+            firstPromptPath.reason === 'excluded_project' ? 'project' : 'path'
+          );
         }
       }
 
@@ -733,7 +748,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
             emitSecretFindings(options, scanRes.findings, 'inbound', 'blocked', {
               method,
             });
-            return blockInbound(msg, firstSecretRuleId(scanRes.findings));
+            return blockInbound(msg, firstSecretRuleId(scanRes.findings), undefined, 'secret');
           }
           if (mode === 'redact') {
             emitSecretFindings(options, scanRes.findings, 'inbound', 'redacted', {
@@ -800,7 +815,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
           errorResponse: {
             jsonrpc: '2.0',
             id: null,
-            error: createBlockedJsonRpcError('invalid_batch'),
+            error: createBlockedJsonRpcError('invalid_batch', undefined, 'tool'),
           },
         };
       }
@@ -854,7 +869,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
       return {
         jsonrpc: '2.0',
         id: null,
-        error: createBlockedJsonRpcError('invalid_message'),
+        error: createBlockedJsonRpcError('invalid_message', undefined, 'tool'),
       };
     }
 
@@ -921,15 +936,19 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               return {
                 jsonrpc: '2.0',
                 id: currentMsg.id,
-                error: createBlockedJsonRpcError(ruleId),
+                error: createBlockedJsonRpcError(ruleId, undefined, 'secret'),
               };
             }
+            const recoveryHint = resolveRecoveryHint({
+              category: 'secret',
+              ruleId,
+            });
             currentResult = {
               isError: true,
               content: [
                 {
                   type: 'text',
-                  text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`,
+                  text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)}). Recovery hint: ${recoveryHint}`,
                 },
               ],
             };
@@ -979,19 +998,24 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
           );
           if (untrustedRes.blocked) {
             const ruleId = untrustedRes.ruleId ?? 'pi_high_risk_injection';
+            const blockCategory = untrustedRes.blockCategory ?? 'injection';
             if (hasValidRequestId(currentMsg.id)) {
               return {
                 jsonrpc: '2.0',
                 id: currentMsg.id,
-                error: createBlockedJsonRpcError(ruleId),
+                error: createBlockedJsonRpcError(ruleId, undefined, blockCategory),
               };
             }
+            const recoveryHint = resolveRecoveryHint({
+              category: blockCategory,
+              ruleId,
+            });
             currentResult = {
               isError: true,
               content: [
                 {
                   type: 'text',
-                  text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`,
+                  text: `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)}). Recovery hint: ${recoveryHint}`,
                 },
               ],
             };
@@ -1033,15 +1057,19 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
               return {
                 jsonrpc: '2.0',
                 id: currentMsg.id,
-                error: createBlockedJsonRpcError('max_response_bytes'),
+                error: createBlockedJsonRpcError('max_response_bytes', undefined, 'size'),
               };
             }
+            const sizeHint = resolveRecoveryHint({
+              category: 'size',
+              ruleId: 'max_response_bytes',
+            });
             currentResult = {
               isError: true,
               content: [
                 {
                   type: 'text',
-                  text: 'Blocked by mcp-cordon policy (rule: max_response_bytes)',
+                  text: `Blocked by mcp-cordon policy (rule: max_response_bytes). Recovery hint: ${sizeHint}`,
                 },
               ],
             };
@@ -1081,7 +1109,11 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         if (mode === 'block') {
           emitSecretFindings(options, scanRes.findings, 'outbound', 'blocked', notifContext);
           const ruleId = firstSecretRuleId(scanRes.findings);
-          const notice = `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)})`;
+          const recoveryHint = resolveRecoveryHint({
+            category: 'secret',
+            ruleId,
+          });
+          const notice = `Blocked by mcp-cordon policy (rule: ${sanitizePublicRuleId(ruleId)}). Recovery hint: ${recoveryHint}`;
           if (currentMsg.method === 'notifications/message') {
             const level =
               isRecord(currentMsg.params) && typeof currentMsg.params.level === 'string'
@@ -1131,7 +1163,7 @@ export function createMessageGuard(options?: GuardOptions): MessageGuardEngine {
         return {
           jsonrpc: '2.0',
           id: null,
-          error: createBlockedJsonRpcError('invalid_batch'),
+          error: createBlockedJsonRpcError('invalid_batch', undefined, 'tool'),
         } as unknown as T;
       }
       return message.map((item) => inspectSingleOutbound(item)) as unknown as T;

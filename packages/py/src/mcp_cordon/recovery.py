@@ -186,6 +186,9 @@ RECOVERY_HINTS: Mapping[str, str] = MappingProxyType(
         "max_response_bytes": (
             "Narrow the request scope or paginate output so the response fits within max_response_bytes."
         ),
+        "max_line_bytes": (
+            "Split or shrink the JSON-RPC message line so it fits within max_line_bytes."
+        ),
         "secret": (
             "Remove credentials, API keys, tokens, or private keys from arguments and outputs before retrying."
         ),
@@ -347,8 +350,14 @@ def resolve_recovery_hint(
         if exact is not None:
             return exact
 
-        if rule_base == "download_invalid_archive_limits":
+        if rule_base in (
+            "download_invalid_archive_limits",
+            "download_invalid_max_bytes",
+            "download_invalid_size",
+        ):
             return RECOVERY_HINTS["invalid_size"]
+        if rule_base in ("download_invalid_target_root", "download_write_failed"):
+            return RECOVERY_HINTS["outside_allow_roots"]
         if rule_base == "download_symlink_target":
             return RECOVERY_HINTS["download_symlink_target"]
         if rule_base.startswith("download_archive_bomb"):
@@ -458,13 +467,22 @@ def resolve_recovery_hint(
 
         if rule_base.startswith("pi_"):
             return RECOVERY_HINTS["injection"]
+        if rule_base == "untrusted_max_depth_exceeded":
+            return RECOVERY_HINTS["max_depth_exceeded"]
+        if rule_base == "secret_detected":
+            return RECOVERY_HINTS["secret"]
         if rule_base == "path_null_byte":
             return RECOVERY_HINTS["null_byte"]
-        if rule_base == "path_outside_allow_roots":
+        if rule_base in ("path_outside_allow_roots", "path_unresolvable"):
             return RECOVERY_HINTS["outside_allow_roots"]
         if rule_base == "path_symlink_loop":
             return RECOVERY_HINTS["symlink_loop"]
-        if rule_base == "path_invalid_uri":
+        if rule_base in (
+            "path_invalid_uri",
+            "path_encoded_traversal",
+            "path_invalid_encoding",
+            "path_unicode_compatibility",
+        ):
             return RECOVERY_HINTS["invalid_uri"]
         if rule_base == "path_too_long":
             return RECOVERY_HINTS["path_too_long"]

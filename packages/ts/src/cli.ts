@@ -998,7 +998,7 @@ async function runWrap(argv: string[]): Promise<number> {
         const oversizeErr = {
           jsonrpc: '2.0',
           id: null,
-          error: createBlockedJsonRpcError('max_line_bytes'),
+          error: createBlockedJsonRpcError('max_line_bytes', undefined, 'size'),
         };
         process.stdout.write(`${JSON.stringify(oversizeErr)}\n`);
       },
@@ -1081,7 +1081,7 @@ async function runWrap(argv: string[]): Promise<number> {
         const oversizeErr = {
           jsonrpc: '2.0',
           id: null,
-          error: createBlockedJsonRpcError('max_line_bytes'),
+          error: createBlockedJsonRpcError('max_line_bytes', undefined, 'size'),
         };
         process.stdout.write(`${JSON.stringify(oversizeErr)}\n`);
       },
@@ -1489,8 +1489,9 @@ async function runCheckLane(argv: string[]): Promise<number> {
     process.stdout.write(`ALLOW: sink=${result.sink}${laneSuffix}${restrictionNote}\n`);
   } else {
     const pathSuffix = result.matchedPath ? ` (matchedPath: ${result.matchedPath})` : '';
+    const hintSuffix = result.recoveryHint ? `. Recovery hint: ${result.recoveryHint}` : '';
     process.stderr.write(
-      `DENY [${result.code ?? 'LANE_ISOLATION_DENIED'}]: sink=${result.sink} - ${result.reason ?? 'Policy denied'}${pathSuffix}\n`
+      `DENY [${result.code ?? 'LANE_ISOLATION_DENIED'}]: sink=${result.sink} - ${result.reason ?? 'Policy denied'}${pathSuffix}${hintSuffix}\n`
     );
   }
 

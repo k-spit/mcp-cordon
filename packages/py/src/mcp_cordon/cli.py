@@ -796,7 +796,7 @@ def _run_wrap(argv: Sequence[str]) -> int:
         oversize_err = {
             "jsonrpc": "2.0",
             "id": None,
-            "error": create_blocked_jsonrpc_error("max_line_bytes"),
+            "error": create_blocked_jsonrpc_error("max_line_bytes", category="size"),
         }
         safe_write_stdout(_compact_json_line(oversize_err))
 
@@ -1367,8 +1367,11 @@ def _run_check_lane(argv: Sequence[str]) -> int:
         path_suffix = (
             f" (matchedPath: {result.matched_path})" if result.matched_path else ""
         )
+        hint_suffix = (
+            f". Recovery hint: {result.recovery_hint}" if result.recovery_hint else ""
+        )
         sys.stderr.write(
-            f"DENY [{result.code or 'LANE_ISOLATION_DENIED'}]: sink={result.sink} - {result.reason or 'Policy denied'}{path_suffix}\n"
+            f"DENY [{result.code or 'LANE_ISOLATION_DENIED'}]: sink={result.sink} - {result.reason or 'Policy denied'}{path_suffix}{hint_suffix}\n"
         )
         sys.stderr.flush()
 

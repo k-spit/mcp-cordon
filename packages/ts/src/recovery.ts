@@ -134,6 +134,8 @@ export const RECOVERY_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Remove unrecognized argument keys and pass only parameters declared in the tool contract.',
   max_response_bytes:
     'Narrow the request scope or paginate output so the response fits within max_response_bytes.',
+  max_line_bytes:
+    'Split or shrink the JSON-RPC message line so it fits within max_line_bytes.',
   secret:
     'Remove credentials, API keys, tokens, or private keys from arguments and outputs before retrying.',
   invalid_message:
@@ -248,8 +250,15 @@ export function resolveRecoveryHint(query: RecoveryHintQuery): string {
     }
 
     // Rule-prefix mappings for structured families
-    if (ruleBase === 'download_invalid_archive_limits') {
+    if (
+      ruleBase === 'download_invalid_archive_limits' ||
+      ruleBase === 'download_invalid_max_bytes' ||
+      ruleBase === 'download_invalid_size'
+    ) {
       return RECOVERY_HINTS['invalid_size']!;
+    }
+    if (ruleBase === 'download_invalid_target_root' || ruleBase === 'download_write_failed') {
+      return RECOVERY_HINTS['outside_allow_roots']!;
     }
     if (ruleBase === 'download_symlink_target') {
       return RECOVERY_HINTS['download_symlink_target']!;
@@ -391,16 +400,27 @@ export function resolveRecoveryHint(query: RecoveryHintQuery): string {
     if (ruleBase.startsWith('pi_')) {
       return RECOVERY_HINTS['injection']!;
     }
+    if (ruleBase === 'untrusted_max_depth_exceeded') {
+      return RECOVERY_HINTS['max_depth_exceeded']!;
+    }
+    if (ruleBase === 'secret_detected') {
+      return RECOVERY_HINTS['secret']!;
+    }
     if (ruleBase === 'path_null_byte') {
       return RECOVERY_HINTS['null_byte']!;
     }
-    if (ruleBase === 'path_outside_allow_roots') {
+    if (ruleBase === 'path_outside_allow_roots' || ruleBase === 'path_unresolvable') {
       return RECOVERY_HINTS['outside_allow_roots']!;
     }
     if (ruleBase === 'path_symlink_loop') {
       return RECOVERY_HINTS['symlink_loop']!;
     }
-    if (ruleBase === 'path_invalid_uri') {
+    if (
+      ruleBase === 'path_invalid_uri' ||
+      ruleBase === 'path_encoded_traversal' ||
+      ruleBase === 'path_invalid_encoding' ||
+      ruleBase === 'path_unicode_compatibility'
+    ) {
       return RECOVERY_HINTS['invalid_uri']!;
     }
     if (ruleBase === 'path_too_long') {

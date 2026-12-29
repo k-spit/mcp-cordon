@@ -299,7 +299,9 @@ export function createBlockedJsonRpcError(
   } else if (data !== null && typeof data === 'object' && !Array.isArray(data)) {
     const rec = data as Record<string, unknown>;
     enrichedData =
-      typeof rec.recoveryHint === 'string' ? rec : { ...rec, recoveryHint };
+      typeof rec.recoveryHint === 'string' && rec.recoveryHint.trim().length > 0
+        ? rec
+        : { ...rec, recoveryHint };
   } else {
     enrichedData = data;
   }

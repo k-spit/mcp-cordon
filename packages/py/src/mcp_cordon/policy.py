@@ -597,7 +597,9 @@ def create_blocked_jsonrpc_error(
         err["data"] = {"recoveryHint": hint}
     elif isinstance(data, Mapping):
         enriched = dict(data)
-        enriched.setdefault("recoveryHint", hint)
+        existing_hint = enriched.get("recoveryHint")
+        if not isinstance(existing_hint, str) or not existing_hint.strip():
+            enriched["recoveryHint"] = hint
         err["data"] = enriched
     else:
         err["data"] = data

@@ -264,14 +264,19 @@ class MessageGuardEngine:
         self._pending_requests[req_id] = info
 
     def _block_inbound(
-        self, message: Mapping[str, Any], rule_id: str, data: Any = _MISSING
+        self,
+        message: Mapping[str, Any],
+        rule_id: str,
+        data: Any = _MISSING,
+        *,
+        category: ViolationCategory | None = None,
     ) -> InboundDecision:
         req_id = message.get("id")
         if _has_valid_request_id(req_id):
             err_obj = (
-                create_blocked_jsonrpc_error(rule_id, data)
+                create_blocked_jsonrpc_error(rule_id, data, category=category)
                 if data is not _MISSING
-                else create_blocked_jsonrpc_error(rule_id)
+                else create_blocked_jsonrpc_error(rule_id, category=category)
             )
             return InboundDecision(
                 action="block",
@@ -343,7 +348,7 @@ class MessageGuardEngine:
             }
             if lane_res.matched_path is not None:
                 err_data["matchedPath"] = lane_res.matched_path
-            return self._block_inbound(message, rule_id, err_data)
+            return self._block_inbound(message, rule_id, err_data, category="lane")
 
         return None
 
@@ -362,7 +367,9 @@ class MessageGuardEngine:
                 error_response={
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": create_blocked_jsonrpc_error("invalid_message"),
+                    "error": create_blocked_jsonrpc_error(
+                        "invalid_message", category="tool"
+                    ),
                 },
             )
 
@@ -438,7 +445,7 @@ class MessageGuardEngine:
                         tool_name=tool_name,
                         match_count=1,
                     )
-                    return self._block_inbound(message, rule_id)
+                    return self._block_inbound(message, rule_id, category="tool")
             else:
                 if raw_tool_name == "":
                     empty_check = check_tool_policy("", self._tools_policy)
@@ -453,7 +460,7 @@ class MessageGuardEngine:
                             method=method,
                             match_count=1,
                         )
-                        return self._block_inbound(message, rule_id)
+                        return self._block_inbound(message, rule_id, category="tool")
                 has_allow = bool(
                     self._tools_policy
                     and self._tools_policy.allow
@@ -475,7 +482,7 @@ class MessageGuardEngine:
                         method=method,
                         match_count=1,
                     )
-                    return self._block_inbound(message, rule_id)
+                    return self._block_inbound(message, rule_id, category="tool")
 
             raw_args = (
                 params.get("arguments", _MISSING)
@@ -521,7 +528,7 @@ class MessageGuardEngine:
                             tool_name=tool_name,
                             match_count=1,
                         )
-                    return self._block_inbound(message, "unknown_arg_key")
+                    return self._block_inbound(message, "unknown_arg_key", category="tool")
 
             # 1a-lane. Fail-closed repo-lane & sink isolation check (before forwarding / handler execution)
             lane_checked = True
@@ -554,7 +561,9 @@ class MessageGuardEngine:
                             field_path=f.field_path or None,
                             match_count=1,
                         )
-                    return self._block_inbound(message, url_findings[0].rule_id)
+                    return self._block_inbound(
+                        message, url_findings[0].rule_id, category="egress"
+                    )
 
             # 1c. Path confinement & excluded project checks on arguments (contract overrides global)
             eff_tool_paths = (
@@ -586,7 +595,16 @@ class MessageGuardEngine:
                             field_path=f.field_path or None,
                             match_count=1,
                         )
-                    return self._block_inbound(message, path_findings[0].rule_id)
+                    first_path = path_findings[0]
+                    return self._block_inbound(
+                        message,
+                        first_path.rule_id,
+                        category=(
+                            "project"
+                            if first_path.reason == "excluded_project"
+                            else "path"
+                        ),
+                    )
 
             if self._secret_options is not None and args is not None:
                 mode = self._secret_options.mode
@@ -602,7 +620,9 @@ class MessageGuardEngine:
                             tool_name=tool_name,
                         )
                         return self._block_inbound(
-                            message, _first_secret_rule_id(scan_res.findings)
+                            message,
+                            _first_secret_rule_id(scan_res.findings),
+                            category="secret",
                         )
                     if mode == "redact":
                         _emit_secret_findings(
@@ -670,25 +690,28 @@ class MessageGuardEngine:
                         field_path="uri",
                         match_count=1,
                     )
-                    return self._block_inbound(message, rule_id)
+                    return self._block_inbound(message, rule_id, category="egress")
 
             if self._path_policy_active:
                 check = check_path(uri, self._path_options)
                 if not check.allowed:
                     rule_id = check.rule_id or "path_denied"
+                    path_category: ViolationCategory = (
+                        "project" if check.reason == "excluded_project" else "path"
+                    )
                     emit_violation(
                         self._options,
                         rule_id=rule_id,
-                        category=(
-                            "project" if check.reason == "excluded_project" else "path"
-                        ),
+                        category=path_category,
                         direction="inbound",
                         action="blocked",
                         method=method,
                         field_path="uri",
                         match_count=1,
                     )
-                    return self._block_inbound(message, rule_id)
+                    return self._block_inbound(
+                        message, rule_id, category=path_category
+                    )
 
             # Non-http(s) URIs fail closed under egress unless handled as local file: by paths
             if (
@@ -709,7 +732,7 @@ class MessageGuardEngine:
                         field_path="uri",
                         match_count=1,
                     )
-                    return self._block_inbound(message, rule_id)
+                    return self._block_inbound(message, rule_id, category="egress")
 
             if self._secret_options is not None:
                 mode = self._secret_options.mode
@@ -724,7 +747,9 @@ class MessageGuardEngine:
                             method=method,
                         )
                         return self._block_inbound(
-                            message, _first_secret_rule_id(scan_res.findings)
+                            message,
+                            _first_secret_rule_id(scan_res.findings),
+                            category="secret",
                         )
                     if mode == "redact":
                         _emit_secret_findings(
@@ -790,7 +815,9 @@ class MessageGuardEngine:
                             field_path=f.field_path or None,
                             match_count=1,
                         )
-                    return self._block_inbound(message, url_findings[0].rule_id)
+                    return self._block_inbound(
+                        message, url_findings[0].rule_id, category="egress"
+                    )
 
             if self._path_policy_active:
                 path_findings = inspect_value_paths(prompt_args, self._path_options)
@@ -808,7 +835,16 @@ class MessageGuardEngine:
                             field_path=f.field_path or None,
                             match_count=1,
                         )
-                    return self._block_inbound(message, path_findings[0].rule_id)
+                    first_prompt_path = path_findings[0]
+                    return self._block_inbound(
+                        message,
+                        first_prompt_path.rule_id,
+                        category=(
+                            "project"
+                            if first_prompt_path.reason == "excluded_project"
+                            else "path"
+                        ),
+                    )
 
             if self._secret_options is not None:
                 mode = self._secret_options.mode
@@ -823,7 +859,9 @@ class MessageGuardEngine:
                             method=method,
                         )
                         return self._block_inbound(
-                            message, _first_secret_rule_id(scan_res.findings)
+                            message,
+                            _first_secret_rule_id(scan_res.findings),
+                            category="secret",
                         )
                     if mode == "redact":
                         _emit_secret_findings(
@@ -896,7 +934,9 @@ class MessageGuardEngine:
                     error_response={
                         "jsonrpc": "2.0",
                         "id": None,
-                        "error": create_blocked_jsonrpc_error("invalid_batch"),
+                        "error": create_blocked_jsonrpc_error(
+                            "invalid_batch", category="tool"
+                        ),
                     },
                 )
 
@@ -943,7 +983,9 @@ class MessageGuardEngine:
             return {
                 "jsonrpc": "2.0",
                 "id": None,
-                "error": create_blocked_jsonrpc_error("invalid_message"),
+                "error": create_blocked_jsonrpc_error(
+                    "invalid_message", category="tool"
+                ),
             }
 
         has_response_field = "result" in message or "error" in message
@@ -1007,14 +1049,17 @@ class MessageGuardEngine:
                             return {
                                 "jsonrpc": "2.0",
                                 "id": current_msg["id"],
-                                "error": create_blocked_jsonrpc_error(rule_id),
+                                "error": create_blocked_jsonrpc_error(
+                                    rule_id, category="secret"
+                                ),
                             }
+                        hint = resolve_recovery_hint(category="secret", rule_id=rule_id)
                         current_result = {
                             "isError": True,
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})",
+                                    "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)}). Recovery hint: {hint}",
                                 }
                             ],
                         }
@@ -1079,18 +1124,26 @@ class MessageGuardEngine:
                     )
                     if untrusted_res.blocked:
                         rule_id = untrusted_res.rule_id or "pi_high_risk_injection"
+                        block_cat: ViolationCategory = (
+                            untrusted_res.block_category or "injection"
+                        )
                         if _has_valid_request_id(current_msg.get("id")):
                             return {
                                 "jsonrpc": "2.0",
                                 "id": current_msg["id"],
-                                "error": create_blocked_jsonrpc_error(rule_id),
+                                "error": create_blocked_jsonrpc_error(
+                                    rule_id, category=block_cat
+                                ),
                             }
+                        hint = resolve_recovery_hint(
+                            category=block_cat, rule_id=rule_id
+                        )
                         current_result = {
                             "isError": True,
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})",
+                                    "text": f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)}). Recovery hint: {hint}",
                                 }
                             ],
                         }
@@ -1150,15 +1203,18 @@ class MessageGuardEngine:
                                 "jsonrpc": "2.0",
                                 "id": current_msg["id"],
                                 "error": create_blocked_jsonrpc_error(
-                                    "max_response_bytes"
+                                    "max_response_bytes", category="size"
                                 ),
                             }
+                        size_hint = resolve_recovery_hint(
+                            category="size", rule_id="max_response_bytes"
+                        )
                         current_result = {
                             "isError": True,
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": "Blocked by mcp-cordon policy (rule: max_response_bytes)",
+                                    "text": f"Blocked by mcp-cordon policy (rule: max_response_bytes). Recovery hint: {size_hint}",
                                 }
                             ],
                         }
@@ -1202,7 +1258,8 @@ class MessageGuardEngine:
                         tool_name=ctx_tool,
                     )
                     rule_id = _first_secret_rule_id(scan_res.findings)
-                    notice = f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)})"
+                    hint = resolve_recovery_hint(category="secret", rule_id=rule_id)
+                    notice = f"Blocked by mcp-cordon policy (rule: {sanitize_public_rule_id(rule_id)}). Recovery hint: {hint}"
                     if current_msg.get("method") == "notifications/message":
                         raw_params = current_msg["params"]
                         raw_level = (
@@ -1262,7 +1319,9 @@ class MessageGuardEngine:
                 return {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": create_blocked_jsonrpc_error("invalid_batch"),
+                    "error": create_blocked_jsonrpc_error(
+                        "invalid_batch", category="tool"
+                    ),
                 }
             return [self._inspect_single_outbound(item) for item in message]
 
