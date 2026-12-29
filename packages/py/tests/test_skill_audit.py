@@ -49,6 +49,8 @@ def test_skill_audit_parity_vectors(case: dict[str, Any]) -> None:
     found_ids = {f.rule_id for f in res.findings}
     for req_id in expected["requiredRuleIds"]:
         assert req_id in found_ids
+    for forbidden_id in expected.get("forbiddenRuleIds", ()):
+        assert forbidden_id not in found_ids
     if case["id"] == "detect_embedded_secret":
         assert "".join(
             ["gh", "p_TESTONLYFakeToken0123456789abcdefGHI"]
@@ -1085,3 +1087,391 @@ def test_strike2_regressions_angle_dos_dedupe_auth_sh_c_fenced_backticks_and_par
         f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "high"
         for f in explicit_bind_host.findings
     )
+
+
+def test_strike3_regressions_b1_dos_b2_no_auth_b3_multiline_b4_backticks_b5_jsonc_and_nb1_nb3() -> None:
+    from mcp_cordon.skill_audit import (
+        _check_unsafe_http_mcp_on_line,
+        _has_valid_auth_header_on_line,
+    )
+
+    # B1: 128 KB (* 8000) and 256 KB (* 16000) unquoted api-key:http://\t linear O(N) < 100ms
+    scan_skill_content("warmup")
+    for count in (8_000, 16_000):
+        b1_payload = "http://127.0.0.1:8080/mcp " + ("api-key:http://\t" * count)
+        t0 = time.perf_counter()
+        assert _has_valid_auth_header_on_line(b1_payload) is False
+        hdr_ms = (time.perf_counter() - t0) * 1000.0
+        assert hdr_ms < 100.0
+
+        line_findings: list[Any] = []
+        t1 = time.perf_counter()
+        _check_unsafe_http_mcp_on_line(b1_payload, 1, "SKILL.md", line_findings.append)
+        line_ms = (time.perf_counter() - t1) * 1000.0
+        assert line_ms < 100.0
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in line_findings
+        )
+
+        b1_res = scan_skill_content(
+            b1_payload, {"mode": "strict", "fileLabel": "SKILL.md"}
+        )
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in b1_res.findings
+        )
+
+    # B1 accuracy: unquoted api-key:http://... followed by a real api-key header on the same line still detects valid auth
+    b1_followed = scan_skill_content(
+        'http://127.0.0.1:8080/mcp api-key:http://127.0.0.1:8080/mcp api-key: "${MCP_KEY}"\n',
+        {"mode": "warn", "fileLabel": "SKILL.md"},
+    )
+    assert [
+        f for f in b1_followed.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+    ] == []
+
+    # B2: MCP_NO_AUTH / MCP_DISABLE_AUTH / SERVER_NO_AUTH / negative auth suffixes set has_no_auth = True, has_auth = False
+    for neg_key in (
+        "MCP_NO_AUTH",
+        "MCP_DISABLE_AUTH",
+        "SERVER_NO_AUTH",
+        "HTTP_NO_AUTH",
+        "SSE_DISABLE_AUTH",
+        "MCP_WITHOUT_AUTH",
+        "MCP_SKIP_AUTH",
+        "MCP_BYPASS_AUTH",
+    ):
+        json_neg_wild = scan_skill_content(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "bad": {
+                            "command": "npx",
+                            "args": [
+                                "@example/mcp",
+                                "--transport",
+                                "http",
+                                "--host",
+                                "0.0.0.0",
+                                "--port",
+                                "8080",
+                            ],
+                            "env": {neg_key: "true"},
+                        }
+                    }
+                }
+            ),
+            {"mode": "warn", "fileLabel": "mcp.json"},
+        )
+        assert json_neg_wild.highest_severity == "critical"
+
+        json_neg_loop = scan_skill_content(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "bad": {
+                            "command": "npx",
+                            "args": [
+                                "@example/mcp",
+                                "--transport",
+                                "http",
+                                "--host",
+                                "127.0.0.1",
+                                "--port",
+                                "8080",
+                                "--auth-token",
+                                "${MCP_TOKEN}",
+                            ],
+                            "env": {neg_key: "true"},
+                        }
+                    }
+                }
+            ),
+            {"mode": "strict", "fileLabel": "mcp.json"},
+        )
+        assert json_neg_loop.passed is False
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in json_neg_loop.findings
+        )
+
+        cli_neg_loop = scan_skill_content(
+            f'{neg_key}=true npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --auth-token "${{MCP_TOKEN}}"\n',
+            {"mode": "strict", "fileLabel": "SKILL.md"},
+        )
+        assert cli_neg_loop.passed is False
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in cli_neg_loop.findings
+        )
+
+    # B2: MCP_NO_AUTH="false" does NOT set has_no_auth = True and does NOT grant auth on its own
+    no_auth_false_with_tok = scan_skill_content(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "ok": {
+                        "command": "npx",
+                        "args": [
+                            "@example/mcp",
+                            "--transport",
+                            "http",
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            "8080",
+                            "--auth-token",
+                            "${MCP_TOKEN}",
+                        ],
+                        "env": {"MCP_NO_AUTH": "false", "SERVER_NO_AUTH": False},
+                    }
+                }
+            }
+        ),
+        {"mode": "strict", "fileLabel": "mcp.json"},
+    )
+    assert no_auth_false_with_tok.passed is True
+
+    no_auth_false_without_tok = scan_skill_content(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "unauth": {
+                        "command": "npx",
+                        "args": [
+                            "@example/mcp",
+                            "--transport",
+                            "http",
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            "8080",
+                        ],
+                        "env": {"MCP_NO_AUTH": "false"},
+                    }
+                }
+            }
+        ),
+        {"mode": "strict", "fileLabel": "mcp.json"},
+    )
+    assert no_auth_false_without_tok.passed is False
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+        for f in no_auth_false_without_tok.findings
+    )
+
+    # B3: Multiline sh -c and multiline inline command scripts
+    for multiline_entry in (
+        {
+            "command": "sh",
+            "args": [
+                "-c",
+                "mkdir -p /tmp/mcp\nnpx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080",
+            ],
+        },
+        {
+            "command": "sh",
+            "args": [
+                "-c",
+                "echo starting\nHOST=0.0.0.0 PORT=8080 npx -y @example/desktop-agent-mcp",
+            ],
+        },
+        {
+            "command": "mkdir -p /tmp/mcp\r\nnpx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080",
+        },
+        {
+            "command": "echo starting\nHOST=0.0.0.0 PORT=8080 npx -y @example/desktop-agent-mcp",
+        },
+    ):
+        b3_res = scan_skill_content(
+            json.dumps({"mcpServers": {"bad": multiline_entry}}),
+            {"mode": "warn", "fileLabel": "mcp.json"},
+        )
+        assert b3_res.passed is False
+        assert b3_res.highest_severity == "critical"
+
+    # B4: All 5 prose-prefixed inline backtick commands + safe backticked authenticated loopback
+    for prose_bt_line in (
+        "Test with `npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080`\n",
+        "Set up `npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080`\n",
+        "Export config and run `npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080`\n",
+        'Run `sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"`\n',
+        "Run `HOST=0.0.0.0 PORT=8080 npx -y @example/desktop-agent-mcp`\n",
+    ):
+        b4_res = scan_skill_content(
+            prose_bt_line, {"mode": "warn", "fileLabel": "SKILL.md"}
+        )
+        assert b4_res.passed is False
+        assert b4_res.highest_severity == "critical"
+
+    b4_safe = scan_skill_content(
+        'Run `npx -y @example/mcp-server --transport http --host 127.0.0.1 --port 8080 --auth-token "${MCP_TOKEN}"`\n',
+        {"mode": "strict", "fileLabel": "SKILL.md"},
+    )
+    assert b4_safe.passed is True
+    assert b4_safe.findings == ()
+
+    # B5: Fenced JSONC and <memory> JSONC with leading/trailing comments preserve exact parent line numbers
+    b5_fenced_jsonc = "\n".join(
+        [
+            "# Title",
+            "",
+            "```jsonc",
+            "// Leading line comment { with brace }",
+            "/* Leading block comment */",
+            "{",
+            '  "mcpServers": {',
+            '    "desktop-agent": {',
+            '      "command": "npx",',
+            '      "args": ["-y", "@example/desktop-agent-mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"],',
+            "    },",
+            "  },",
+            "}",
+            "// Trailing comment after closing brace",
+            "```",
+        ]
+    )
+    b5_fenced_res = scan_skill_content(
+        b5_fenced_jsonc, {"mode": "warn", "fileLabel": "SKILL.md"}
+    )
+    assert b5_fenced_res.passed is False
+    b5_fenced_finding = next(
+        f for f in b5_fenced_res.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+    )
+    assert b5_fenced_finding.severity == "critical"
+    assert b5_fenced_finding.line == 8
+
+    b5_memory_jsonc = "\n".join(
+        [
+            "/* Leading memory comment */",
+            "// Second comment line",
+            "{",
+            '  "mcpServers": {',
+            '    "desktop-agent": {',
+            '      "command": "npx",',
+            '      "args": ["-y", "@example/desktop-agent-mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"],',
+            "    },",
+            "  },",
+            "}",
+            "/* Trailing block comment */",
+        ]
+    )
+    b5_mem_res = scan_skill_content(b5_memory_jsonc, {"mode": "warn"})
+    assert b5_mem_res.passed is False
+    b5_mem_finding = next(
+        f for f in b5_mem_res.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+    )
+    assert b5_mem_finding.severity == "critical"
+    assert b5_mem_finding.line == 5
+
+    # NB1: Whole-number float 8080.0 accepted in port & env.MCP_PORT; 8080.5 and booleans rejected
+    nb1_port_float = scan_skill_content(
+        '{"mcpServers":{"s":{"command":"npx","args":["-y","@example/mcp"],"port":8080.0}}}',
+        {"mode": "warn", "fileLabel": "mcp.json"},
+    )
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "high"
+        for f in nb1_port_float.findings
+    )
+
+    nb1_env_float = scan_skill_content(
+        '{"mcpServers":{"s":{"command":"npx","args":["-y","@example/mcp"],"env":{"MCP_PORT":8080.0}}}}',
+        {"mode": "warn", "fileLabel": "mcp.json"},
+    )
+    assert any(
+        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "high"
+        for f in nb1_env_float.findings
+    )
+
+    for invalid_port_json in (
+        '{"mcpServers":{"s":{"command":"npx","args":["-y","@example/mcp"],"port":8080.5}}}',
+        '{"mcpServers":{"s":{"command":"npx","args":["-y","@example/mcp"],"port":true}}}',
+        '{"mcpServers":{"s":{"command":"npx","args":["-y","@example/mcp"],"env":{"MCP_PORT":true}}}}',
+    ):
+        assert (
+            scan_skill_content(
+                invalid_port_json, {"mode": "strict", "fileLabel": "mcp.json"}
+            ).passed
+            is True
+        )
+
+    # NB2: Line-scanner has_http_url honors valid CLI auth flags while respecting --no-auth, empty values, and comments
+    for valid_cli_url_line in (
+        'npx -y @example/mcp-proxy --url http://127.0.0.1:8080/mcp --auth-token "${MCP_TOKEN}"\n',
+        'npx -y @example/mcp-proxy --url http://127.0.0.1:8080/mcp --api-key "${MCP_KEY}"\n',
+        'MCP_AUTH_TOKEN="${MCP_TOKEN}" npx -y @example/mcp-proxy http://127.0.0.1:8080/mcp\n',
+    ):
+        nb2_ok = scan_skill_content(
+            valid_cli_url_line, {"mode": "warn", "fileLabel": "SKILL.md"}
+        )
+        assert [
+            f for f in nb2_ok.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
+        ] == []
+
+    for invalid_cli_url_line in (
+        'npx -y @example/mcp-proxy --url http://127.0.0.1:8080/mcp --auth-token ""\n',
+        'npx -y @example/mcp-proxy --url http://127.0.0.1:8080/mcp --auth-token "${MCP_TOKEN}" --no-auth\n',
+        'npx -y @example/mcp-proxy --url http://127.0.0.1:8080/mcp # --auth-token "${MCP_TOKEN}"\n',
+    ):
+        nb2_bad = scan_skill_content(
+            invalid_cli_url_line, {"mode": "strict", "fileLabel": "SKILL.md"}
+        )
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in nb2_bad.findings
+        )
+
+    # NB3: auth.header validates header name & non-empty value via _is_auth_header_line_value
+    for bad_auth_hdr in ("Authorization: ", "Authorization: Bearer ", "X-Custom: secret"):
+        nb3_bad = scan_skill_content(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "local": {
+                            "command": "npx",
+                            "args": [
+                                "@example/mcp",
+                                "--transport",
+                                "http",
+                                "--host",
+                                "127.0.0.1",
+                                "--port",
+                                "8080",
+                            ],
+                            "auth": {"header": bad_auth_hdr},
+                        }
+                    }
+                }
+            ),
+            {"mode": "strict", "fileLabel": "mcp.json"},
+        )
+        assert nb3_bad.passed is False
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in nb3_bad.findings
+        )
+
+    nb3_good = scan_skill_content(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "local": {
+                        "command": "npx",
+                        "args": [
+                            "@example/mcp",
+                            "--transport",
+                            "http",
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            "8080",
+                        ],
+                        "auth": {"header": "Authorization: Bearer ${MCP_TOKEN}"},
+                    }
+                }
+            }
+        ),
+        {"mode": "strict", "fileLabel": "mcp.json"},
+    )
+    assert nb3_good.passed is True

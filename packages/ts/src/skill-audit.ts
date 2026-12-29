@@ -532,8 +532,18 @@ function stripTrailingUrlPunctuation(url: string): string {
 
 function extractUrlsFromLine(line: string): Array<{ url: string; column: number }> {
   const out: Array<{ url: string; column: number }> = [];
+  const len = line.length;
   let pos = line.indexOf('://');
   while (pos !== -1) {
+    const afterSep = pos + 3;
+    if (
+      afterSep >= len ||
+      (line.charCodeAt(afterSep) !== 0x5b &&
+        isUrlStopChar(line.charCodeAt(afterSep), false))
+    ) {
+      pos = line.indexOf('://', afterSep);
+      continue;
+    }
     let start = pos;
     while (start > 0 && isSchemeChar(line.charCodeAt(start - 1))) {
       start--;
@@ -543,7 +553,7 @@ function extractUrlsFromLine(line: string): Array<{ url: string; column: number 
       const validBoundary =
         start === 0 || (!isSchemeChar(prevCode) && prevCode !== 0x5f);
       if (validBoundary) {
-        const end = scanUrlEndLinear(line, pos + 3);
+        const end = scanUrlEndLinear(line, afterSep);
         const url = stripTrailingUrlPunctuation(line.slice(start, end));
         if (url.length > pos - start + 3) {
           out.push({ url, column: start + 1 });
@@ -552,7 +562,7 @@ function extractUrlsFromLine(line: string): Array<{ url: string; column: number 
         continue;
       }
     }
-    pos = line.indexOf('://', pos + 3);
+    pos = line.indexOf('://', afterSep);
   }
   return out;
 }
@@ -1228,11 +1238,27 @@ const MCP_AUTH_ENV_SUFFIXES = [
   '_AUTH',
 ] as const;
 
+const MCP_NEGATIVE_AUTH_ENV_SUFFIXES = [
+  '_NO_AUTH',
+  '_DISABLE_AUTH',
+  '_WITHOUT_AUTH',
+  '_SKIP_AUTH',
+  '_BYPASS_AUTH',
+  '_AUTH_DISABLED',
+  '_AUTH_DISABLE',
+] as const;
+
 const MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS = new Set([
   'MCP_NO_AUTH',
   'NO_AUTH',
   'MCP_DISABLE_AUTH',
   'DISABLE_AUTH',
+  'MCP_WITHOUT_AUTH',
+  'WITHOUT_AUTH',
+  'MCP_SKIP_AUTH',
+  'SKIP_AUTH',
+  'MCP_BYPASS_AUTH',
+  'BYPASS_AUTH',
   'MCP_AUTH_DISABLED',
   'AUTH_DISABLED',
 ]);
@@ -1430,6 +1456,11 @@ function hasValidAuthValue(raw: unknown, depth = 0): boolean {
               }
             }
           }
+        } else if (credKey === 'header') {
+          const hdr = obj.header;
+          if (typeof hdr === 'string' && isAuthHeaderLineValue(hdr)) {
+            return true;
+          }
         } else if (hasValidAuthValue(obj[credKey], depth + 1)) {
           return true;
         }
@@ -1465,6 +1496,13 @@ function isAuthHeaderLineValue(raw: string): boolean {
 function isAuthEnvKey(rawKey: string): boolean {
   const upper = rawKey.trim().toUpperCase();
   if (!upper) return false;
+  if (
+    MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS.has(upper) ||
+    MCP_EXPLICIT_AUTH_ENABLED_ENV_KEYS.has(upper) ||
+    MCP_NEGATIVE_AUTH_ENV_SUFFIXES.some((suffix) => upper.endsWith(suffix))
+  ) {
+    return false;
+  }
   if (MCP_EXACT_AUTH_ENV_KEYS.has(upper)) return true;
   if (!MCP_AUTH_ENV_SCOPED_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
     return false;
@@ -1487,12 +1525,27 @@ function isAuthEnvKey(rawKey: string): boolean {
   return MCP_AUTH_ENV_SUFFIXES.some((suffix) => upper.endsWith(suffix));
 }
 
-function isExplicitNoAuthEnv(upperKey: string, rawVal: unknown): boolean {
-  if (MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS.has(upperKey)) {
-    return hasValidAuthValue(rawVal);
+function isTruthyEnvToggleValue(rawVal: unknown): boolean {
+  if (typeof rawVal === 'number') {
+    return Number.isFinite(rawVal) && rawVal !== 0;
   }
-  if (MCP_EXPLICIT_AUTH_ENABLED_ENV_KEYS.has(upperKey)) {
-    return !hasValidAuthValue(rawVal);
+  return hasValidAuthValue(rawVal);
+}
+
+function isExplicitNoAuthEnv(upperKey: string, rawVal: unknown): boolean {
+  if (
+    MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS.has(upperKey) ||
+    (MCP_AUTH_ENV_SCOPED_PREFIXES.some((prefix) => upperKey.startsWith(prefix)) &&
+      MCP_NEGATIVE_AUTH_ENV_SUFFIXES.some((suffix) => upperKey.endsWith(suffix)))
+  ) {
+    return isTruthyEnvToggleValue(rawVal);
+  }
+  if (
+    MCP_EXPLICIT_AUTH_ENABLED_ENV_KEYS.has(upperKey) ||
+    (MCP_AUTH_ENV_SCOPED_PREFIXES.some((prefix) => upperKey.startsWith(prefix)) &&
+      (upperKey.endsWith('_AUTH_ENABLED') || upperKey.endsWith('_AUTH_REQUIRED')))
+  ) {
+    return !isTruthyEnvToggleValue(rawVal);
   }
   return false;
 }
@@ -1825,6 +1878,7 @@ function isJsonArrayLeadBracketNext(ch: string | undefined): boolean {
     ch === ' ' ||
     ch === '\t' ||
     ch === '\r' ||
+    ch === '\n' ||
     ch === '[' ||
     ch === ']' ||
     ch === '{' ||
@@ -1865,8 +1919,6 @@ function tokenizeMcpSegments(line: string): string[][] {
       i < len &&
       (line[i] === ' ' ||
         line[i] === '\t' ||
-        line[i] === '\r' ||
-        line[i] === '`' ||
         line[i] === ',')
     ) {
       i++;
@@ -1874,16 +1926,35 @@ function tokenizeMcpSegments(line: string): string[][] {
     if (i >= len) break;
 
     const ch = line[i]!;
+    if (ch === '\\' && i + 1 < len) {
+      if (line[i + 1] === '\n') {
+        i += 2;
+        continue;
+      }
+      if (line[i + 1] === '\r' && i + 2 < len && line[i + 2] === '\n') {
+        i += 3;
+        continue;
+      }
+    }
     if (ch === '&' && i + 1 < len && line[i + 1] === '>') {
       i += i + 2 < len && line[i + 2] === '>' ? 3 : 2;
       continue;
     }
-    if (ch === '|' || ch === ';' || ch === '&') {
+    if (
+      ch === '|' ||
+      ch === ';' ||
+      ch === '&' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === '`'
+    ) {
       if (current.length > 0) {
         segments.push(current);
         current = [];
       }
       if ((ch === '|' || ch === '&') && i + 1 < len && line[i + 1] === ch) {
+        i += 2;
+      } else if (ch === '\r' && i + 1 < len && line[i + 1] === '\n') {
         i += 2;
       } else {
         i++;
@@ -1945,9 +2016,18 @@ function tokenizeMcpSegments(line: string): string[][] {
         continue;
       }
       if (
+        c === '\\' &&
+        i + 1 < len &&
+        (line[i + 1] === '\n' ||
+          (line[i + 1] === '\r' && i + 2 < len && line[i + 2] === '\n'))
+      ) {
+        break;
+      }
+      if (
         c === ' ' ||
         c === '\t' ||
         c === '\r' ||
+        c === '\n' ||
         c === '`' ||
         c === ',' ||
         c === '|' ||
@@ -2143,14 +2223,14 @@ function scanMcpArgsTokens(
       if (upperKey === 'MCP_PORT') envMcpPort = true;
     } else if (MCP_TRANSPORT_ENV_KEYS.has(upperKey) && val.trim()) {
       transport = val.trim().toLowerCase();
+    } else if (isExplicitNoAuthEnv(upperKey, val)) {
+      hasNoAuth = true;
     } else if (isAuthEnvKey(upperKey)) {
       if (hasValidAuthValue(val)) {
         hasAuth = true;
       } else {
         hasNoAuth = true;
       }
-    } else if (isExplicitNoAuthEnv(upperKey, val)) {
-      hasNoAuth = true;
     }
     return true;
   };
@@ -2418,6 +2498,17 @@ function stripInlineCommentsForAuthCheck(rawLine: string): string {
   if (rawLine[firstNonWs] === '/' && firstNonWs + 1 < len && rawLine[firstNonWs + 1] === '/') {
     return '';
   }
+  if (
+    !rawLine.includes('#') &&
+    !rawLine.includes(' //') &&
+    !rawLine.includes('\t//') &&
+    !rawLine.includes(';//') &&
+    !rawLine.includes(',//') &&
+    !rawLine.includes('/*') &&
+    !rawLine.includes('<!--')
+  ) {
+    return rawLine;
+  }
 
   let out = '';
   let inQuote: '"' | "'" | null = null;
@@ -2496,8 +2587,7 @@ const MCP_LINE_AUTH_HEADER_CANDIDATES = [
   'proxy-authorization',
 ] as const;
 
-function hasValidAuthHeaderOnLine(rawLine: string): boolean {
-  const cleaned = stripInlineCommentsForAuthCheck(rawLine);
+function hasValidAuthHeaderOnCleanedLine(cleaned: string): boolean {
   if (!cleaned || !cleaned.includes(':')) return false;
   const lower = cleaned.toLowerCase();
   const len = cleaned.length;
@@ -2528,10 +2618,10 @@ function hasValidAuthHeaderOnLine(rawLine: string): boolean {
             cur++;
           }
           if (cur < len) {
-            let val = '';
             const q = cleaned[cur]!;
             if (q === '"' || q === "'") {
               cur++;
+              let val = '';
               while (cur < len) {
                 const ch = cleaned[cur]!;
                 if (ch === '\\' && cur + 1 < len) {
@@ -2540,11 +2630,23 @@ function hasValidAuthHeaderOnLine(rawLine: string): boolean {
                   continue;
                 }
                 if (ch === q) {
+                  cur++;
                   break;
                 }
                 val += ch;
                 cur++;
               }
+              if (
+                val &&
+                !/^https?:\/\//i.test(val) &&
+                hasValidAuthValue(val)
+              ) {
+                return true;
+              }
+            } else if (lower.startsWith('http://', cur)) {
+              cur += 7;
+            } else if (lower.startsWith('https://', cur)) {
+              cur += 8;
             } else {
               const valStart = cur;
               while (
@@ -2557,22 +2659,26 @@ function hasValidAuthHeaderOnLine(rawLine: string): boolean {
               ) {
                 cur++;
               }
-              val = cleaned.slice(valStart, cur).trim();
-            }
-            if (
-              val &&
-              !/^https?:\/\//i.test(val) &&
-              hasValidAuthValue(val)
-            ) {
-              return true;
+              const val = cleaned.slice(valStart, cur).trim();
+              if (
+                val &&
+                !/^https?:\/\//i.test(val) &&
+                hasValidAuthValue(val)
+              ) {
+                return true;
+              }
             }
           }
         }
       }
-      idx = lower.indexOf(hdr, idx + hdr.length);
+      idx = lower.indexOf(hdr, Math.max(idx + hdr.length, cur));
     }
   }
   return false;
+}
+
+function hasValidAuthHeaderOnLine(rawLine: string): boolean {
+  return hasValidAuthHeaderOnCleanedLine(stripInlineCommentsForAuthCheck(rawLine));
 }
 
 function checkUnsafeHttpMcpOnLine(
@@ -2616,11 +2722,47 @@ function checkUnsafeHttpMcpOnLine(
   }
 
   if (hasHttpUrl) {
-    const lineHasAuth = hasValidAuthHeaderOnLine(rawLine);
+    const authCleanLine = stripInlineCommentsForAuthCheck(rawLine);
+    const headerHasAuth = hasValidAuthHeaderOnCleanedLine(authCleanLine);
+    const lowerAuthClean = authCleanLine.toLowerCase();
+    let cliSegProbes: Array<{ seg: string[]; probe: McpExposureProbe }> | null = null;
+    if (
+      authCleanLine &&
+      (lowerAuthClean.includes('--') || lowerAuthClean.includes('='))
+    ) {
+      cliSegProbes = [];
+      for (const seg of expandInlineShellSegments(tokenizeMcpSegments(authCleanLine))) {
+        const probe = scanMcpArgsTokens(seg, false);
+        if (probe) {
+          cliSegProbes.push({ seg, probe });
+        }
+      }
+    }
+
     for (const entry of extractUrlsFromLine(rawLine)) {
       const parts = parseHttpUrlParts(entry.url);
       if (!parts || parts.protocol !== 'http:') continue;
       if (!isMcpEndpointUrl(parts, lowerLine)) continue;
+
+      let cliHasAuth = false;
+      let cliHasNoAuth = false;
+      if (cliSegProbes !== null && cliSegProbes.length > 0) {
+        let matchedUrlSeg = false;
+        for (const item of cliSegProbes) {
+          if (item.seg.some((tok) => tok.includes(entry.url))) {
+            matchedUrlSeg = true;
+            if (item.probe.hasAuth) cliHasAuth = true;
+            if (item.probe.hasNoAuth) cliHasNoAuth = true;
+          }
+        }
+        if (!matchedUrlSeg) {
+          for (const item of cliSegProbes) {
+            if (item.probe.hasAuth) cliHasAuth = true;
+            if (item.probe.hasNoAuth) cliHasNoAuth = true;
+          }
+        }
+      }
+
       const finding = evaluateMcpExposure(
         {
           transport: null,
@@ -2628,8 +2770,8 @@ function checkUnsafeHttpMcpOnLine(
           hasPort: false,
           urlProtocol: parts.protocol,
           urlHost: parts.hostname,
-          hasAuth: lineHasAuth,
-          hasNoAuth: false,
+          hasAuth: headerHasAuth || cliHasAuth,
+          hasNoAuth: cliHasNoAuth,
         },
         file,
         lineNum,
@@ -2894,14 +3036,14 @@ function inspectMcpServerConfigObject(
         envPort = true;
         if (upperKey === 'MCP_PORT') envMcpPort = true;
       }
-      if (isAuthEnvKey(upperKey)) {
+      if (isExplicitNoAuthEnv(upperKey, rawVal)) {
+        envHasNoAuth = true;
+      } else if (isAuthEnvKey(upperKey)) {
         if (hasValidAuthValue(rawVal)) {
           envHasAuth = true;
         } else {
           envHasNoAuth = true;
         }
-      } else if (isExplicitNoAuthEnv(upperKey, rawVal)) {
-        envHasNoAuth = true;
       }
     }
   }
@@ -3166,27 +3308,40 @@ function stripJsoncCommentsAndTrailingCommasPreserveLines(text: string): string 
 function tryParseJsonLikeObject(
   rawText: string
 ): { root: Record<string, unknown>; effectiveText: string } | null {
+  if (!rawText.includes('{') || !rawText.includes('}')) return null;
   const trimmedStart = rawText.trimStart();
-  if (!trimmedStart.startsWith('{')) return null;
-  if (!rawText.trimEnd().endsWith('}')) return null;
-  try {
-    const parsed: unknown = JSON.parse(rawText);
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return { root: parsed as Record<string, unknown>, effectiveText: rawText };
-    }
-    return null;
-  } catch {
-    try {
-      const sanitized = stripJsoncCommentsAndTrailingCommasPreserveLines(rawText);
-      const parsed: unknown = JSON.parse(sanitized);
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { root: parsed as Record<string, unknown>, effectiveText: sanitized };
-      }
-    } catch {
-      // Not valid JSON/JSONC; fall back to line scanner.
-    }
+  const startsWithBrace = trimmedStart.startsWith('{');
+  if (
+    !startsWithBrace &&
+    !trimmedStart.startsWith('//') &&
+    !trimmedStart.startsWith('/*')
+  ) {
     return null;
   }
+  if (startsWithBrace && rawText.trimEnd().endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { root: parsed as Record<string, unknown>, effectiveText: rawText };
+      }
+      return null;
+    } catch {
+      // Fall through to JSONC comment and trailing-comma sanitizer.
+    }
+  }
+  try {
+    const sanitized = stripJsoncCommentsAndTrailingCommasPreserveLines(rawText);
+    if (!sanitized.trimStart().startsWith('{') || !sanitized.trimEnd().endsWith('}')) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(sanitized);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { root: parsed as Record<string, unknown>, effectiveText: sanitized };
+    }
+  } catch {
+    // Not valid JSON/JSONC; fall back to line scanner.
+  }
+  return null;
 }
 
 function stripOptionalBlockquotePrefix(line: string, hadBlockquote: boolean): string {

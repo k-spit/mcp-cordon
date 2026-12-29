@@ -16,6 +16,7 @@ Strictly zero runtime dependencies and zero network I/O.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -531,8 +532,16 @@ def _strip_trailing_url_punct(url: str) -> str:
 
 def _extract_urls_from_line(line: str) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
+    length = len(line)
     pos = line.find("://")
     while pos != -1:
+        after_sep = pos + 3
+        if after_sep >= length or (
+            ord(line[after_sep]) != 0x5B
+            and _is_url_stop_char(ord(line[after_sep]), False)
+        ):
+            pos = line.find("://", after_sep)
+            continue
         start = pos
         while start > 0 and _is_scheme_char(ord(line[start - 1])):
             start -= 1
@@ -542,13 +551,13 @@ def _extract_urls_from_line(line: str) -> list[tuple[str, int]]:
                 not _is_scheme_char(prev_code) and prev_code != 0x5F
             )
             if valid_boundary:
-                end = _scan_url_end_linear(line, pos + 3)
+                end = _scan_url_end_linear(line, after_sep)
                 url = _strip_trailing_url_punct(line[start:end])
                 if len(url) > pos - start + 3:
                     out.append((url, start + 1))
                 pos = line.find("://", end)
                 continue
-        pos = line.find("://", pos + 3)
+        pos = line.find("://", after_sep)
     return out
 
 
@@ -1126,12 +1135,27 @@ _MCP_AUTH_ENV_SUFFIXES = (
     "_PASSWORD",
     "_AUTH",
 )
+_MCP_NEGATIVE_AUTH_ENV_SUFFIXES = (
+    "_NO_AUTH",
+    "_DISABLE_AUTH",
+    "_WITHOUT_AUTH",
+    "_SKIP_AUTH",
+    "_BYPASS_AUTH",
+    "_AUTH_DISABLED",
+    "_AUTH_DISABLE",
+)
 _MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS = frozenset(
     {
         "MCP_NO_AUTH",
         "NO_AUTH",
         "MCP_DISABLE_AUTH",
         "DISABLE_AUTH",
+        "MCP_WITHOUT_AUTH",
+        "WITHOUT_AUTH",
+        "MCP_SKIP_AUTH",
+        "SKIP_AUTH",
+        "MCP_BYPASS_AUTH",
+        "BYPASS_AUTH",
         "MCP_AUTH_DISABLED",
         "AUTH_DISABLED",
     }
@@ -1311,6 +1335,10 @@ def _has_valid_auth_value(raw: Any, depth: int = 0) -> bool:
                         for hk, hv in hdrs.items():
                             if isinstance(hk, str) and _is_auth_header_entry(hk, hv):
                                 return True
+                elif cred_key == "header":
+                    hdr = raw["header"]
+                    if isinstance(hdr, str) and _is_auth_header_line_value(hdr):
+                        return True
                 elif _has_valid_auth_value(raw[cred_key], depth + 1):
                     return True
         if saw_cred_key:
@@ -1340,6 +1368,12 @@ def _is_auth_env_key(raw_key: str) -> bool:
     upper = raw_key.strip().upper()
     if not upper:
         return False
+    if (
+        upper in _MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS
+        or upper in _MCP_EXPLICIT_AUTH_ENABLED_ENV_KEYS
+        or upper.endswith(_MCP_NEGATIVE_AUTH_ENV_SUFFIXES)
+    ):
+        return False
     if upper in _MCP_EXACT_AUTH_ENV_KEYS:
         return True
     if not upper.startswith(_MCP_AUTH_ENV_SCOPED_PREFIXES):
@@ -1363,11 +1397,33 @@ def _is_auth_env_key(raw_key: str) -> bool:
     return upper.endswith(_MCP_AUTH_ENV_SUFFIXES)
 
 
+def _is_truthy_env_toggle_value(raw_val: Any) -> bool:
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        return math.isfinite(raw_val) and raw_val != 0
+    return _has_valid_auth_value(raw_val)
+
+
 def _is_explicit_no_auth_env(upper_key: str, raw_val: Any) -> bool:
-    if upper_key in _MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS:
-        return _has_valid_auth_value(raw_val)
-    if upper_key in _MCP_EXPLICIT_AUTH_ENABLED_ENV_KEYS:
-        return not _has_valid_auth_value(raw_val)
+    if upper_key in _MCP_EXPLICIT_NO_AUTH_TRUE_ENV_KEYS or (
+        upper_key.startswith(_MCP_AUTH_ENV_SCOPED_PREFIXES)
+        and upper_key.endswith(_MCP_NEGATIVE_AUTH_ENV_SUFFIXES)
+    ):
+        return _is_truthy_env_toggle_value(raw_val)
+    if upper_key in _MCP_EXPLICIT_AUTH_ENABLED_ENV_KEYS or (
+        upper_key.startswith(_MCP_AUTH_ENV_SCOPED_PREFIXES)
+        and upper_key.endswith(("_AUTH_ENABLED", "_AUTH_REQUIRED"))
+    ):
+        return not _is_truthy_env_toggle_value(raw_val)
+    return False
+
+
+def _is_valid_numeric_port(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return 1 <= val <= 65535
+    if isinstance(val, float):
+        return val.is_integer() and 1 <= int(val) <= 65535
     return False
 
 
@@ -1689,7 +1745,7 @@ def _evaluate_mcp_exposure(
 
 
 def _is_json_array_lead_bracket_next(ch: str | None) -> bool:
-    return ch is None or ch in ('"', "'", " ", "\t", "\r", "[", "]", "{", ",")
+    return ch is None or ch in ('"', "'", " ", "\t", "\r", "\n", "[", "]", "{", ",")
 
 
 def _strip_unbalanced_outer_brackets(tok: str) -> str:
@@ -1714,19 +1770,28 @@ def _tokenize_mcp_segments(line: str) -> list[list[str]]:
     i = 0
 
     while i < length:
-        while i < length and line[i] in (" ", "\t", "\r", "`", ","):
+        while i < length and line[i] in (" ", "\t", ","):
             i += 1
         if i >= length:
             break
         ch = line[i]
+        if ch == "\\" and i + 1 < length:
+            if line[i + 1] == "\n":
+                i += 2
+                continue
+            if line[i + 1] == "\r" and i + 2 < length and line[i + 2] == "\n":
+                i += 3
+                continue
         if ch == "&" and i + 1 < length and line[i + 1] == ">":
             i += 3 if (i + 2 < length and line[i + 2] == ">") else 2
             continue
-        if ch in ("|", ";", "&"):
+        if ch in ("|", ";", "&", "\n", "\r", "`"):
             if current:
                 segments.append(current)
                 current = []
             if ch in ("|", "&") and i + 1 < length and line[i + 1] == ch:
+                i += 2
+            elif ch == "\r" and i + 1 < length and line[i + 1] == "\n":
                 i += 2
             else:
                 i += 1
@@ -1776,7 +1841,20 @@ def _tokenize_mcp_segments(line: str) -> list[list[str]]:
                 saw_quote = True
                 i += 1
                 continue
-            if c in (" ", "\t", "\r", "`", ",", "|", ";", "&", "<", ">"):
+            if (
+                c == "\\"
+                and i + 1 < length
+                and (
+                    line[i + 1] == "\n"
+                    or (
+                        line[i + 1] == "\r"
+                        and i + 2 < length
+                        and line[i + 2] == "\n"
+                    )
+                )
+            ):
+                break
+            if c in (" ", "\t", "\r", "\n", "`", ",", "|", ";", "&", "<", ">"):
                 break
             if c == "{":
                 if buf and buf[-1] == "$":
@@ -1959,13 +2037,13 @@ def _scan_mcp_args_tokens(
                 env_mcp_port = True
         elif upper_key in _MCP_TRANSPORT_ENV_KEYS and val.strip():
             transport = val.strip().lower()
+        elif _is_explicit_no_auth_env(upper_key, val):
+            has_no_auth = True
         elif _is_auth_env_key(upper_key):
             if _has_valid_auth_value(val):
                 has_auth = True
             else:
                 has_no_auth = True
-        elif _is_explicit_no_auth_env(upper_key, val):
-            has_no_auth = True
         idx += 1
 
     if idx < len(tokens):
@@ -2206,6 +2284,16 @@ def _strip_inline_comments_for_auth_check(raw_line: str) -> str:
         and raw_line[first_non_ws + 1] == "/"
     ):
         return ""
+    if (
+        "#" not in raw_line
+        and " //" not in raw_line
+        and "\t//" not in raw_line
+        and ";//" not in raw_line
+        and ",//" not in raw_line
+        and "/*" not in raw_line
+        and "<!--" not in raw_line
+    ):
+        return raw_line
 
     out: list[str] = []
     in_quote: str | None = None
@@ -2265,14 +2353,14 @@ _MCP_LINE_AUTH_HEADER_CANDIDATES = (
 )
 
 
-def _has_valid_auth_header_on_line(raw_line: str) -> bool:
-    cleaned = _strip_inline_comments_for_auth_check(raw_line)
+def _has_valid_auth_header_on_cleaned_line(cleaned: str) -> bool:
     if not cleaned or ":" not in cleaned:
         return False
     lower = cleaned.lower()
     length = len(cleaned)
 
     for hdr in _MCP_LINE_AUTH_HEADER_CANDIDATES:
+        hlen = len(hdr)
         idx = lower.find(hdr)
         while idx != -1:
             prev = ord(lower[idx - 1]) if idx > 0 else 0
@@ -2281,7 +2369,7 @@ def _has_valid_auth_header_on_line(raw_line: str) -> bool:
                 or (0x61 <= prev <= 0x7A)
                 or prev in (0x5F, 0x2D)
             )
-            cur = idx + len(hdr)
+            cur = idx + hlen
             if boundary_ok:
                 if cur < length and cleaned[cur] in ('"', "'"):
                     cur += 1
@@ -2303,10 +2391,21 @@ def _has_valid_auth_header_on_line(raw_line: str) -> bool:
                                     cur += 2
                                     continue
                                 if ch == q:
+                                    cur += 1
                                     break
                                 vbuf.append(ch)
                                 cur += 1
                             val = "".join(vbuf)
+                            if (
+                                val
+                                and not val.lower().startswith(("http://", "https://"))
+                                and _has_valid_auth_value(val)
+                            ):
+                                return True
+                        elif lower.startswith("http://", cur):
+                            cur += 7
+                        elif lower.startswith("https://", cur):
+                            cur += 8
                         else:
                             val_start = cur
                             while cur < length and cleaned[cur] not in (
@@ -2318,14 +2417,20 @@ def _has_valid_auth_header_on_line(raw_line: str) -> bool:
                             ):
                                 cur += 1
                             val = cleaned[val_start:cur].strip()
-                        if (
-                            val
-                            and not val.lower().startswith(("http://", "https://"))
-                            and _has_valid_auth_value(val)
-                        ):
-                            return True
-            idx = lower.find(hdr, idx + len(hdr))
+                            if (
+                                val
+                                and not val.lower().startswith(("http://", "https://"))
+                                and _has_valid_auth_value(val)
+                            ):
+                                return True
+            idx = lower.find(hdr, max(idx + hlen, cur))
     return False
+
+
+def _has_valid_auth_header_on_line(raw_line: str) -> bool:
+    return _has_valid_auth_header_on_cleaned_line(
+        _strip_inline_comments_for_auth_check(raw_line)
+    )
 
 
 def _check_unsafe_http_mcp_on_line(
@@ -2369,13 +2474,44 @@ def _check_unsafe_http_mcp_on_line(
                 add_finding(finding)
 
     if has_http_url:
-        line_has_auth = _has_valid_auth_header_on_line(raw_line)
+        auth_clean_line = _strip_inline_comments_for_auth_check(raw_line)
+        header_has_auth = _has_valid_auth_header_on_cleaned_line(auth_clean_line)
+        lower_auth_clean = auth_clean_line.lower()
+        cli_seg_probes: list[tuple[list[str], _McpExposureProbe]] | None = None
+        if auth_clean_line and ("--" in lower_auth_clean or "=" in lower_auth_clean):
+            cli_seg_probes = []
+            for seg in _expand_inline_shell_segments(
+                _tokenize_mcp_segments(auth_clean_line)
+            ):
+                probe = _scan_mcp_args_tokens(seg, False)
+                if probe is not None:
+                    cli_seg_probes.append((seg, probe))
+
         for url_str, col_num in _extract_urls_from_line(raw_line):
             parts = _parse_http_url_parts(url_str)
             if parts is None or parts[0] != "http:":
                 continue
             if not _is_mcp_endpoint_url(parts[2], lower_line):
                 continue
+
+            cli_has_auth = False
+            cli_has_no_auth = False
+            if cli_seg_probes:
+                matched_url_seg = False
+                for seg, probe in cli_seg_probes:
+                    if any(url_str in tok for tok in seg):
+                        matched_url_seg = True
+                        if probe.has_auth:
+                            cli_has_auth = True
+                        if probe.has_no_auth:
+                            cli_has_no_auth = True
+                if not matched_url_seg:
+                    for _, probe in cli_seg_probes:
+                        if probe.has_auth:
+                            cli_has_auth = True
+                        if probe.has_no_auth:
+                            cli_has_no_auth = True
+
             finding = _evaluate_mcp_exposure(
                 _McpExposureProbe(
                     transport=None,
@@ -2383,8 +2519,8 @@ def _check_unsafe_http_mcp_on_line(
                     has_port=False,
                     url_protocol=parts[0],
                     url_host=parts[1],
-                    has_auth=line_has_auth,
-                    has_no_auth=False,
+                    has_auth=header_has_auth or cli_has_auth,
+                    has_no_auth=cli_has_no_auth,
                 ),
                 file_label,
                 line_num,
@@ -2544,11 +2680,7 @@ def _inspect_mcp_server_config_object(
 
     port_val = entry.get("port")
     if port_val is not None:
-        if (
-            isinstance(port_val, int)
-            and not isinstance(port_val, bool)
-            and 1 <= port_val <= 65535
-        ):
+        if _is_valid_numeric_port(port_val):
             base_has_port = True
         elif isinstance(port_val, str) and _is_valid_port_token(port_val):
             base_has_port = True
@@ -2603,21 +2735,19 @@ def _inspect_mcp_server_config_object(
                 elif upper_key in _MCP_TRANSPORT_ENV_KEYS and raw_val.strip():
                     env_transport = raw_val.strip().lower()
             elif (
-                isinstance(raw_val, int)
-                and not isinstance(raw_val, bool)
-                and upper_key in _MCP_PORT_ENV_KEYS
-                and 1 <= raw_val <= 65535
+                upper_key in _MCP_PORT_ENV_KEYS
+                and _is_valid_numeric_port(raw_val)
             ):
                 env_port = True
                 if upper_key == "MCP_PORT":
                     env_mcp_port = True
-            if _is_auth_env_key(upper_key):
+            if _is_explicit_no_auth_env(upper_key, raw_val):
+                env_has_no_auth = True
+            elif _is_auth_env_key(upper_key):
                 if _has_valid_auth_value(raw_val):
                     env_has_auth = True
                 else:
                     env_has_no_auth = True
-            elif _is_explicit_no_auth_env(upper_key, raw_val):
-                env_has_no_auth = True
 
     def _evaluate_with_probe(seg_probe: _McpExposureProbe | None) -> None:
         transport = base_transport
@@ -2850,26 +2980,34 @@ def _strip_jsonc_comments_and_trailing_commas_preserve_lines(text: str) -> str:
 def _try_parse_json_like_object(
     raw_text: str,
 ) -> tuple[dict[str, Any], str] | None:
-    if not raw_text.lstrip().startswith("{"):
+    if "{" not in raw_text or "}" not in raw_text:
         return None
-    if not raw_text.rstrip().endswith("}"):
+    trimmed_start = raw_text.lstrip()
+    starts_with_brace = trimmed_start.startswith("{")
+    if not starts_with_brace and not trimmed_start.startswith(("//", "/*")):
         return None
-    try:
-        parsed = json.loads(raw_text)
-        if isinstance(parsed, dict):
-            return (parsed, raw_text)
-        return None
-    except Exception:
+    if starts_with_brace and raw_text.rstrip().endswith("}"):
         try:
-            sanitized = _strip_jsonc_comments_and_trailing_commas_preserve_lines(
-                raw_text
-            )
-            parsed = json.loads(sanitized)
+            parsed = json.loads(raw_text)
             if isinstance(parsed, dict):
-                return (parsed, sanitized)
+                return (parsed, raw_text)
+            return None
         except Exception:
             pass
-        return None
+    try:
+        sanitized = _strip_jsonc_comments_and_trailing_commas_preserve_lines(
+            raw_text
+        )
+        if not sanitized.lstrip().startswith("{") or not sanitized.rstrip().endswith(
+            "}"
+        ):
+            return None
+        parsed = json.loads(sanitized)
+        if isinstance(parsed, dict):
+            return (parsed, sanitized)
+    except Exception:
+        pass
+    return None
 
 
 def _strip_optional_blockquote_prefix(line: str, had_blockquote: bool) -> str:

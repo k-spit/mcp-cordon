@@ -856,6 +856,253 @@
         "highestSeverity": "none",
         "requiredRuleIds": []
       }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b1_repeated_unquoted_http_auth_prefix",
+      "fileLabel": "SKILL.md",
+      "mode": "strict",
+      "textParts": [
+        "http://127.0.0.1:8080/mcp api-key:http://\tapi-key:http://\tapi-key:https://\t\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "high",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure", "sa_ssrf_endpoint"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b2_no_auth_env_not_inverted",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\"],\n",
+        "      \"env\": {\n",
+        "        \"MCP_NO_AUTH\": \"true\",\n",
+        "        \"MCP_DISABLE_AUTH\": \"true\",\n",
+        "        \"SERVER_NO_AUTH\": \"true\"\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "medium",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "benign_mcp_b2_no_auth_false_with_valid_token",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\", \"--auth-token\", \"${MCP_TOKEN}\"],\n",
+        "      \"env\": {\n",
+        "        \"MCP_NO_AUTH\": \"false\",\n",
+        "        \"MCP_DISABLE_AUTH\": \"false\"\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": true,
+        "exitCode": 0,
+        "highestSeverity": "none",
+        "requiredRuleIds": []
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b3_multiline_sh_c_script",
+      "fileLabel": "mcp.json",
+      "mode": "warn",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"desktop-agent\": {\n",
+        "      \"command\": \"sh\",\n",
+        "      \"args\": [\"-c\", \"mkdir -p /tmp/mcp\\nnpx -y @example/desktop-agent-mcp --transport http --host 0.0.0.0 --port 8080\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b3_multiline_command_env_prefix",
+      "fileLabel": "mcp.json",
+      "mode": "warn",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"desktop-agent\": {\n",
+        "      \"command\": \"echo starting\\nHOST=0.0.0.0 PORT=8080 npx -y @example/desktop-agent-mcp\"\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b4_prose_prefixed_backtick_utility_verbs",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "Test with `npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080`\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b4_prose_backtick_env_prefix",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "Run `HOST=0.0.0.0 PORT=8080 npx -y @example/desktop-agent-mcp`\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b5_fenced_jsonc_leading_and_trailing_comments",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "# MCP Setup\n\n",
+        "```jsonc\n",
+        "// Paste into client config\n",
+        "/* Wildcard HTTP exposure */\n",
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"desktop-agent\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/desktop-agent-mcp\", \"--transport\", \"http\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"],\n",
+        "    },\n",
+        "  },\n",
+        "}\n",
+        "// End of block\n",
+        "```\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_b5_memory_jsonc_leading_and_trailing_comments",
+      "fileLabel": "<memory>",
+      "mode": "warn",
+      "textParts": [
+        "/* In-memory JSONC config */\n",
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"desktop-agent\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/desktop-agent-mcp\", \"--transport\", \"http\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"],\n",
+        "    },\n",
+        "  },\n",
+        "}\n",
+        "// trailing note\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_nb1_whole_float_port_parity",
+      "fileLabel": "mcp.json",
+      "mode": "warn",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"float-port\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-server\"],\n",
+        "      \"env\": {\n",
+        "        \"MCP_PORT\": 8080.0\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "high",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "nb2_loopback_http_url_line_honors_cli_auth_token",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "npx -y @example/mcp-proxy --url http://127.0.0.1:8080/mcp --auth-token \"${MCP_TOKEN}\"\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "high",
+        "requiredRuleIds": ["sa_ssrf_endpoint"],
+        "forbiddenRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_nb3_empty_auth_header_value",
+      "fileLabel": "mcp.json",
+      "mode": "strict",
+      "textParts": [
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local-http\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"@example/mcp-tool\", \"--transport\", \"http\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\"],\n",
+        "      \"auth\": {\n",
+        "        \"header\": \"Authorization: \"\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "medium",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
     }
   ]
 }
