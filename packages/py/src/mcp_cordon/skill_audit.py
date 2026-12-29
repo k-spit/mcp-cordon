@@ -1875,7 +1875,7 @@ def _tokenize_mcp_segments(line: str) -> list[list[str]]:
             if c in (" ", "\t", "\r", "\n", "`", ",", "|", ";", "&", "<", ">"):
                 break
             if c == "{":
-                if buf and buf[-1] == "$":
+                if buf and buf[-1].endswith("$"):
                     dollar_brace_depth += 1
                     buf.append(c)
                     i += 1

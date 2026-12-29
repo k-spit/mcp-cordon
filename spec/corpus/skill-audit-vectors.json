@@ -1195,6 +1195,76 @@
         "highestSeverity": "medium",
         "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
       }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_unquoted_dollar_brace_path_prefix_sh_c",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "PATH=/usr/local/bin:${PATH} sh -c \"npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\"\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_unquoted_dollar_brace_env_prefix_sh_c",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "FOO=${BAR} sh -c \"npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\"\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_unquoted_dollar_brace_multi_env_prefix_sh_c",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "MCP_HOST=127.0.0.1 TAG=${V} sh -c \"npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\"\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_unquoted_dollar_brace_echo_prefix_npx",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "FOO=x${echo} npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
+    },
+    {
+      "id": "detect_unsafe_http_mcp_unquoted_dollar_brace_curl_prefix_npx",
+      "fileLabel": "SKILL.md",
+      "mode": "warn",
+      "textParts": [
+        "FOO=x${curl} npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\n"
+      ],
+      "expected": {
+        "passed": false,
+        "exitCode": 1,
+        "highestSeverity": "critical",
+        "requiredRuleIds": ["sa_unsafe_http_mcp_exposure"]
+      }
     }
   ]
 }

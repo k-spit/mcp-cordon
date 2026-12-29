@@ -1627,3 +1627,22 @@ def test_strike4_regressions_linear_url_auth_map_curl_isolation_leading_env_summ
         {"mode": "strict", "fileLabel": "mcp.json"},
     )
     assert enabled_float_ok.passed is True
+
+
+def test_unquoted_dollar_brace_prefix_regression_before_sh_c_and_npx() -> None:
+    cases = (
+        'PATH=/usr/local/bin:${PATH} sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"\n',
+        'FOO=${BAR} sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"\n',
+        'MCP_HOST=127.0.0.1 TAG=${V} sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"\n',
+        "FOO=x${echo} npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\n",
+        "FOO=x${curl} npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\n",
+    )
+    for cmd in cases:
+        res = scan_skill_content(cmd, {"mode": "warn", "fileLabel": "SKILL.md"})
+        assert res.passed is False
+        assert res.exit_code == 1
+        assert res.highest_severity == "critical"
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "critical"
+            for f in res.findings
+        )

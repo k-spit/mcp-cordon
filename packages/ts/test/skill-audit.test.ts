@@ -1431,4 +1431,23 @@ describe('skill_audit (filesystem, symlinks, limits, ReDoS O(N), CLI)', () => {
     );
     expect(enabledFloatOk.passed).toBe(true);
   });
+
+  it('unquoted ${VAR} prefix regression before sh -c and npx stays critical with TS/Python tokenizer parity', () => {
+    const cases = [
+      'PATH=/usr/local/bin:${PATH} sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"\n',
+      'FOO=${BAR} sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"\n',
+      'MCP_HOST=127.0.0.1 TAG=${V} sh -c "npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080"\n',
+      'FOO=x${echo} npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\n',
+      'FOO=x${curl} npx -y @example/mcp-server --transport http --host 0.0.0.0 --port 8080\n',
+    ];
+    for (const cmd of cases) {
+      const res = scanSkillContent(cmd, { mode: 'warn', fileLabel: 'SKILL.md' });
+      expect(res.passed).toBe(false);
+      expect(res.exitCode).toBe(1);
+      expect(res.highestSeverity).toBe('critical');
+      expect(
+        res.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('critical');
+    }
+  });
 });
