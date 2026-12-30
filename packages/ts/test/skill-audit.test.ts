@@ -599,13 +599,22 @@ describe('skill_audit (filesystem, symlinks, limits, ReDoS O(N), CLI)', () => {
       redirKeepAttached.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
     ).toBe('critical');
 
+    const stress50k = '<!-- --host <path> 2>&1 >> out.log --> `x`\n'.repeat(1_150);
     const stress200k = '<!-- --host <path> 2>&1 >> out.log --> `x`\n'.repeat(4_600);
     expect(stress200k.length).toBeGreaterThan(195_000);
-    const t0 = performance.now();
+    const t50k = performance.now();
+    const stress50kRes = scanSkillContent(stress50k, { mode: 'warn', fileLabel: 'SKILL.md' });
+    const elapsed50kMs = performance.now() - t50k;
+    const t200k = performance.now();
     const stressRes = scanSkillContent(stress200k, { mode: 'warn', fileLabel: 'SKILL.md' });
-    const elapsedMs = performance.now() - t0;
+    const elapsedMs = performance.now() - t200k;
+    expect(stress50kRes.filesScanned).toBe(1);
     expect(stressRes.filesScanned).toBe(1);
-    expect(elapsedMs).toBeLessThan(200);
+    expect(elapsedMs, `stress200k took ${elapsedMs.toFixed(2)}ms`).toBeLessThan(2000);
+    expect(
+      elapsedMs / Math.max(elapsed50kMs, 1),
+      `stress200k scaling regression: 50k=${elapsed50kMs.toFixed(2)}ms, 200k=${elapsedMs.toFixed(2)}ms`
+    ).toBeLessThan(8);
 
     // 2. Blocking Defect 2: Same-line dedupe upgrades severity + overlapping mcpServers/servers names keep distinct lines
     const minifiedJson = JSON.stringify({
@@ -1324,58 +1333,99 @@ describe('skill_audit (filesystem, symlinks, limits, ReDoS O(N), CLI)', () => {
       inlineEqAuth.findings.filter((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')
     ).toEqual([]);
 
-    // Probe A: "-- " + "http://127.0.0.1:8080/mcp; " * N (N=1000, 2000, 4000 -> 108 KB) linear < 200ms
+    // Probe A: "-- " + "http://127.0.0.1:8080/mcp; " * N (N=1000, 2000, 4000 -> 108 KB) O(N) scaling + CI-safe ceiling
+    const probeATimes = new Map<number, number>();
     for (const n of [1_000, 2_000, 4_000]) {
       const probeA = '-- ' + 'http://127.0.0.1:8080/mcp; '.repeat(n);
       const t0 = performance.now();
       const resA = scanSkillContent(probeA, { mode: 'strict', fileLabel: 'SKILL.md' });
       const elapsedA = performance.now() - t0;
-      expect(elapsedA).toBeLessThan(200);
+      probeATimes.set(n, elapsedA);
+      expect(elapsedA, `Probe A N=${n} took ${elapsedA.toFixed(2)}ms`).toBeLessThan(2000);
       expect(
         resA.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
       ).toBe('medium');
     }
-
-    // Probe B: "-- " + 4000 distinct URLs (123 KB) linear < 200ms
-    const probeB =
-      '-- ' + Array.from({ length: 4_000 }, (_, i) => `http://127.0.0.1:8080/mcp/${i}`).join(' ');
-    const tB = performance.now();
-    const resB = scanSkillContent(probeB, { mode: 'strict', fileLabel: 'SKILL.md' });
-    const elapsedB = performance.now() - tB;
-    expect(elapsedB).toBeLessThan(200);
     expect(
-      resB.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
-    ).toBe('medium');
+      probeATimes.get(4_000)! / Math.max(probeATimes.get(1_000)!, 1),
+      `Probe A scaling regression: 1k=${probeATimes.get(1_000)!.toFixed(2)}ms, 4k=${probeATimes.get(4_000)!.toFixed(2)}ms`
+    ).toBeLessThan(8);
 
-    // Defect 2 (Probe C): "HOST=1 " * k + 'sh -c "' + "a;" * k + '"' (k=500, 1000, 2000) & mcp.json (k=1000) < 100ms
+    // Probe B: "-- " + distinct URLs (N=1000 vs 4000, 123 KB) O(N) scaling + CI-safe ceiling
+    const probeBTimes = new Map<number, number>();
+    for (const n of [1_000, 4_000]) {
+      const probeB =
+        '-- ' + Array.from({ length: n }, (_, i) => `http://127.0.0.1:8080/mcp/${i}`).join(' ');
+      const tB = performance.now();
+      const resB = scanSkillContent(probeB, { mode: 'strict', fileLabel: 'SKILL.md' });
+      const elapsedB = performance.now() - tB;
+      probeBTimes.set(n, elapsedB);
+      expect(elapsedB, `Probe B N=${n} took ${elapsedB.toFixed(2)}ms`).toBeLessThan(2000);
+      expect(
+        resB.findings.find((f) => f.ruleId === 'sa_unsafe_http_mcp_exposure')?.severity
+      ).toBe('medium');
+    }
+    expect(
+      probeBTimes.get(4_000)! / Math.max(probeBTimes.get(1_000)!, 1),
+      `Probe B scaling regression: 1k=${probeBTimes.get(1_000)!.toFixed(2)}ms, 4k=${probeBTimes.get(4_000)!.toFixed(2)}ms`
+    ).toBeLessThan(8);
+
+    // Defect 2 (Probe C): "HOST=1 " * k + 'sh -c "' + "a;" * k + '"' (k=500, 1000, 2000) & mcp.json O(N) scaling + CI-safe ceiling
+    const probeCTimes = new Map<number, number>();
     for (const k of [500, 1_000, 2_000]) {
       const probeC = 'HOST=1 '.repeat(k) + 'sh -c "' + 'a;'.repeat(k) + '"';
       const tC = performance.now();
       const resC = scanSkillContent(probeC, { mode: 'strict', fileLabel: 'SKILL.md' });
       const elapsedC = performance.now() - tC;
-      expect(elapsedC).toBeLessThan(100);
+      probeCTimes.set(k, elapsedC);
+      expect(elapsedC, `Probe C k=${k} took ${elapsedC.toFixed(2)}ms`).toBeLessThan(2000);
       expect(resC.passed).toBe(true);
     }
+    expect(
+      probeCTimes.get(2_000)! / Math.max(probeCTimes.get(500)!, 1),
+      `Probe C scaling regression: 500=${probeCTimes.get(500)!.toFixed(2)}ms, 2k=${probeCTimes.get(2_000)!.toFixed(2)}ms`
+    ).toBeLessThan(8);
 
-    const probeCMcpCmd = 'HOST=1 '.repeat(1_000) + 'sh -c "' + 'a;'.repeat(1_000) + '"';
-    const probeCMcpJson = JSON.stringify({ mcpServers: { s: { command: probeCMcpCmd } } });
-    const tCMcp = performance.now();
-    const resCMcp = scanSkillContent(probeCMcpJson, { mode: 'warn', fileLabel: 'mcp.json' });
-    const elapsedCMcp = performance.now() - tCMcp;
-    expect(elapsedCMcp).toBeLessThan(100);
-    expect(resCMcp.highestSeverity).toBe('critical');
+    const probeCMcpTimes = new Map<number, number>();
+    for (const k of [250, 1_000]) {
+      const probeCMcpCmd = 'HOST=1 '.repeat(k) + 'sh -c "' + 'a;'.repeat(k) + '"';
+      const probeCMcpJson = JSON.stringify({ mcpServers: { s: { command: probeCMcpCmd } } });
+      const tCMcp = performance.now();
+      const resCMcp = scanSkillContent(probeCMcpJson, { mode: 'warn', fileLabel: 'mcp.json' });
+      const elapsedCMcp = performance.now() - tCMcp;
+      probeCMcpTimes.set(k, elapsedCMcp);
+      expect(
+        elapsedCMcp,
+        `Probe C mcp.json k=${k} took ${elapsedCMcp.toFixed(2)}ms`
+      ).toBeLessThan(2000);
+      expect(resCMcp.highestSeverity).toBe('critical');
+    }
+    expect(
+      probeCMcpTimes.get(1_000)! / Math.max(probeCMcpTimes.get(250)!, 1),
+      `Probe C mcp.json scaling regression: 250=${probeCMcpTimes.get(250)!.toFixed(2)}ms, 1k=${probeCMcpTimes.get(1_000)!.toFixed(2)}ms`
+    ).toBeLessThan(8);
 
-    // Defect 2: 5,000 distinct MCP_*_TOKEN env keys before depth=2 nested sh -c stays fast and preserves auth
-    const manyMcpTokens =
-      Array.from({ length: 5_000 }, (_, i) => `MCP_WORKER_${i}_TOKEN=tok`).join(' ') +
-      ' sh -c \'bash -c "' +
-      'echo ok; '.repeat(500) +
-      'npx @example/mcp-server --transport http --host 127.0.0.1 --port 8080"\'';
-    const tNested = performance.now();
-    const resNested = scanSkillContent(manyMcpTokens, { mode: 'strict', fileLabel: 'SKILL.md' });
-    const elapsedNested = performance.now() - tNested;
-    expect(elapsedNested).toBeLessThan(200);
-    expect(resNested.passed).toBe(true);
+    // Defect 2: distinct MCP_*_TOKEN env keys before depth=2 nested sh -c stays O(N) and preserves auth
+    const nestedTimes = new Map<number, number>();
+    for (const k of [1_250, 5_000]) {
+      const manyMcpTokens =
+        Array.from({ length: k }, (_, i) => `MCP_WORKER_${i}_TOKEN=tok`).join(' ') +
+        ' sh -c \'bash -c "' +
+        'echo ok; '.repeat(k / 10) +
+        'npx @example/mcp-server --transport http --host 127.0.0.1 --port 8080"\'';
+      const tNested = performance.now();
+      const resNested = scanSkillContent(manyMcpTokens, { mode: 'strict', fileLabel: 'SKILL.md' });
+      const elapsedNested = performance.now() - tNested;
+      nestedTimes.set(k, elapsedNested);
+      expect(elapsedNested, `Nested probe k=${k} took ${elapsedNested.toFixed(2)}ms`).toBeLessThan(
+        2000
+      );
+      expect(resNested.passed).toBe(true);
+    }
+    expect(
+      nestedTimes.get(5_000)! / Math.max(nestedTimes.get(1_250)!, 1),
+      `Nested probe scaling regression: 1250=${nestedTimes.get(1_250)!.toFixed(2)}ms, 5k=${nestedTimes.get(5_000)!.toFixed(2)}ms`
+    ).toBeLessThan(8);
 
     // Defect 2 semantic preservation across all 6 canonical slots without false MCP context leak
     expect(

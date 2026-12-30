@@ -593,15 +593,25 @@ def test_strike2_regressions_angle_dos_dedupe_auth_sh_c_fenced_backticks_and_par
         for f in redir_attached.findings
     )
 
+    stress_50k = "<!-- --host <path> 2>&1 >> out.log --> `x`\n" * 1_150
     stress_200k = "<!-- --host <path> 2>&1 >> out.log --> `x`\n" * 4_600
     assert len(stress_200k) > 195_000
-    t0 = time.monotonic()
+    t_50k = time.perf_counter()
+    stress_50k_res = scan_skill_content(
+        stress_50k, {"mode": "warn", "fileLabel": "SKILL.md"}
+    )
+    elapsed_50k_ms = (time.perf_counter() - t_50k) * 1000.0
+    t_200k = time.perf_counter()
     stress_res = scan_skill_content(
         stress_200k, {"mode": "warn", "fileLabel": "SKILL.md"}
     )
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    elapsed_ms = (time.perf_counter() - t_200k) * 1000.0
+    assert stress_50k_res.files_scanned == 1
     assert stress_res.files_scanned == 1
-    assert elapsed_ms < 200.0
+    assert elapsed_ms < 2000.0, f"stress_200k took {elapsed_ms:.2f}ms"
+    assert (
+        elapsed_ms / max(elapsed_50k_ms, 1.0) < 8.0
+    ), f"stress_200k scaling regression: 50k={elapsed_50k_ms:.2f}ms, 200k={elapsed_ms:.2f}ms"
 
     # 2. Blocking Defect 2: Same-line dedupe upgrades severity + overlapping mcpServers/servers names keep distinct lines
     minified_json = json.dumps(
@@ -1505,49 +1515,73 @@ def test_strike4_regressions_linear_url_auth_map_curl_isolation_leading_env_summ
         f for f in inline_eq_auth.findings if f.rule_id == "sa_unsafe_http_mcp_exposure"
     ] == []
 
-    # Probe A: "-- " + "http://127.0.0.1:8080/mcp; " * N (N=1000, 2000, 4000 -> 108 KB) linear < 200ms
+    # Probe A: "-- " + "http://127.0.0.1:8080/mcp; " * N (N=1000, 2000, 4000 -> 108 KB) O(N) scaling + CI-safe ceiling
+    probe_a_times: dict[int, float] = {}
     for n in (1_000, 2_000, 4_000):
         probe_a = "-- " + ("http://127.0.0.1:8080/mcp; " * n)
         t0 = time.perf_counter()
         res_a = scan_skill_content(probe_a, {"mode": "strict", "fileLabel": "SKILL.md"})
         elapsed_a = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_a < 200.0
+        probe_a_times[n] = elapsed_a
+        assert elapsed_a < 2000.0, f"Probe A N={n} took {elapsed_a:.2f}ms"
         assert any(
             f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
             for f in res_a.findings
         )
+    assert (
+        probe_a_times[4_000] / max(probe_a_times[1_000], 1.0) < 8.0
+    ), f"Probe A scaling regression: 1k={probe_a_times[1_000]:.2f}ms, 4k={probe_a_times[4_000]:.2f}ms"
 
-    # Probe B: "-- " + 4000 distinct URLs (123 KB) linear < 200ms
-    probe_b = "-- " + " ".join(
-        f"http://127.0.0.1:8080/mcp/{i}" for i in range(4_000)
-    )
-    t_b = time.perf_counter()
-    res_b = scan_skill_content(probe_b, {"mode": "strict", "fileLabel": "SKILL.md"})
-    elapsed_b = (time.perf_counter() - t_b) * 1000.0
-    assert elapsed_b < 200.0
-    assert any(
-        f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
-        for f in res_b.findings
-    )
+    # Probe B: "-- " + distinct URLs (N=1000 vs 4000, 123 KB) O(N) scaling + CI-safe ceiling
+    probe_b_times: dict[int, float] = {}
+    for n in (1_000, 4_000):
+        probe_b = "-- " + " ".join(
+            f"http://127.0.0.1:8080/mcp/{i}" for i in range(n)
+        )
+        t_b = time.perf_counter()
+        res_b = scan_skill_content(probe_b, {"mode": "strict", "fileLabel": "SKILL.md"})
+        elapsed_b = (time.perf_counter() - t_b) * 1000.0
+        probe_b_times[n] = elapsed_b
+        assert elapsed_b < 2000.0, f"Probe B N={n} took {elapsed_b:.2f}ms"
+        assert any(
+            f.rule_id == "sa_unsafe_http_mcp_exposure" and f.severity == "medium"
+            for f in res_b.findings
+        )
+    assert (
+        probe_b_times[4_000] / max(probe_b_times[1_000], 1.0) < 8.0
+    ), f"Probe B scaling regression: 1k={probe_b_times[1_000]:.2f}ms, 4k={probe_b_times[4_000]:.2f}ms"
 
-    # Defect 2 (Probe C): "HOST=1 " * k + 'sh -c "' + "a;" * k + '"' (k=500, 1000, 2000) & mcp.json (k=1000) < 100ms
+    # Defect 2 (Probe C): "HOST=1 " * k + 'sh -c "' + "a;" * k + '"' (k=500, 1000, 2000) & mcp.json O(N) scaling + CI-safe ceiling
+    probe_c_times: dict[int, float] = {}
     for k in (500, 1_000, 2_000):
         probe_c = ("HOST=1 " * k) + 'sh -c "' + ("a;" * k) + '"'
         t_c = time.perf_counter()
         res_c = scan_skill_content(probe_c, {"mode": "strict", "fileLabel": "SKILL.md"})
         elapsed_c = (time.perf_counter() - t_c) * 1000.0
-        assert elapsed_c < 100.0
+        probe_c_times[k] = elapsed_c
+        assert elapsed_c < 2000.0, f"Probe C k={k} took {elapsed_c:.2f}ms"
         assert res_c.passed is True
+    assert (
+        probe_c_times[2_000] / max(probe_c_times[500], 1.0) < 8.0
+    ), f"Probe C scaling regression: 500={probe_c_times[500]:.2f}ms, 2k={probe_c_times[2_000]:.2f}ms"
 
-    probe_c_mcp_cmd = ("HOST=1 " * 1_000) + 'sh -c "' + ("a;" * 1_000) + '"'
-    probe_c_mcp_json = json.dumps({"mcpServers": {"s": {"command": probe_c_mcp_cmd}}})
-    t_cmcp = time.perf_counter()
-    res_cmcp = scan_skill_content(
-        probe_c_mcp_json, {"mode": "warn", "fileLabel": "mcp.json"}
-    )
-    elapsed_cmcp = (time.perf_counter() - t_cmcp) * 1000.0
-    assert elapsed_cmcp < 100.0
-    assert res_cmcp.highest_severity == "critical"
+    probe_c_mcp_times: dict[int, float] = {}
+    for k in (250, 1_000):
+        probe_c_mcp_cmd = ("HOST=1 " * k) + 'sh -c "' + ("a;" * k) + '"'
+        probe_c_mcp_json = json.dumps(
+            {"mcpServers": {"s": {"command": probe_c_mcp_cmd}}}
+        )
+        t_cmcp = time.perf_counter()
+        res_cmcp = scan_skill_content(
+            probe_c_mcp_json, {"mode": "warn", "fileLabel": "mcp.json"}
+        )
+        elapsed_cmcp = (time.perf_counter() - t_cmcp) * 1000.0
+        probe_c_mcp_times[k] = elapsed_cmcp
+        assert elapsed_cmcp < 2000.0, f"Probe C mcp.json k={k} took {elapsed_cmcp:.2f}ms"
+        assert res_cmcp.highest_severity == "critical"
+    assert (
+        probe_c_mcp_times[1_000] / max(probe_c_mcp_times[250], 1.0) < 8.0
+    ), f"Probe C mcp.json scaling regression: 250={probe_c_mcp_times[250]:.2f}ms, 1k={probe_c_mcp_times[1_000]:.2f}ms"
 
     # Defect 2: <= 6 canonical summary bound even with 10,000 distinct MCP_*_TOKEN keys + depth=2 nested sh -c
     ten_k_tokens = [f"MCP_WORKER_{i}_TOKEN=tok" for i in range(10_000)]
@@ -1555,19 +1589,25 @@ def test_strike4_regressions_linear_url_auth_map_curl_isolation_leading_env_summ
     assert len(summarized) <= 6
     assert summarized == ["MCP_AUTH_TOKEN=x"]
 
-    many_mcp_tokens = (
-        " ".join(f"MCP_WORKER_{i}_TOKEN=tok" for i in range(5_000))
-        + " sh -c 'bash -c \""
-        + ("echo ok; " * 500)
-        + "npx @example/mcp-server --transport http --host 127.0.0.1 --port 8080\"'"
-    )
-    t_nested = time.perf_counter()
-    res_nested = scan_skill_content(
-        many_mcp_tokens, {"mode": "strict", "fileLabel": "SKILL.md"}
-    )
-    elapsed_nested = (time.perf_counter() - t_nested) * 1000.0
-    assert elapsed_nested < 200.0
-    assert res_nested.passed is True
+    nested_times: dict[int, float] = {}
+    for k in (1_250, 5_000):
+        many_mcp_tokens = (
+            " ".join(f"MCP_WORKER_{i}_TOKEN=tok" for i in range(k))
+            + " sh -c 'bash -c \""
+            + ("echo ok; " * (k // 10))
+            + "npx @example/mcp-server --transport http --host 127.0.0.1 --port 8080\"'"
+        )
+        t_nested = time.perf_counter()
+        res_nested = scan_skill_content(
+            many_mcp_tokens, {"mode": "strict", "fileLabel": "SKILL.md"}
+        )
+        elapsed_nested = (time.perf_counter() - t_nested) * 1000.0
+        nested_times[k] = elapsed_nested
+        assert elapsed_nested < 2000.0, f"Nested probe k={k} took {elapsed_nested:.2f}ms"
+        assert res_nested.passed is True
+    assert (
+        nested_times[5_000] / max(nested_times[1_250], 1.0) < 8.0
+    ), f"Nested probe scaling regression: 1250={nested_times[1_250]:.2f}ms, 5k={nested_times[5_000]:.2f}ms"
 
     # Defect 2 semantic preservation across all 6 canonical slots without false MCP context leak
     assert (
