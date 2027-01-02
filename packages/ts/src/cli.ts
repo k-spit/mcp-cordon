@@ -23,6 +23,7 @@ import {
 } from './policy.js';
 import {
   redactText,
+  redactTextWithUnderscoreBoundaries,
   scanText,
   type SecretActionMode,
   type SecretMatch,
@@ -43,6 +44,58 @@ declare const __MCP_CORDON_VERSION__: string | undefined;
 
 const VERSION =
   typeof __MCP_CORDON_VERSION__ === 'string' ? __MCP_CORDON_VERSION__ : '0.1.0';
+
+const SAFE_CLI_OPTION_RE = /^(?:-[a-z0-9]|--[a-z0-9][a-z0-9-]{0,39})$/i;
+const SAFE_CLI_TOKEN_RE = /^[a-z0-9_-]{1,32}$/i;
+const CLI_CONTROL_OR_INVISIBLE_RE =
+  /[\x00-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\ufe00-\ufe0f\ufeff\ufff9-\ufffb]|\p{Cf}/gu;
+
+function hasNonSpaceAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) !== 0x20) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeCliErrorMessage(raw: string): string {
+  const noInvisible = raw.replace(CLI_CONTROL_OR_INVISIBLE_RE, '');
+  return redactTextWithUnderscoreBoundaries(noInvisible).text;
+}
+
+function sanitizeCliArgForError(
+  raw: string,
+  kind: 'option' | 'positional' | 'command'
+): string {
+  const placeholder =
+    kind === 'option'
+      ? '<invalid-option>'
+      : kind === 'command'
+        ? '<invalid-command>'
+        : '<unexpected-arg>';
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 256) {
+    return placeholder;
+  }
+  if (kind === 'option') {
+    const eqIdx = raw.indexOf('=');
+    const head = eqIdx !== -1 ? raw.slice(0, eqIdx) : raw;
+    if (
+      SAFE_CLI_OPTION_RE.test(head) &&
+      redactTextWithUnderscoreBoundaries(head).text === head
+    ) {
+      return head;
+    }
+    return placeholder;
+  }
+  if (
+    SAFE_CLI_TOKEN_RE.test(raw) &&
+    redactTextWithUnderscoreBoundaries(raw).text === raw
+  ) {
+    return raw;
+  }
+  return placeholder;
+}
 
 const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024; // 16 MiB
 
@@ -482,7 +535,7 @@ function parseWrapArgs(argv: string[]): ParsedWrapResult {
         }
         return { help: true };
       default:
-        throw new Error(`Unknown wrap option: ${rawArg}`);
+        throw new Error(`Unknown wrap option: ${sanitizeCliArgForError(rawArg, 'option')}`);
     }
   }
 
@@ -1159,7 +1212,7 @@ async function runCheck(argv: string[]): Promise<number> {
 
     if (positionalOnly) {
       if (targetFile !== undefined) {
-        throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+        throw new Error(`Unexpected extra positional argument: ${sanitizeCliArgForError(rawArg, 'positional')}`);
       }
       targetFile = rawArg;
       continue;
@@ -1172,7 +1225,7 @@ async function runCheck(argv: string[]): Promise<number> {
 
     if (rawArg === '-') {
       if (targetFile !== undefined) {
-        throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+        throw new Error(`Unexpected extra positional argument: ${sanitizeCliArgForError(rawArg, 'positional')}`);
       }
       targetFile = '-';
       continue;
@@ -1205,10 +1258,10 @@ async function runCheck(argv: string[]): Promise<number> {
         return 0;
       default:
         if (rawArg.startsWith('-')) {
-          throw new Error(`Unknown check option: ${rawArg}`);
+          throw new Error(`Unknown check option: ${sanitizeCliArgForError(rawArg, 'option')}`);
         }
         if (targetFile !== undefined) {
-          throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+          throw new Error(`Unexpected extra positional argument: ${sanitizeCliArgForError(rawArg, 'positional')}`);
         }
         targetFile = rawArg;
         break;
@@ -1432,7 +1485,9 @@ async function runCheckLane(argv: string[]): Promise<number> {
         printHelp();
         return 0;
       default:
-        throw new Error(`Unknown check-lane option: ${rawArg}`);
+        throw new Error(
+          `Unknown check-lane option: ${sanitizeCliArgForError(rawArg, 'option')}`
+        );
     }
   }
 
@@ -1441,7 +1496,7 @@ async function runCheckLane(argv: string[]): Promise<number> {
   }
 
   const hasEnvPolicyFile = useEnv && Boolean(process.env.MCP_CORDON_LANE_POLICY_FILE?.trim());
-  if ((!sink || sink.replace(/^ +| +$/g, '').length === 0) && !policyFilePath && !hasEnvPolicyFile) {
+  if ((!sink || !hasNonSpaceAscii(sink)) && !policyFilePath && !hasEnvPolicyFile) {
     throw new Error('Missing required option --sink <name>.');
   }
 
@@ -1510,7 +1565,7 @@ async function runVerifyAudit(argv: string[]): Promise<number> {
 
     if (positionalOnly) {
       if (targetFile !== undefined) {
-        throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+        throw new Error(`Unexpected extra positional argument: ${sanitizeCliArgForError(rawArg, 'positional')}`);
       }
       targetFile = rawArg;
       continue;
@@ -1556,10 +1611,10 @@ async function runVerifyAudit(argv: string[]): Promise<number> {
         return 0;
       default:
         if (rawArg.startsWith('-')) {
-          throw new Error(`Unknown verify-audit option: ${rawArg}`);
+          throw new Error(`Unknown verify-audit option: ${sanitizeCliArgForError(rawArg, 'option')}`);
         }
         if (targetFile !== undefined) {
-          throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+          throw new Error(`Unexpected extra positional argument: ${sanitizeCliArgForError(rawArg, 'positional')}`);
         }
         targetFile = rawArg;
         break;
@@ -1654,10 +1709,10 @@ async function runSkillAudit(argv: string[]): Promise<number> {
         return 0;
       default:
         if (rawArg.startsWith('-')) {
-          throw new Error(`Unknown skill-audit option: ${rawArg}`);
+          throw new Error(`Unknown skill-audit option: ${sanitizeCliArgForError(rawArg, 'option')}`);
         }
         if (targetPath !== undefined) {
-          throw new Error(`Unexpected extra positional argument: ${rawArg}`);
+          throw new Error(`Unexpected extra positional argument: ${sanitizeCliArgForError(rawArg, 'positional')}`);
         }
         targetPath = rawArg;
         break;
@@ -1737,7 +1792,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return runSkillAudit(rest);
   }
 
-  throw new Error(`Unknown command "${command}". Run "mcp-cordon --help" for usage.`);
+  throw new Error(
+    `Unknown command "${sanitizeCliArgForError(command, 'command')}". Run "mcp-cordon --help" for usage.`
+  );
 }
 
 main()
@@ -1746,6 +1803,6 @@ main()
   })
   .catch((err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`mcp-cordon error: ${msg}\n`);
+    process.stderr.write(`mcp-cordon error: ${sanitizeCliErrorMessage(msg)}\n`);
     process.exitCode = 2;
   });

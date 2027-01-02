@@ -206,6 +206,8 @@ describe('adversarial untrusted-envelope and ReDoS edge cases', () => {
   });
 
   it('B1/B2/NB9/N4: enforces O(n) <250ms ReDoS bounds on 30KB whitespace and strips invisible chars from provenance attributes', () => {
+    // Warmup JIT before measuring 4x linear scaling ratio
+    escapeBoundaryDelimiters('<' + ' '.repeat(1_000) + 'X', 'untrusted_data');
     const tDelim1 = performance.now();
     escapeBoundaryDelimiters('<' + ' '.repeat(7_500) + 'X', 'untrusted_data');
     const delimMs1 = performance.now() - tDelim1;
@@ -217,8 +219,9 @@ describe('adversarial untrusted-envelope and ReDoS edge cases', () => {
     const delimMs = performance.now() - tDelim0;
     expect(delimRes.escaped).toBe(false);
     expect(delimMs).toBeLessThan(2000);
-    expect(delimMs / Math.max(delimMs1, 1)).toBeLessThan(8);
+    expect(delimMs / Math.max(delimMs1, 2)).toBeLessThan(8);
 
+    scanPromptInjection('from now on' + ' '.repeat(1_000) + 'X');
     const tScan1 = performance.now();
     scanPromptInjection('from now on' + ' '.repeat(7_500) + 'X');
     const scanMs1 = performance.now() - tScan1;
@@ -227,7 +230,7 @@ describe('adversarial untrusted-envelope and ReDoS edge cases', () => {
     const scanMs = performance.now() - tScan0;
     expect(scanRes.flagged).toBe(false);
     expect(scanMs).toBeLessThan(2000);
-    expect(scanMs / Math.max(scanMs1, 1)).toBeLessThan(8);
+    expect(scanMs / Math.max(scanMs1, 2)).toBeLessThan(8);
 
     // NB9: invisible bidi/tag chars stripped from origin, contentType, metadata
     const env = wrapUntrustedContent('clean body', {

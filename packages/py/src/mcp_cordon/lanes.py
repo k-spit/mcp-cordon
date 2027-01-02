@@ -1245,6 +1245,11 @@ def _trim_ascii_spaces(value: str) -> str:
     return value if (start == 0 and end == len(value)) else value[start:end]
 
 
+def _sanitize_sink_for_output(sink: str) -> str:
+    redacted = redact_text_with_underscore_boundaries(sink).text
+    return sink if redacted == sink else _REDACTED_INVALID_SINK
+
+
 def _is_disallowed_sink_code_point(cp: int, ch: str) -> bool:
     if 0x21 <= cp <= 0x7E:
         return False
@@ -1255,7 +1260,22 @@ def _is_disallowed_sink_code_point(cp: int, ch: str) -> bool:
     if 0xD800 <= cp <= 0xDFFF:
         return True
     if (
-        cp in (0x00A0, 0x00AD, 0x034F, 0x061C, 0x1680, 0x180E, 0x3000, 0xFEFF)
+        cp
+        in (
+            0x00A0,
+            0x00AD,
+            0x034F,
+            0x061C,
+            0x115F,
+            0x1160,
+            0x1680,
+            0x17B4,
+            0x17B5,
+            0x2800,
+            0x3000,
+            0xFEFF,
+        )
+        or 0x180B <= cp <= 0x180F
         or 0x2000 <= cp <= 0x200F
         or 0x2028 <= cp <= 0x202F
         or 0x205F <= cp <= 0x206F
@@ -1350,13 +1370,6 @@ def _inspect_sink_identifier(raw: Any) -> _SinkInspectionResult:
             ok=False,
             code="LANE_ISOLATION_DENIED",
             reason="Target sink identifier contains NFKC-mutable or confusable Unicode characters (fail-closed)",
-            sink_for_output=_REDACTED_INVALID_SINK,
-        )
-    if len(nfkc) > _MAX_SINK_IDENTIFIER_LENGTH:
-        return _SinkInspectionResult(
-            ok=False,
-            code="LANE_ISOLATION_DENIED",
-            reason="Target sink identifier exceeds maximum allowed length (fail-closed)",
             sink_for_output=_REDACTED_INVALID_SINK,
         )
     return _SinkInspectionResult(
@@ -3151,7 +3164,11 @@ def _resolve_effective_policy(
         None if raw_fallback is None else _inspect_sink_identifier(raw_fallback)
     )
     fallback_sink = (
-        (fallback_check.sink if fallback_check.ok else fallback_check.sink_for_output)
+        (
+            _sanitize_sink_for_output(fallback_check.sink)
+            if fallback_check.ok
+            else fallback_check.sink_for_output
+        )
         if fallback_check is not None
         else ""
     )
@@ -3305,7 +3322,8 @@ def _resolve_effective_policy(
                 restricted_sink=True,
             ),
         )
-    sink = sink_check.sink
+    raw_sink = sink_check.sink
+    sink = _sanitize_sink_for_output(raw_sink)
 
     policy_restricted_sinks = [
         s
@@ -3346,7 +3364,7 @@ def _resolve_effective_policy(
     )
 
     if effective_restricted_sinks is not None:
-        if not _matches_sink_pattern(sink, effective_restricted_sinks):
+        if not _matches_sink_pattern(raw_sink, effective_restricted_sinks):
             return (
                 True,
                 _ResolvedLanePolicy(
@@ -4417,6 +4435,14 @@ def _check_lane_isolation_core(
     input_val: LaneCheckInput | Mapping[str, Any] | None,
     options: LaneIsolationPolicyOptions | Mapping[str, Any] | None,
 ) -> LaneCheckResult:
+    if options is None:
+        return LaneCheckResult(
+            allowed=False,
+            code="LANE_POLICY_INVALID_FAIL_CLOSED",
+            reason="Lane isolation policy options must be an object",
+            sink="",
+            restricted_sink=True,
+        )
     try:
         inp = coerce_lane_check_input(input_val)
         opts = coerce_lane_isolation_policy_options(options)

@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -32,7 +33,13 @@ from .lanes import (
     check_lane_isolation,
 )
 from .policy import ViolationDirection, create_blocked_jsonrpc_error
-from .secrets import SecretActionMode, SecretMatch, redact_text, scan_text
+from .secrets import (
+    SecretActionMode,
+    SecretMatch,
+    redact_text,
+    redact_text_with_underscore_boundaries,
+    scan_text,
+)
 from .skill_audit import (
     SKILL_AUDIT_FAILED_EXIT_CODE,
     SKILL_AUDIT_OK_EXIT_CODE,
@@ -41,6 +48,70 @@ from .skill_audit import (
 
 DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB
 _MAX_PENDING_MIXED_BATCHES = 1000
+_SAFE_CLI_OPTION_RE = re.compile(r"\A(?:-[a-z0-9]|--[a-z0-9][a-z0-9-]{0,39})\Z", re.IGNORECASE)
+_SAFE_CLI_TOKEN_RE = re.compile(r"\A[a-z0-9_-]{1,32}\Z", re.IGNORECASE)
+
+
+def _is_cli_control_or_invisible(ch: str) -> bool:
+    cp = ord(ch)
+    if 0x20 <= cp <= 0x7E:
+        return False
+    if cp <= 0x1F or cp == 0x7F or 0x80 <= cp <= 0x9F:
+        return True
+    if (
+        cp
+        in (
+            0x00AD,
+            0x034F,
+            0x061C,
+            0x115F,
+            0x1160,
+            0x17B4,
+            0x17B5,
+            0x2800,
+            0xFEFF,
+        )
+        or 0x180B <= cp <= 0x180F
+        or 0x200B <= cp <= 0x200F
+        or 0x202A <= cp <= 0x202E
+        or 0x2060 <= cp <= 0x206F
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xFFF9 <= cp <= 0xFFFB
+        or 0xE0000 <= cp <= 0xE007F
+        or 0xE0100 <= cp <= 0xE01EF
+    ):
+        return True
+    return unicodedata.category(ch) == "Cf"
+
+
+def _sanitize_cli_error_message(raw: str) -> str:
+    cleaned = "".join(ch for ch in raw if not _is_cli_control_or_invisible(ch))
+    return redact_text_with_underscore_boundaries(cleaned).text
+
+
+def _sanitize_cli_arg_for_error(raw: str, kind: str) -> str:
+    placeholder = (
+        "<invalid-option>"
+        if kind == "option"
+        else ("<invalid-command>" if kind == "command" else "<unexpected-arg>")
+    )
+    if not isinstance(raw, str) or not raw or len(raw) > 256:
+        return placeholder
+    if kind == "option":
+        eq_idx = raw.find("=")
+        head = raw[:eq_idx] if eq_idx != -1 else raw
+        if (
+            _SAFE_CLI_OPTION_RE.match(head) is not None
+            and redact_text_with_underscore_boundaries(head).text == head
+        ):
+            return head
+        return placeholder
+    if (
+        _SAFE_CLI_TOKEN_RE.match(raw) is not None
+        and redact_text_with_underscore_boundaries(raw).text == raw
+    ):
+        return raw
+    return placeholder
 
 
 def _print_help() -> None:
@@ -353,7 +424,7 @@ def _parse_wrap_args(argv: Sequence[str]) -> _ParsedWrapArgs:
                 raise ValueError(f"Option {flag} does not accept a value.")
             return _ParsedWrapArgs(help=True)
         else:
-            raise ValueError(f"Unknown wrap option: {raw_arg}")
+            raise ValueError(f"Unknown wrap option: {_sanitize_cli_arg_for_error(raw_arg, 'option')}")
 
         i += 1
 
@@ -1111,7 +1182,7 @@ def _run_check(argv: Sequence[str]) -> int:
         raw_arg = argv[i]
         if positional_only:
             if target_file is not None:
-                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+                raise ValueError(f"Unexpected extra positional argument: {_sanitize_cli_arg_for_error(raw_arg, 'positional')}")
             target_file = raw_arg
             i += 1
             continue
@@ -1123,7 +1194,7 @@ def _run_check(argv: Sequence[str]) -> int:
 
         if raw_arg == "-":
             if target_file is not None:
-                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+                raise ValueError(f"Unexpected extra positional argument: {_sanitize_cli_arg_for_error(raw_arg, 'positional')}")
             target_file = "-"
             i += 1
             continue
@@ -1146,9 +1217,9 @@ def _run_check(argv: Sequence[str]) -> int:
             return 0
         else:
             if raw_arg.startswith("-"):
-                raise ValueError(f"Unknown check option: {raw_arg}")
+                raise ValueError(f"Unknown check option: {_sanitize_cli_arg_for_error(raw_arg, 'option')}")
             if target_file is not None:
-                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+                raise ValueError(f"Unexpected extra positional argument: {_sanitize_cli_arg_for_error(raw_arg, 'positional')}")
             target_file = raw_arg
         i += 1
 
@@ -1293,7 +1364,7 @@ def _run_check_lane(argv: Sequence[str]) -> int:
             _print_help()
             return 0
         else:
-            raise ValueError(f"Unknown check-lane option: {raw_arg}")
+            raise ValueError(f"Unknown check-lane option: {_sanitize_cli_arg_for_error(raw_arg, 'option')}")
         i += 1
 
     if inline_payload is not None and payload_file is not None:
@@ -1390,7 +1461,7 @@ def _run_verify_audit(argv: Sequence[str]) -> int:
         raw_arg = argv[i]
         if positional_only:
             if target_file is not None:
-                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+                raise ValueError(f"Unexpected extra positional argument: {_sanitize_cli_arg_for_error(raw_arg, 'positional')}")
             target_file = raw_arg
             i += 1
             continue
@@ -1423,9 +1494,9 @@ def _run_verify_audit(argv: Sequence[str]) -> int:
             return 0
         else:
             if raw_arg.startswith("-"):
-                raise ValueError(f"Unknown verify-audit option: {raw_arg}")
+                raise ValueError(f"Unknown verify-audit option: {_sanitize_cli_arg_for_error(raw_arg, 'option')}")
             if target_file is not None:
-                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+                raise ValueError(f"Unexpected extra positional argument: {_sanitize_cli_arg_for_error(raw_arg, 'positional')}")
             target_file = raw_arg
         i += 1
 
@@ -1508,9 +1579,9 @@ def _run_skill_audit(argv: Sequence[str]) -> int:
             return 0
         else:
             if raw_arg.startswith("-"):
-                raise ValueError(f"Unknown skill-audit option: {raw_arg}")
+                raise ValueError(f"Unknown skill-audit option: {_sanitize_cli_arg_for_error(raw_arg, 'option')}")
             if target_path is not None:
-                raise ValueError(f"Unexpected extra positional argument: {raw_arg}")
+                raise ValueError(f"Unexpected extra positional argument: {_sanitize_cli_arg_for_error(raw_arg, 'positional')}")
             target_path = raw_arg
         i += 1
 
@@ -1589,7 +1660,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         return _run_skill_audit(rest)
 
     raise ValueError(
-        f'Unknown command "{cmd}". Run "mcp-cordon --help" for usage.'
+        f'Unknown command "{_sanitize_cli_arg_for_error(cmd, "command")}". Run "mcp-cordon --help" for usage.'
     )
 
 
@@ -1600,7 +1671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except BrokenPipeError:
         return 0
     except Exception as err:
-        sys.stderr.write(f"mcp-cordon error: {err}\n")
+        sys.stderr.write(f"mcp-cordon error: {_sanitize_cli_error_message(str(err))}\n")
         sys.stderr.flush()
         return 2
 

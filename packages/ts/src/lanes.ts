@@ -516,10 +516,32 @@ function trimAsciiSpaces(value: string): string {
   return start === 0 && end === value.length ? value : value.slice(start, end);
 }
 
+function sanitizeSinkForOutput(sink: string): string {
+  const redacted = redactTextWithUnderscoreBoundaries(sink).text;
+  return redacted === sink ? sink : REDACTED_INVALID_SINK;
+}
+
+function exceedsCodePointLimit(value: string, maxCodePoints: number): boolean {
+  if (value.length <= maxCodePoints) {
+    return false;
+  }
+  let count = 0;
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    count++;
+    if (count > maxCodePoints) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Returns true for any control, invisible/format (`Cf`), Unicode Tag-block (`U+E0000..U+E007F`),
- * Variation Selector (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`), CGJ (`U+034F`), lone surrogate,
- * or non-ASCII whitespace (including NBSP `U+00A0`) code point.
+ * Variation Selector (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`), CGJ (`U+034F`), Default_Ignorable
+ * fillers (`U+115F..U+1160`, `U+17B4..U+17B5`, `U+180B..U+180D`, `U+180F`, `U+2800`), lone
+ * surrogate, or non-ASCII whitespace (including NBSP `U+00A0`) code point.
  * Plain ASCII space (`0x20`) is checked separately so leading/trailing ASCII spaces can be
  * trimmed while interior spaces are rejected.
  */
@@ -541,11 +563,16 @@ function isDisallowedSinkCodePoint(cp: number, ch: string): boolean {
     cp === 0x00ad ||
     cp === 0x034f ||
     cp === 0x061c ||
+    cp === 0x115f ||
+    cp === 0x1160 ||
     cp === 0x1680 ||
-    cp === 0x180e ||
+    cp === 0x17b4 ||
+    cp === 0x17b5 ||
+    (cp >= 0x180b && cp <= 0x180f) ||
     (cp >= 0x2000 && cp <= 0x200f) ||
     (cp >= 0x2028 && cp <= 0x202f) ||
     (cp >= 0x205f && cp <= 0x206f) ||
+    cp === 0x2800 ||
     cp === 0x3000 ||
     (cp >= 0xfe00 && cp <= 0xfe0f) ||
     cp === 0xfeff ||
@@ -612,21 +639,24 @@ function normalizeSinkForPatternMatch(raw: string): string {
 }
 
 /**
- * Strictly linear-time O(N*M) wildcard matcher for `*` and `?` with zero regex backtracking.
+ * Strictly linear-time O(N*M) wildcard matcher for `*` and `?` over Unicode code points
+ * with zero regex backtracking.
  */
 function matchGlobLinear(text: string, pattern: string): boolean {
+  const tChars = Array.from(text);
+  const pChars = Array.from(pattern);
   let ti = 0;
   let pi = 0;
-  const tLen = text.length;
-  const pLen = pattern.length;
+  const tLen = tChars.length;
+  const pLen = pChars.length;
   let starIdx = -1;
   let matchIdx = 0;
 
   while (ti < tLen) {
-    if (pi < pLen && (pattern[pi] === '?' || pattern[pi] === text[ti])) {
+    if (pi < pLen && (pChars[pi] === '?' || pChars[pi] === tChars[ti])) {
       ti++;
       pi++;
-    } else if (pi < pLen && pattern[pi] === '*') {
+    } else if (pi < pLen && pChars[pi] === '*') {
       starIdx = pi;
       matchIdx = ti;
       pi++;
@@ -639,7 +669,7 @@ function matchGlobLinear(text: string, pattern: string): boolean {
     }
   }
 
-  while (pi < pLen && pattern[pi] === '*') {
+  while (pi < pLen && pChars[pi] === '*') {
     pi++;
   }
   return pi === pLen;
@@ -665,7 +695,7 @@ function inspectSinkIdentifier(raw: unknown): SinkInspectionResult {
       sinkForOutput: '',
     };
   }
-  if (raw.length > MAX_SINK_IDENTIFIER_LENGTH) {
+  if (exceedsCodePointLimit(raw, MAX_SINK_IDENTIFIER_LENGTH)) {
     return {
       ok: false,
       code: 'LANE_ISOLATION_DENIED',
@@ -712,14 +742,6 @@ function inspectSinkIdentifier(raw: unknown): SinkInspectionResult {
       code: 'LANE_ISOLATION_DENIED',
       reason:
         'Target sink identifier contains NFKC-mutable or confusable Unicode characters (fail-closed)',
-      sinkForOutput: REDACTED_INVALID_SINK,
-    };
-  }
-  if (nfkc.length > MAX_SINK_IDENTIFIER_LENGTH) {
-    return {
-      ok: false,
-      code: 'LANE_ISOLATION_DENIED',
-      reason: 'Target sink identifier exceeds maximum allowed length (fail-closed)',
       sinkForOutput: REDACTED_INVALID_SINK,
     };
   }
@@ -1706,7 +1728,7 @@ function resolveEffectivePolicy(
     rawFallbackSink === undefined ? undefined : inspectSinkIdentifier(rawFallbackSink);
   const fallbackSink = fallbackCheck
     ? fallbackCheck.ok
-      ? fallbackCheck.sink
+      ? sanitizeSinkForOutput(fallbackCheck.sink)
       : fallbackCheck.sinkForOutput
     : '';
   const makePolicyError = (reason: string, sinkOverride?: string): PolicyResolutionResult => ({
@@ -1854,7 +1876,8 @@ function resolveEffectivePolicy(
       },
     };
   }
-  const sink = sinkCheck.sink;
+  const rawSink = sinkCheck.sink;
+  const sink = sanitizeSinkForOutput(rawSink);
 
   // 2. Determine immutable restrictedSinks from options + policyFiles + env.
   // (B2: stack.yaml can NEVER set or weaken restrictedSinks!)
@@ -1877,7 +1900,7 @@ function resolveEffectivePolicy(
     .find((s) => s.doc.requireContext !== undefined)?.doc.requireContext;
 
   if (effectiveRestrictedSinks !== undefined) {
-    if (!matchesSinkPattern(sink, effectiveRestrictedSinks)) {
+    if (!matchesSinkPattern(rawSink, effectiveRestrictedSinks)) {
       return {
         ok: true,
         sink,
@@ -4018,8 +4041,20 @@ function checkLaneIsolationCore(
       restrictedSink: true,
     };
   }
-  const safeInput: LaneCheckInput =
-    input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  if (
+    input !== undefined &&
+    input !== null &&
+    (typeof input !== 'object' || Array.isArray(input))
+  ) {
+    return {
+      allowed: false,
+      code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      reason: 'Lane check input must be an object or null/undefined',
+      sink: '',
+      restrictedSink: true,
+    };
+  }
+  const safeInput: LaneCheckInput = input ?? {};
   const resolvedPolicyRes = resolveEffectivePolicy(safeInput.sink, options);
   if (!resolvedPolicyRes.ok) {
     return resolvedPolicyRes.denial;

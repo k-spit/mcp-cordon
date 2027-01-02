@@ -1373,3 +1373,161 @@ def test_a6_sink_nfkc_invisible_obfuscation_parity_and_cli_fixtures(
         assert parsed["restrictedSink"] is True
         assert cli_sink not in cli_run.stdout
         assert "acme-secret-repo" not in cli_run.stdout
+
+
+def test_strike1_regressions_b1_b4_and_a2_parity(lane_env: dict[str, Any]) -> None:
+    personal_root: Path = lane_env["personal_root"]
+    personal_repo: Path = lane_env["personal_repo"]
+    work_root: Path = lane_env["work_root"]
+    work_repo: Path = lane_env["work_repo"]
+    fake_home: Path = lane_env["fake_home"]
+
+    codex_policy = LaneIsolationPolicyOptions(
+        restricted_sinks=["codex"],
+        denied_lanes=["work"],
+        denied_lane_roots=[str(work_root)],
+        allowed_lane_roots=[str(personal_root)],
+        home_dir=str(fake_home),
+        use_env=False,
+    )
+
+    # A2: Default_Ignorable non-Cf fillers rejected identically in Python and TS
+    for cp in (0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0x2800):
+        obf = f"co{chr(cp)}dex"
+        assert matches_sink_pattern(obf, ["codex"]) is True, hex(cp)
+        res = check_lane_isolation({"sink": obf, "cwd": str(personal_repo)}, codex_policy)
+        assert res.allowed is False, hex(cp)
+        assert res.code == "LANE_ISOLATION_DENIED"
+        assert res.sink == "<invalid-sink>"
+
+    # B4a: Non-BMP code-point length cap parity
+    non_bmp_129 = "\U00010400" * 129
+    non_bmp_256 = "\U00010400" * 256
+    non_bmp_257 = "\U00010400" * 257
+    r129 = check_lane_isolation({"sink": non_bmp_129, "cwd": str(personal_repo)}, codex_policy)
+    assert r129.allowed is True and r129.restricted_sink is False and r129.sink == non_bmp_129
+    r256 = check_lane_isolation({"sink": non_bmp_256, "cwd": str(personal_repo)}, codex_policy)
+    assert r256.allowed is True and r256.restricted_sink is False and r256.sink == non_bmp_256
+    r257 = check_lane_isolation({"sink": non_bmp_257, "cwd": str(personal_repo)}, codex_policy)
+    assert r257.allowed is False and r257.code == "LANE_ISOLATION_DENIED" and r257.sink == "<invalid-sink>"
+
+    # B4b: Non-BMP `?` wildcard parity
+    assert matches_sink_pattern("a\U00010400b", ["a?b"]) is True
+    assert matches_sink_pattern("a\U00010400b", ["a??b"]) is False
+
+    # B4c: Invalid input (123, [], "str") and None options fail closed identically
+    non_restricted_fallback = LaneIsolationPolicyOptions(
+        sink="local-safe",
+        restricted_sinks=["codex"],
+        use_env=False,
+    )
+    for bad_inp in (123, [], "str"):
+        res_bad_inp = check_lane_isolation(bad_inp, non_restricted_fallback)  # type: ignore[arg-type]
+        assert res_bad_inp.allowed is False
+        assert res_bad_inp.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+        assert res_bad_inp.sink == ""
+        assert res_bad_inp.restricted_sink is True
+
+    res_none_opts = check_lane_isolation({"sink": "codex", "cwd": str(personal_repo)}, None)
+    assert res_none_opts.allowed is False
+    assert res_none_opts.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+    assert res_none_opts.sink == ""
+    assert res_none_opts.restricted_sink is True
+
+    # B2: Valid-ASCII secret sinks NEVER echoed raw in LaneCheckResult.sink, fallback_sink, JSON stdout, or text stderr/stdout
+    syn_glpat = "".join(["glpat", "-", "TESTONLY9aBcDeFgHiJkLmNo"])
+    syn_stripe = "".join(["sk_live", "_", "TESTONLY9aBcDeFgHiJkLmNoPqRs"])
+    for secret_sink in (syn_glpat, syn_stripe):
+        deny_res = check_lane_isolation(
+            {"sink": secret_sink, "cwd": str(work_repo)},
+            LaneIsolationPolicyOptions(
+                denied_lane_roots=[str(work_root)],
+                allowed_lane_roots=[str(personal_root)],
+                use_env=False,
+            ),
+        )
+        assert deny_res.allowed is False
+        assert deny_res.sink == "<invalid-sink>"
+        assert secret_sink not in json.dumps(deny_res.to_dict())
+
+        pol_err = check_lane_isolation(
+            {"sink": secret_sink, "cwd": str(personal_repo)},
+            LaneIsolationPolicyOptions(
+                restricted_sinks=["codex\u200b"],
+                allowed_lane_roots=[str(personal_root)],
+                use_env=False,
+            ),
+        )
+        assert pol_err.allowed is False
+        assert pol_err.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+        assert pol_err.sink == "<invalid-sink>"
+        assert secret_sink not in json.dumps(pol_err.to_dict())
+
+        allow_res = check_lane_isolation({"sink": secret_sink, "cwd": str(personal_repo)}, codex_policy)
+        assert allow_res.allowed is True
+        assert allow_res.sink == "<invalid-sink>"
+        assert secret_sink not in json.dumps(allow_res.to_dict())
+
+        for extra_args in (["--json"], []):
+            cli_deny = subprocess.run(
+                [
+                    *CLI_CMD,
+                    "check-lane",
+                    "--sink",
+                    secret_sink,
+                    "--allow-root",
+                    str(personal_root),
+                    "--deny-root",
+                    str(work_root),
+                    "--cwd",
+                    str(work_repo),
+                    "--no-env",
+                    *extra_args,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cli_deny.returncode == MCP_CORDON_LANE_DENIED_EXIT_CODE
+            assert secret_sink not in cli_deny.stdout
+            assert secret_sink not in cli_deny.stderr
+
+    # B3: CLI usage errors NEVER echo raw secret tokens, work-lane paths, or invisible chars
+    syn_work_path = "~/dev/work/acme-secret-repo"
+    usage_probes = [
+        (["check-lane", f"--unknown={syn_glpat}\u200b", "--no-env", "--json"], [syn_glpat, "\u200b"]),
+        (["check-lane", f"{syn_stripe}\u200b", "--no-env", "--json"], [syn_stripe, "\u200b"]),
+        (["check-lane", f"{syn_work_path}\u200b", "--no-env", "--json"], ["dev/work", "acme-secret-repo", "\u200b"]),
+        ([f"{syn_glpat}\u200b"], [syn_glpat, "\u200b"]),
+        ([syn_glpat], [syn_glpat]),
+    ]
+    for args, forbidden in usage_probes:
+        run = subprocess.run([*CLI_CMD, *args], capture_output=True, text=True, check=False)
+        assert run.returncode == 2
+        combined = f"{run.stdout}\n{run.stderr}"
+        for bad in forbidden:
+            assert bad not in combined
+
+    # B1: CLI check-lane O(N) linear scaling on 10k / 40k / 100k interior-space sinks
+    def run_cli_spaces(n: int) -> float:
+        sink_arg = "a" + (" " * n) + "b"
+        t0 = time.perf_counter()
+        run = subprocess.run(
+            [*CLI_CMD, "check-lane", "--sink", sink_arg, "--no-env", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert run.returncode == MCP_CORDON_LANE_DENIED_EXIT_CODE
+        parsed = json.loads(run.stdout)
+        assert parsed["code"] == "LANE_ISOLATION_DENIED"
+        assert parsed["sink"] == "<invalid-sink>"
+        return elapsed_ms
+
+    run_cli_spaces(1_000)
+    ms_10k = run_cli_spaces(10_000)
+    ms_40k = run_cli_spaces(40_000)
+    ms_100k = run_cli_spaces(100_000)
+    assert (ms_40k / max(ms_10k, 1.0)) < 8.0
+    assert ms_100k < 2000.0

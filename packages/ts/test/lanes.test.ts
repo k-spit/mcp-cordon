@@ -3182,5 +3182,189 @@ rl.on('line', (line) => {
         expect(cliRun.stdout).not.toContain('acme-secret-repo');
       }
     });
+
+    it('Strike-1 regressions (B1-B4, A2): CLI O(N) sink scan, zero-echo secret sinks & CLI usage errors, non-BMP length/glob parity, fail-closed input/options, and Default_Ignorable fillers', () => {
+      const codexPolicy: LaneIsolationPolicyOptions = {
+        restrictedSinks: ['codex'],
+        deniedLanes: ['work'],
+        deniedLaneRoots: [workRoot],
+        allowedLaneRoots: [personalRoot],
+        homeDir: fakeHome,
+        useEnv: false,
+      };
+
+      // A2: Default_Ignorable non-Cf fillers rejected identically in TS and Python
+      const defaultIgnorableFillers = [
+        0x115f, 0x1160, 0x17b4, 0x17b5, 0x180b, 0x180c, 0x180d, 0x180f, 0x2800,
+      ];
+      for (const cp of defaultIgnorableFillers) {
+        const obf = `co${String.fromCodePoint(cp)}dex`;
+        expect(matchesSinkPattern(obf, ['codex']), `A2 match U+${cp.toString(16)}`).toBe(true);
+        const res = checkLaneIsolation({ sink: obf, cwd: personalRepo }, codexPolicy);
+        expect(res.allowed, `A2 deny U+${cp.toString(16)}`).toBe(false);
+        expect(res.code).toBe('LANE_ISOLATION_DENIED');
+        expect(res.sink).toBe('<invalid-sink>');
+      }
+
+      // B4a: Non-BMP code-point length cap parity (\u{10400} is 1 code point / 2 UTF-16 code units)
+      const nonBmp129 = '\u{10400}'.repeat(129);
+      const nonBmp256 = '\u{10400}'.repeat(256);
+      const nonBmp257 = '\u{10400}'.repeat(257);
+      expect(checkLaneIsolation({ sink: nonBmp129, cwd: personalRepo }, codexPolicy)).toMatchObject(
+        { allowed: true, restrictedSink: false, sink: nonBmp129 }
+      );
+      expect(checkLaneIsolation({ sink: nonBmp256, cwd: personalRepo }, codexPolicy)).toMatchObject(
+        { allowed: true, restrictedSink: false, sink: nonBmp256 }
+      );
+      expect(checkLaneIsolation({ sink: nonBmp257, cwd: personalRepo }, codexPolicy)).toMatchObject(
+        { allowed: false, code: 'LANE_ISOLATION_DENIED', sink: '<invalid-sink>' }
+      );
+
+      // B4b: Non-BMP `?` wildcard parity (1 code point, NOT 2 UTF-16 code units)
+      expect(matchesSinkPattern('a\u{10400}b', ['a?b'])).toBe(true);
+      expect(matchesSinkPattern('a\u{10400}b', ['a??b'])).toBe(false);
+
+      // B4c: Non-object input (123, []) fails closed (never fails open) and null options fails closed
+      const nonRestrictedFallbackPolicy: LaneIsolationPolicyOptions = {
+        sink: 'local-safe',
+        restrictedSinks: ['codex'],
+        useEnv: false,
+      };
+      for (const badInput of [123, [], 'str'] as unknown[]) {
+        expect(
+          checkLaneIsolation(badInput as { sink?: string }, nonRestrictedFallbackPolicy)
+        ).toMatchObject({
+          allowed: false,
+          code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+          sink: '',
+          restrictedSink: true,
+        });
+      }
+      expect(
+        checkLaneIsolation(
+          { sink: 'codex', cwd: personalRepo },
+          null as unknown as LaneIsolationPolicyOptions
+        )
+      ).toMatchObject({
+        allowed: false,
+        code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+        sink: '',
+        restrictedSink: true,
+      });
+
+      // B2: Valid-ASCII secret sinks NEVER echoed raw in LaneCheckResult.sink, fallbackSink, JSON stdout, or text stderr/stdout
+      const synGlpat = ['glpat', '-', 'TESTONLY9aBcDeFgHiJkLmNo'].join('');
+      const synStripe = ['sk_live', '_', 'TESTONLY9aBcDeFgHiJkLmNoPqRs'].join('');
+      for (const secretSink of [synGlpat, synStripe]) {
+        // 1. Denied lane (all sinks restricted by default when restrictedSinks omitted)
+        const denyRes = checkLaneIsolation(
+          { sink: secretSink, cwd: workRepo },
+          { deniedLaneRoots: [workRoot], allowedLaneRoots: [personalRoot], useEnv: false }
+        );
+        expect(denyRes.allowed).toBe(false);
+        expect(denyRes.sink).toBe('<invalid-sink>');
+        expect(JSON.stringify(denyRes)).not.toContain(secretSink);
+
+        // 2. Policy error fallbackSink
+        const polErrRes = checkLaneIsolation(
+          { sink: secretSink, cwd: personalRepo },
+          { restrictedSinks: ['codex\u200b'], allowedLaneRoots: [personalRoot], useEnv: false }
+        );
+        expect(polErrRes.allowed).toBe(false);
+        expect(polErrRes.code).toBe('LANE_POLICY_INVALID_FAIL_CLOSED');
+        expect(polErrRes.sink).toBe('<invalid-sink>');
+        expect(JSON.stringify(polErrRes)).not.toContain(secretSink);
+
+        // 3. Non-restricted allow path
+        const allowRes = checkLaneIsolation({ sink: secretSink, cwd: personalRepo }, codexPolicy);
+        expect(allowRes.allowed).toBe(true);
+        expect(allowRes.sink).toBe('<invalid-sink>');
+        expect(JSON.stringify(allowRes)).not.toContain(secretSink);
+
+        // 4. CLI --json and text output
+        for (const extraArgs of [['--json'], []]) {
+          const cliDeny = spawnSync(
+            process.execPath,
+            [
+              cliDistPath,
+              'check-lane',
+              '--sink',
+              secretSink,
+              '--allow-root',
+              personalRoot,
+              '--deny-root',
+              workRoot,
+              '--cwd',
+              workRepo,
+              '--no-env',
+              ...extraArgs,
+            ],
+            { encoding: 'utf8' }
+          );
+          expect(cliDeny.status).toBe(MCP_CORDON_LANE_DENIED_EXIT_CODE);
+          expect(cliDeny.stdout).not.toContain(secretSink);
+          expect(cliDeny.stderr).not.toContain(secretSink);
+        }
+      }
+
+      // B3: CLI usage errors NEVER echo raw secret tokens, work-lane paths, or invisible chars
+      const synWorkPath = '~/dev/work/acme-secret-repo';
+      const usageProbes: Array<{ args: string[]; forbidden: string[] }> = [
+        {
+          args: ['check-lane', `--unknown=${synGlpat}\u200b`, '--no-env', '--json'],
+          forbidden: [synGlpat, '\u200b'],
+        },
+        {
+          args: ['check-lane', `${synStripe}\u200b`, '--no-env', '--json'],
+          forbidden: [synStripe, '\u200b'],
+        },
+        {
+          args: ['check-lane', `${synWorkPath}\u200b`, '--no-env', '--json'],
+          forbidden: ['dev/work', 'acme-secret-repo', '\u200b'],
+        },
+        {
+          args: [`${synGlpat}\u200b`],
+          forbidden: [synGlpat, '\u200b'],
+        },
+        {
+          args: [synGlpat],
+          forbidden: [synGlpat],
+        },
+      ];
+      for (const probe of usageProbes) {
+        const run = spawnSync(process.execPath, [cliDistPath, ...probe.args], {
+          encoding: 'utf8',
+        });
+        expect(run.status).toBe(2);
+        const combined = `${run.stdout}\n${run.stderr}`;
+        for (const bad of probe.forbidden) {
+          expect(combined).not.toContain(bad);
+        }
+      }
+
+      // B1: CLI check-lane O(N) linear scaling on 10k / 40k / 100k interior-space sinks (zero ReDoS)
+      const runCliSpaces = (n: number): number => {
+        const sinkArg = `a${' '.repeat(n)}b`;
+        const t0 = performance.now();
+        const run = spawnSync(
+          process.execPath,
+          [cliDistPath, 'check-lane', '--sink', sinkArg, '--no-env', '--json'],
+          { encoding: 'utf8' }
+        );
+        const elapsed = performance.now() - t0;
+        expect(run.status).toBe(MCP_CORDON_LANE_DENIED_EXIT_CODE);
+        const parsed = JSON.parse(run.stdout) as Record<string, unknown>;
+        expect(parsed.code).toBe('LANE_ISOLATION_DENIED');
+        expect(parsed.sink).toBe('<invalid-sink>');
+        return elapsed;
+      };
+      // Warmup
+      runCliSpaces(1_000);
+      const ms10k = runCliSpaces(10_000);
+      const ms40k = runCliSpaces(40_000);
+      const ms100k = runCliSpaces(100_000);
+      expect(ms40k / Math.max(ms10k, 1)).toBeLessThan(8);
+      expect(ms100k).toBeLessThan(200);
+    });
   });
 });
