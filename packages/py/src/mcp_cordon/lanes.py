@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 import types
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -38,6 +39,8 @@ _UNSET: Any = object()
 _DEFAULT_MAX_DEPTH = 64
 _MAX_URI_DECODE_PASSES = 5
 _MAX_SANITIZED_PATH_LENGTH = 256
+_MAX_SINK_IDENTIFIER_LENGTH = 256
+_REDACTED_INVALID_SINK = "<invalid-sink>"
 _MAX_URL_INSPECT_DEPTH = 3
 _MAX_DELIMITED_PATH_SPANS = 2048
 _MAX_GIT_METADATA_BYTES = 65_536
@@ -1232,12 +1235,163 @@ def _parse_env_list(value: str | None, split_colons: bool = False) -> list[str]:
     return out
 
 
-def _matches_sink_pattern(sink: str, patterns: Sequence[str]) -> bool:
-    normalized_sink = sink.strip().lower()
+def _trim_ascii_spaces(value: str) -> str:
+    start = 0
+    end = len(value)
+    while start < end and value[start] == " ":
+        start += 1
+    while end > start and value[end - 1] == " ":
+        end -= 1
+    return value if (start == 0 and end == len(value)) else value[start:end]
+
+
+def _is_disallowed_sink_code_point(cp: int, ch: str) -> bool:
+    if 0x21 <= cp <= 0x7E:
+        return False
+    if cp == 0x20:
+        return False
+    if cp <= 0x1F or cp == 0x7F or 0x80 <= cp <= 0x9F:
+        return True
+    if 0xD800 <= cp <= 0xDFFF:
+        return True
+    if (
+        cp in (0x00A0, 0x00AD, 0x034F, 0x061C, 0x1680, 0x180E, 0x3000, 0xFEFF)
+        or 0x2000 <= cp <= 0x200F
+        or 0x2028 <= cp <= 0x202F
+        or 0x205F <= cp <= 0x206F
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xFFF9 <= cp <= 0xFFFB
+        or 0xE0000 <= cp <= 0xE007F
+        or 0xE0100 <= cp <= 0xE01EF
+    ):
+        return True
+    return unicodedata.category(ch) in ("Cf", "Zs", "Zl", "Zp")
+
+
+def _strip_disallowed_and_spaces_linear(text: str) -> str:
+    changed = False
+    for ch in text:
+        cp = ord(ch)
+        if cp == 0x20 or _is_disallowed_sink_code_point(cp, ch):
+            changed = True
+            break
+    if not changed:
+        return text
+    return "".join(
+        ch
+        for ch in text
+        if ord(ch) != 0x20 and not _is_disallowed_sink_code_point(ord(ch), ch)
+    )
+
+
+def _normalize_sink_for_pattern_match(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    stripped = _strip_disallowed_and_spaces_linear(raw)
+    if not stripped:
+        return ""
+    nfkc = unicodedata.normalize("NFKC", stripped)
+    clean = _strip_disallowed_and_spaces_linear(nfkc)
+    return clean.lower()
+
+
+@dataclass(frozen=True)
+class _SinkInspectionResult:
+    ok: bool
+    sink: str = ""
+    normalized: str = ""
+    code: LaneDenyCode = "LANE_ISOLATION_DENIED"
+    reason: str = ""
+    sink_for_output: str = ""
+
+
+def _inspect_sink_identifier(raw: Any) -> _SinkInspectionResult:
+    if not isinstance(raw, str):
+        return _SinkInspectionResult(
+            ok=False,
+            code="LANE_POLICY_INVALID_FAIL_CLOSED",
+            reason="Target sink identifier must be a non-empty string",
+            sink_for_output="",
+        )
+    if len(raw) > _MAX_SINK_IDENTIFIER_LENGTH:
+        return _SinkInspectionResult(
+            ok=False,
+            code="LANE_ISOLATION_DENIED",
+            reason="Target sink identifier exceeds maximum allowed length (fail-closed)",
+            sink_for_output=_REDACTED_INVALID_SINK,
+        )
+    trimmed = _trim_ascii_spaces(raw)
+    if not trimmed:
+        return _SinkInspectionResult(
+            ok=False,
+            code="LANE_POLICY_INVALID_FAIL_CLOSED",
+            reason="Target sink identifier is missing or empty",
+            sink_for_output="",
+        )
+    for ch in trimmed:
+        cp = ord(ch)
+        if cp == 0x20:
+            return _SinkInspectionResult(
+                ok=False,
+                code="LANE_ISOLATION_DENIED",
+                reason="Target sink identifier contains disallowed interior whitespace (fail-closed)",
+                sink_for_output=_REDACTED_INVALID_SINK,
+            )
+        if _is_disallowed_sink_code_point(cp, ch):
+            return _SinkInspectionResult(
+                ok=False,
+                code="LANE_ISOLATION_DENIED",
+                reason="Target sink identifier contains disallowed control, invisible, or whitespace characters (fail-closed)",
+                sink_for_output=_REDACTED_INVALID_SINK,
+            )
+    nfkc = unicodedata.normalize("NFKC", trimmed)
+    if nfkc != trimmed:
+        return _SinkInspectionResult(
+            ok=False,
+            code="LANE_ISOLATION_DENIED",
+            reason="Target sink identifier contains NFKC-mutable or confusable Unicode characters (fail-closed)",
+            sink_for_output=_REDACTED_INVALID_SINK,
+        )
+    if len(nfkc) > _MAX_SINK_IDENTIFIER_LENGTH:
+        return _SinkInspectionResult(
+            ok=False,
+            code="LANE_ISOLATION_DENIED",
+            reason="Target sink identifier exceeds maximum allowed length (fail-closed)",
+            sink_for_output=_REDACTED_INVALID_SINK,
+        )
+    return _SinkInspectionResult(
+        ok=True,
+        sink=trimmed,
+        normalized=trimmed.lower(),
+    )
+
+
+def _parse_env_sink_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    out: list[str] = []
+    for raw_item in _ENV_SPLIT_RE.split(value):
+        if not _trim_ascii_spaces(raw_item):
+            continue
+        check = _inspect_sink_identifier(raw_item)
+        if not check.ok:
+            raise ValueError(
+                f'Invalid sink pattern in "MCP_CORDON_RESTRICTED_SINKS[{len(out)}]": {check.reason}'
+            )
+        out.append(check.sink)
+    return out
+
+
+def matches_sink_pattern(sink: str, patterns: Sequence[str]) -> bool:
+    if not isinstance(sink, str) or isinstance(patterns, (str, bytes)) or not isinstance(patterns, Sequence):
+        return False
+    normalized_sink = _normalize_sink_for_pattern_match(sink)
     if not normalized_sink:
         return False
     for raw_pattern in patterns:
-        pattern = raw_pattern.strip().lower()
+        if not isinstance(raw_pattern, str):
+            continue
+        pattern = _normalize_sink_for_pattern_match(raw_pattern)
         if not pattern:
             continue
         if pattern == normalized_sink:
@@ -1246,6 +1400,9 @@ def _matches_sink_pattern(sink: str, patterns: Sequence[str]) -> bool:
             if tool_glob_to_regex(pattern).search(normalized_sink) is not None:
                 return True
     return False
+
+
+_matches_sink_pattern = matches_sink_pattern
 
 
 def _is_inside_root(
@@ -1676,6 +1833,20 @@ def load_lane_policy_file(file_path: str) -> dict[str, Any]:
 load_lane_policy = load_lane_policy_file
 
 
+def _validate_sink_pattern_array(value: Any, field_name: str) -> list[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError(f'Expected "{field_name}" to be an array of strings')
+    out: list[str] = []
+    for idx, item in enumerate(value):
+        check = _inspect_sink_identifier(item)
+        if not check.ok:
+            raise ValueError(
+                f'Invalid sink pattern in "{field_name}[{idx}]": {check.reason}'
+            )
+        out.append(check.sink)
+    return out
+
+
 def _validate_string_array(
     value: Any, field_name: str, allow_null_bytes: bool = False
 ) -> list[str]:
@@ -1831,13 +2002,14 @@ def _parse_lane_config_document(
 
     sink: str | None = None
     if mode == "policy" and "sink" in doc:
-        if not isinstance(doc["sink"], str) or not doc["sink"].strip():
-            raise ValueError('Expected "sink" to be a non-empty string')
-        sink = doc["sink"].strip()
+        sink_check = _inspect_sink_identifier(doc["sink"])
+        if not sink_check.ok:
+            raise ValueError(f'Invalid "sink" in policy config: {sink_check.reason}')
+        sink = sink_check.sink
 
     restricted_sinks: tuple[str, ...] | None = None
     if mode == "policy" and "restrictedSinks" in doc:
-        validated_sinks = _validate_string_array(
+        validated_sinks = _validate_sink_pattern_array(
             doc["restrictedSinks"], "restrictedSinks"
         )
         if not validated_sinks:
@@ -2969,15 +3141,20 @@ def _inspect_git_ancestry(
 
 
 def _resolve_effective_policy(
-    requested_sink: str | None,
+    requested_sink: Any,
     options: LaneIsolationPolicyOptions,
 ) -> tuple[bool, _ResolvedLanePolicy | None, str, bool, LaneCheckResult | None]:
-    raw_fallback = (
-        requested_sink
-        if isinstance(requested_sink, str)
-        else (options.sink if isinstance(options.sink, str) else "")
+    raw_fallback: Any = (
+        requested_sink if requested_sink is not None else options.sink
     )
-    fallback_sink = raw_fallback.strip()
+    fallback_check = (
+        None if raw_fallback is None else _inspect_sink_identifier(raw_fallback)
+    )
+    fallback_sink = (
+        (fallback_check.sink if fallback_check.ok else fallback_check.sink_for_output)
+        if fallback_check is not None
+        else ""
+    )
 
     def make_policy_error(
         reason: str, sink_override: str | None = None
@@ -3030,7 +3207,7 @@ def _resolve_effective_policy(
     opt_restricted_sinks: list[str] | None = None
     try:
         if options.restricted_sinks is not None:
-            opt_restricted_sinks = _validate_string_array(
+            opt_restricted_sinks = _validate_sink_pattern_array(
                 options.restricted_sinks, "restrictedSinks"
             )
             if not opt_restricted_sinks:
@@ -3064,9 +3241,12 @@ def _resolve_effective_policy(
     except Exception as err:
         return make_policy_error(str(err))
 
-    env_restricted_sinks = _parse_env_list(
-        env.get("MCP_CORDON_RESTRICTED_SINKS"), False
-    )
+    try:
+        env_restricted_sinks = _parse_env_sink_list(
+            env.get("MCP_CORDON_RESTRICTED_SINKS")
+        )
+    except Exception as err:
+        return make_policy_error(str(err))
     env_denied_roots = _parse_env_list(env.get("MCP_CORDON_DENY_ROOTS"), True)
     env_denied_lanes = [
         l.lower() for l in _parse_env_list(env.get("MCP_CORDON_DENY_LANES"), True)
@@ -3103,16 +3283,29 @@ def _resolve_effective_policy(
     policy_file_sink = next(
         (doc.sink for doc, _ in reversed(policy_sources) if doc.sink), None
     )
-    raw_sink_choice = (
+    raw_sink_choice: Any = (
         requested_sink
         if requested_sink is not None
-        else (options.sink if options.sink is not None else (policy_file_sink or ""))
+        else (options.sink if options.sink is not None else policy_file_sink)
     )
-    if not isinstance(raw_sink_choice, str):
-        return make_policy_error("Target sink identifier must be a string", "")
-    sink = raw_sink_choice.strip()
-    if not sink:
+    if raw_sink_choice is None:
         return make_policy_error("Target sink identifier is missing or empty", "")
+    sink_check = _inspect_sink_identifier(raw_sink_choice)
+    if not sink_check.ok:
+        return (
+            False,
+            None,
+            sink_check.sink_for_output,
+            True,
+            LaneCheckResult(
+                allowed=False,
+                code=sink_check.code,
+                reason=sink_check.reason,
+                sink=sink_check.sink_for_output,
+                restricted_sink=True,
+            ),
+        )
+    sink = sink_check.sink
 
     policy_restricted_sinks = [
         s
@@ -4250,6 +4443,8 @@ def _check_lane_isolation_core(
             restricted_sink=False,
         )
 
+    safe_sink_for_reason = _sanitize_path_for_output(sink)
+
     anchored_cwd: str | None = None
     if inp.cwd is not None:
         cwd_canon = _canonicalize_lane_path_variants(
@@ -4319,7 +4514,7 @@ def _check_lane_isolation_core(
             return LaneCheckResult(
                 allowed=False,
                 code="LANE_ISOLATION_DENIED",
-                reason=f'Lane "{safe_lane_label}" is denied for restricted sink "{sink}"',
+                reason=f'Lane "{safe_lane_label}" is denied for restricted sink "{safe_sink_for_reason}"',
                 sink=sink,
                 restricted_sink=True,
             )
@@ -4330,7 +4525,7 @@ def _check_lane_isolation_core(
             return LaneCheckResult(
                 allowed=False,
                 code="LANE_UNRESOLVED_FAIL_CLOSED",
-                reason=f'Lane "{safe_lane_label}" is not in allowedLanes for restricted sink "{sink}"',
+                reason=f'Lane "{safe_lane_label}" is not in allowedLanes for restricted sink "{safe_sink_for_reason}"',
                 sink=sink,
                 restricted_sink=True,
             )
@@ -4603,7 +4798,7 @@ def _check_lane_isolation_core(
             return LaneCheckResult(
                 allowed=False,
                 code="LANE_ISOLATION_DENIED",
-                reason=f'Payload field "{safe_fp}" references denied lane "{safe_lane}" for restricted sink "{sink}"',
+                reason=f'Payload field "{safe_fp}" references denied lane "{safe_lane}" for restricted sink "{safe_sink_for_reason}"',
                 sink=sink,
                 restricted_sink=True,
             )
@@ -4614,7 +4809,7 @@ def _check_lane_isolation_core(
             return LaneCheckResult(
                 allowed=False,
                 code="LANE_UNRESOLVED_FAIL_CLOSED",
-                reason=f'Payload field "{safe_fp}" references unapproved lane "{safe_lane}" for restricted sink "{sink}"',
+                reason=f'Payload field "{safe_fp}" references unapproved lane "{safe_lane}" for restricted sink "{safe_sink_for_reason}"',
                 sink=sink,
                 restricted_sink=True,
             )
@@ -4714,7 +4909,7 @@ def _check_lane_isolation_core(
                     return LaneCheckResult(
                         allowed=False,
                         code="LANE_ISOLATION_DENIED",
-                        reason=f'Path resolves inside denied lane root{lane_hint} for restricted sink "{sink}"',
+                        reason=f'Path resolves inside denied lane root{lane_hint} for restricted sink "{safe_sink_for_reason}"',
                         sink=sink,
                         restricted_sink=True,
                         matched_path=_sanitize_path_for_output(resolved_path),
@@ -4752,7 +4947,7 @@ def _check_lane_isolation_core(
                         return LaneCheckResult(
                             allowed=False,
                             code="LANE_ISOLATION_DENIED",
-                            reason=f'Git worktree or repository ancestry resolves inside denied lane root{lane_hint} for restricted sink "{sink}"',
+                            reason=f'Git worktree or repository ancestry resolves inside denied lane root{lane_hint} for restricted sink "{safe_sink_for_reason}"',
                             sink=sink,
                             restricted_sink=True,
                             matched_path=_sanitize_path_for_output(resolved_path),
@@ -4763,7 +4958,7 @@ def _check_lane_isolation_core(
                         return LaneCheckResult(
                             allowed=False,
                             code="LANE_ISOLATION_DENIED",
-                            reason=f'Git repository remote matches denied remote policy for restricted sink "{sink}"',
+                            reason=f'Git repository remote matches denied remote policy for restricted sink "{safe_sink_for_reason}"',
                             sink=sink,
                             restricted_sink=True,
                             matched_path=_sanitize_path_for_output(resolved_path),
@@ -4814,7 +5009,7 @@ def _check_lane_isolation_core(
                 return LaneCheckResult(
                     allowed=False,
                     code="LANE_UNRESOLVED_FAIL_CLOSED",
-                    reason=f'Git repository remote is not in allowedRemotes for restricted sink "{sink}"',
+                    reason=f'Git repository remote is not in allowedRemotes for restricted sink "{safe_sink_for_reason}"',
                     sink=sink,
                     restricted_sink=True,
                     matched_path=_sanitize_path_for_output(resolved_path),
@@ -4845,7 +5040,7 @@ def _check_lane_isolation_core(
                 return LaneCheckResult(
                     allowed=False,
                     code="LANE_UNRESOLVED_FAIL_CLOSED",
-                    reason=f'Path cannot be resolved into any explicitly allowed lane for restricted sink "{sink}"',
+                    reason=f'Path cannot be resolved into any explicitly allowed lane for restricted sink "{safe_sink_for_reason}"',
                     sink=sink,
                     restricted_sink=True,
                     matched_path=_sanitize_path_for_output(resolved_path),
@@ -4865,7 +5060,7 @@ def _check_lane_isolation_core(
             return LaneCheckResult(
                 allowed=False,
                 code="LANE_UNRESOLVED_FAIL_CLOSED",
-                reason=f'No verifiable path or repository lane context provided for restricted sink "{sink}"',
+                reason=f'No verifiable path or repository lane context provided for restricted sink "{safe_sink_for_reason}"',
                 sink=sink,
                 restricted_sink=True,
             )
@@ -4874,7 +5069,7 @@ def _check_lane_isolation_core(
         return LaneCheckResult(
             allowed=False,
             code="LANE_POLICY_INVALID_FAIL_CLOSED",
-            reason=f'No allowed lane roots are configured for restricted sink "{sink}"',
+            reason=f'No allowed lane roots are configured for restricted sink "{safe_sink_for_reason}"',
             sink=sink,
             restricted_sink=True,
         )
@@ -4910,8 +5105,11 @@ def resolve_request_sink(
     if opts.resolve_sink is not None:
         try:
             dynamic_sink = opts.resolve_sink(context)
-            if isinstance(dynamic_sink, str) and dynamic_sink.strip():
-                return dynamic_sink.strip()
+            if dynamic_sink is not None:
+                if not isinstance(dynamic_sink, str):
+                    return ""
+                trimmed = _trim_ascii_spaces(dynamic_sink)
+                return trimmed if trimmed else ""
         except Exception:
             return ""
 

@@ -232,6 +232,9 @@ interface ExtractedCandidate {
 const DEFAULT_MAX_DEPTH = 64;
 const MAX_URI_DECODE_PASSES = 5;
 const MAX_SANITIZED_PATH_LENGTH = 256;
+const MAX_SINK_IDENTIFIER_LENGTH = 256;
+const REDACTED_INVALID_SINK = '<invalid-sink>';
+const UNICODE_CF_OR_SPACE_RE = /^[\p{Cf}\p{Zs}\p{Zl}\p{Zp}]$/u;
 
 const PATH_LIKE_KEYS = new Set([
   'path',
@@ -501,19 +504,271 @@ function parseEnvList(value: string | undefined, splitColons = false): string[] 
   return out;
 }
 
-function matchesSinkPattern(sink: string, patterns: readonly string[]): boolean {
-  const normalizedSink = sink.trim().toLowerCase();
+function trimAsciiSpaces(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 0x20) {
+    start++;
+  }
+  while (end > start && value.charCodeAt(end - 1) === 0x20) {
+    end--;
+  }
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
+/**
+ * Returns true for any control, invisible/format (`Cf`), Unicode Tag-block (`U+E0000..U+E007F`),
+ * Variation Selector (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`), CGJ (`U+034F`), lone surrogate,
+ * or non-ASCII whitespace (including NBSP `U+00A0`) code point.
+ * Plain ASCII space (`0x20`) is checked separately so leading/trailing ASCII spaces can be
+ * trimmed while interior spaces are rejected.
+ */
+function isDisallowedSinkCodePoint(cp: number, ch: string): boolean {
+  if (cp >= 0x21 && cp <= 0x7e) {
+    return false;
+  }
+  if (cp === 0x20) {
+    return false;
+  }
+  if (cp <= 0x1f || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
+    return true;
+  }
+  if (cp >= 0xd800 && cp <= 0xdfff) {
+    return true;
+  }
+  if (
+    cp === 0x00a0 ||
+    cp === 0x00ad ||
+    cp === 0x034f ||
+    cp === 0x061c ||
+    cp === 0x1680 ||
+    cp === 0x180e ||
+    (cp >= 0x2000 && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202f) ||
+    (cp >= 0x205f && cp <= 0x206f) ||
+    cp === 0x3000 ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0xfeff ||
+    (cp >= 0xfff9 && cp <= 0xfffb) ||
+    (cp >= 0xe0000 && cp <= 0xe007f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  ) {
+    return true;
+  }
+  return UNICODE_CF_OR_SPACE_RE.test(ch);
+}
+
+function stripDisallowedAndSpacesLinear(input: string): string {
+  let changed = false;
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = step === 1 ? input[i]! : input.slice(i, i + step);
+    if (cp === 0x20 || isDisallowedSinkCodePoint(cp, ch)) {
+      changed = true;
+      break;
+    }
+    i += step;
+  }
+  if (!changed) {
+    return input;
+  }
+  const parts: string[] = [];
+  let segStart = 0;
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = step === 1 ? input[i]! : input.slice(i, i + step);
+    if (cp === 0x20 || isDisallowedSinkCodePoint(cp, ch)) {
+      if (i > segStart) {
+        parts.push(input.slice(segStart, i));
+      }
+      segStart = i + step;
+    }
+    i += step;
+  }
+  if (segStart < input.length) {
+    parts.push(input.slice(segStart));
+  }
+  return parts.join('');
+}
+
+/**
+ * Strictly O(N) normalization for sink pattern matching: strips disallowed invisible/format/tag/
+ * control/variation-selector/whitespace characters, applies NFKC, strips any newly introduced
+ * whitespace/disallowed characters, and folds to lowercase.
+ */
+function normalizeSinkForPatternMatch(raw: string): string {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return '';
+  }
+  const stripped = stripDisallowedAndSpacesLinear(raw);
+  if (stripped.length === 0) {
+    return '';
+  }
+  const nfkc = stripped.normalize('NFKC');
+  const clean = stripDisallowedAndSpacesLinear(nfkc);
+  return clean.toLowerCase();
+}
+
+/**
+ * Strictly linear-time O(N*M) wildcard matcher for `*` and `?` with zero regex backtracking.
+ */
+function matchGlobLinear(text: string, pattern: string): boolean {
+  let ti = 0;
+  let pi = 0;
+  const tLen = text.length;
+  const pLen = pattern.length;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (ti < tLen) {
+    if (pi < pLen && (pattern[pi] === '?' || pattern[pi] === text[ti])) {
+      ti++;
+      pi++;
+    } else if (pi < pLen && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < pLen && pattern[pi] === '*') {
+    pi++;
+  }
+  return pi === pLen;
+}
+
+type SinkInspectionResult =
+  | { ok: true; sink: string; normalized: string }
+  | { ok: false; code: LaneDenyCode; reason: string; sinkForOutput: string };
+
+/**
+ * Validates a sink identifier fail-closed in strictly O(N) time with zero-echo diagnostics.
+ * Leading/trailing plain ASCII spaces (`0x20`) are trimmed; interior whitespace, controls
+ * (`C0`/`DEL`/`C1`), invisible/format (`Cf`), Unicode Tag-block (`U+E0000..U+E007F`),
+ * Variation Selectors (`U+FE00..U+FE0F`, `U+E0100..U+E01EF`), CGJ (`U+034F`), non-ASCII
+ * whitespace (including NBSP), NFKC-mutable confusables, and oversized inputs fail closed.
+ */
+function inspectSinkIdentifier(raw: unknown): SinkInspectionResult {
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      reason: 'Target sink identifier must be a non-empty string',
+      sinkForOutput: '',
+    };
+  }
+  if (raw.length > MAX_SINK_IDENTIFIER_LENGTH) {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: 'Target sink identifier exceeds maximum allowed length (fail-closed)',
+      sinkForOutput: REDACTED_INVALID_SINK,
+    };
+  }
+  const trimmed = trimAsciiSpaces(raw);
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      reason: 'Target sink identifier is missing or empty',
+      sinkForOutput: '',
+    };
+  }
+  for (let i = 0; i < trimmed.length; ) {
+    const cp = trimmed.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = step === 1 ? trimmed[i]! : trimmed.slice(i, i + step);
+    if (cp === 0x20) {
+      return {
+        ok: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason: 'Target sink identifier contains disallowed interior whitespace (fail-closed)',
+        sinkForOutput: REDACTED_INVALID_SINK,
+      };
+    }
+    if (isDisallowedSinkCodePoint(cp, ch)) {
+      return {
+        ok: false,
+        code: 'LANE_ISOLATION_DENIED',
+        reason:
+          'Target sink identifier contains disallowed control, invisible, or whitespace characters (fail-closed)',
+        sinkForOutput: REDACTED_INVALID_SINK,
+      };
+    }
+    i += step;
+  }
+  const nfkc = trimmed.normalize('NFKC');
+  if (nfkc !== trimmed) {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason:
+        'Target sink identifier contains NFKC-mutable or confusable Unicode characters (fail-closed)',
+      sinkForOutput: REDACTED_INVALID_SINK,
+    };
+  }
+  if (nfkc.length > MAX_SINK_IDENTIFIER_LENGTH) {
+    return {
+      ok: false,
+      code: 'LANE_ISOLATION_DENIED',
+      reason: 'Target sink identifier exceeds maximum allowed length (fail-closed)',
+      sinkForOutput: REDACTED_INVALID_SINK,
+    };
+  }
+  return {
+    ok: true,
+    sink: trimmed,
+    normalized: trimmed.toLowerCase(),
+  };
+}
+
+function parseEnvSinkList(value: string | undefined): string[] {
+  if (!value) {
+    return [];
+  }
+  const parts = value.split(/[,;\n\r]+/);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const rawItem = parts[i]!;
+    if (trimAsciiSpaces(rawItem).length === 0) {
+      continue;
+    }
+    const check = inspectSinkIdentifier(rawItem);
+    if (!check.ok) {
+      throw new Error(
+        `Invalid sink pattern in "MCP_CORDON_RESTRICTED_SINKS[${out.length}]": ${check.reason}`
+      );
+    }
+    out.push(check.sink);
+  }
+  return out;
+}
+
+export function matchesSinkPattern(sink: string, patterns: readonly string[]): boolean {
+  if (typeof sink !== 'string' || !Array.isArray(patterns)) {
+    return false;
+  }
+  const normalizedSink = normalizeSinkForPatternMatch(sink);
   if (!normalizedSink) {
     return false;
   }
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim().toLowerCase();
+    if (typeof rawPattern !== 'string') continue;
+    const pattern = normalizeSinkForPatternMatch(rawPattern);
     if (!pattern) continue;
     if (pattern === normalizedSink) {
       return true;
     }
     if (pattern.includes('*') || pattern.includes('?')) {
-      if (toolGlobToRegExp(pattern).test(normalizedSink)) {
+      if (matchGlobLinear(normalizedSink, pattern)) {
         return true;
       }
     }
@@ -1010,6 +1265,22 @@ export function loadLanePolicyFile(filePath: string): Record<string, unknown> {
   return parsed;
 }
 
+function validateSinkPatternArray(value: unknown, fieldName: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`Expected "${fieldName}" to be an array of strings`);
+  }
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    const check = inspectSinkIdentifier(item);
+    if (!check.ok) {
+      throw new Error(`Invalid sink pattern in "${fieldName}[${i}]": ${check.reason}`);
+    }
+    out.push(check.sink);
+  }
+  return out;
+}
+
 function validateStringArray(
   value: unknown,
   fieldName: string,
@@ -1194,17 +1465,18 @@ function parseLaneConfigDocument(
 
   let sink: string | undefined;
   if (mode === 'policy' && doc.sink !== undefined) {
-    if (typeof doc.sink !== 'string' || doc.sink.trim().length === 0) {
-      throw new Error('Expected "sink" to be a non-empty string');
+    const sinkCheck = inspectSinkIdentifier(doc.sink);
+    if (!sinkCheck.ok) {
+      throw new Error(`Invalid "sink" in policy config: ${sinkCheck.reason}`);
     }
-    sink = doc.sink.trim();
+    sink = sinkCheck.sink;
   }
 
   // B2: Never adopt `restrictedSinks` from `stack.yaml` (stack inventories cannot weaken sink scope).
   // In policy mode, an explicit empty array `restrictedSinks: []` fails closed!
   let restrictedSinks: string[] | undefined;
   if (mode === 'policy' && doc.restrictedSinks !== undefined) {
-    restrictedSinks = validateStringArray(doc.restrictedSinks, 'restrictedSinks');
+    restrictedSinks = validateSinkPatternArray(doc.restrictedSinks, 'restrictedSinks');
     if (restrictedSinks.length === 0) {
       throw new Error('Explicit "restrictedSinks" array must not be empty (fail-closed)');
     }
@@ -1425,10 +1697,18 @@ type PolicyResolutionResult =
   | { ok: false; denial: LaneCheckResult };
 
 function resolveEffectivePolicy(
-  requestedSink: string | undefined,
+  requestedSink: unknown,
   options: LaneIsolationPolicyOptions
 ): PolicyResolutionResult {
-  const fallbackSink = (requestedSink ?? options.sink ?? '').trim();
+  const rawFallbackSink: unknown =
+    requestedSink !== undefined ? requestedSink : options.sink;
+  const fallbackCheck =
+    rawFallbackSink === undefined ? undefined : inspectSinkIdentifier(rawFallbackSink);
+  const fallbackSink = fallbackCheck
+    ? fallbackCheck.ok
+      ? fallbackCheck.sink
+      : fallbackCheck.sinkForOutput
+    : '';
   const makePolicyError = (reason: string, sinkOverride?: string): PolicyResolutionResult => ({
     ok: false,
     denial: {
@@ -1478,7 +1758,10 @@ function resolveEffectivePolicy(
 
   try {
     if (options.restrictedSinks !== undefined) {
-      optRestrictedSinks = validateStringArray(options.restrictedSinks, 'restrictedSinks');
+      optRestrictedSinks = validateSinkPatternArray(
+        options.restrictedSinks,
+        'restrictedSinks'
+      );
       // B2: Explicit empty restrictedSinks array fails closed!
       if (optRestrictedSinks.length === 0) {
         return makePolicyError(
@@ -1504,7 +1787,12 @@ function resolveEffectivePolicy(
     return makePolicyError(err instanceof Error ? err.message : String(err));
   }
 
-  const envRestrictedSinks = parseEnvList(env.MCP_CORDON_RESTRICTED_SINKS, false);
+  let envRestrictedSinks: string[];
+  try {
+    envRestrictedSinks = parseEnvSinkList(env.MCP_CORDON_RESTRICTED_SINKS);
+  } catch (err) {
+    return makePolicyError(err instanceof Error ? err.message : String(err));
+  }
   const envDeniedRoots = parseEnvList(env.MCP_CORDON_DENY_ROOTS, true);
   const envDeniedLanes = parseEnvList(env.MCP_CORDON_DENY_LANES, true).map((l) =>
     l.toLowerCase()
@@ -1544,10 +1832,29 @@ function resolveEffectivePolicy(
 
   // NB1: Wire policyDoc.sink into effective sink resolution when caller omits input.sink / options.sink.
   const policyFileSink = [...policySources].reverse().find((s) => s.doc.sink)?.doc.sink;
-  const sink = (requestedSink ?? options.sink ?? policyFileSink ?? '').trim();
-  if (!sink) {
+  const rawEffectiveSink: unknown =
+    requestedSink !== undefined
+      ? requestedSink
+      : options.sink !== undefined
+        ? options.sink
+        : policyFileSink;
+  if (rawEffectiveSink === undefined) {
     return makePolicyError('Target sink identifier is missing or empty', '');
   }
+  const sinkCheck = inspectSinkIdentifier(rawEffectiveSink);
+  if (!sinkCheck.ok) {
+    return {
+      ok: false,
+      denial: {
+        allowed: false,
+        code: sinkCheck.code,
+        reason: sinkCheck.reason,
+        sink: sinkCheck.sinkForOutput,
+        restrictedSink: true,
+      },
+    };
+  }
+  const sink = sinkCheck.sink;
 
   // 2. Determine immutable restrictedSinks from options + policyFiles + env.
   // (B2: stack.yaml can NEVER set or weaken restrictedSinks!)
@@ -3702,12 +4009,24 @@ function checkLaneIsolationCore(
   input: LaneCheckInput,
   options: LaneIsolationPolicyOptions
 ): LaneCheckResult {
-  const resolvedPolicyRes = resolveEffectivePolicy(input.sink, options);
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return {
+      allowed: false,
+      code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
+      reason: 'Lane isolation policy options must be an object',
+      sink: '',
+      restrictedSink: true,
+    };
+  }
+  const safeInput: LaneCheckInput =
+    input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const resolvedPolicyRes = resolveEffectivePolicy(safeInput.sink, options);
   if (!resolvedPolicyRes.ok) {
     return resolvedPolicyRes.denial;
   }
 
   const sink = resolvedPolicyRes.sink;
+  const safeSinkForReason = sanitizePathForOutput(sink);
 
   if (!resolvedPolicyRes.restrictedSink) {
     return {
@@ -3721,8 +4040,8 @@ function checkLaneIsolationCore(
 
   // B5: Anchor explicit cwd/repoPath ONLY against explicit absolute options.baseDir (NEVER process.cwd()).
   let anchoredCwd: string | undefined;
-  if (input.cwd !== undefined) {
-    const cwdCanon = canonicalizeLanePathVariants(input.cwd, {
+  if (safeInput.cwd !== undefined) {
+    const cwdCanon = canonicalizeLanePathVariants(safeInput.cwd, {
       baseDir: policy.explicitRequestBaseDir,
       homeDir: policy.homeDir,
       deniedRoots: policy.deniedRoots,
@@ -3735,15 +4054,15 @@ function checkLaneIsolationCore(
         reason: cwdCanon.reason,
         sink,
         restrictedSink: true,
-        matchedPath: sanitizePathForOutput(input.cwd),
+        matchedPath: sanitizePathForOutput(String(safeInput.cwd)),
       };
     }
     anchoredCwd = cwdCanon.values[0]!.resolvedPath;
   }
 
   let anchoredRepoPath: string | undefined;
-  if (input.repoPath !== undefined) {
-    const repoCanon = canonicalizeLanePathVariants(input.repoPath, {
+  if (safeInput.repoPath !== undefined) {
+    const repoCanon = canonicalizeLanePathVariants(safeInput.repoPath, {
       baseDir: anchoredCwd ?? policy.explicitRequestBaseDir,
       homeDir: policy.homeDir,
       deniedRoots: policy.deniedRoots,
@@ -3756,7 +4075,7 @@ function checkLaneIsolationCore(
         reason: repoCanon.reason,
         sink,
         restrictedSink: true,
-        matchedPath: sanitizePathForOutput(input.repoPath),
+        matchedPath: sanitizePathForOutput(String(safeInput.repoPath)),
       };
     }
     anchoredRepoPath = repoCanon.values[0]!.resolvedPath;
@@ -3767,8 +4086,17 @@ function checkLaneIsolationCore(
 
   // 1. Validate explicit `input.lane` claim if provided (never allows bypassing path checks).
   let claimedLane: string | undefined;
-  if (input.lane !== undefined) {
-    const rawLane = input.lane.trim();
+  if (safeInput.lane !== undefined) {
+    if (typeof safeInput.lane !== 'string') {
+      return {
+        allowed: false,
+        code: 'LANE_UNRESOLVED_FAIL_CLOSED',
+        reason: 'Invalid non-string lane label cannot be verified',
+        sink,
+        restrictedSink: true,
+      };
+    }
+    const rawLane = safeInput.lane.trim();
     const normalizedLane = rawLane.toLowerCase();
     // NB5: Redact BEFORE lowercasing so case-sensitive secret rules (e.g. AKIA...) & entropy match accurately.
     const safeLaneLabel = sanitizePathForOutput(rawLane);
@@ -3785,7 +4113,7 @@ function checkLaneIsolationCore(
       return {
         allowed: false,
         code: 'LANE_ISOLATION_DENIED',
-        reason: `Lane "${safeLaneLabel}" is denied for restricted sink "${sink}"`,
+        reason: `Lane "${safeLaneLabel}" is denied for restricted sink "${safeSinkForReason}"`,
         sink,
         restrictedSink: true,
       };
@@ -3794,7 +4122,7 @@ function checkLaneIsolationCore(
       return {
         allowed: false,
         code: 'LANE_UNRESOLVED_FAIL_CLOSED',
-        reason: `Lane "${safeLaneLabel}" is not in allowedLanes for restricted sink "${sink}"`,
+        reason: `Lane "${safeLaneLabel}" is not in allowedLanes for restricted sink "${safeSinkForReason}"`,
         sink,
         restrictedSink: true,
       };
@@ -3807,28 +4135,28 @@ function checkLaneIsolationCore(
   const laneLabelsFound: Array<{ lane: string; rawLane: string; fieldPath: string }> = [];
   let maxDepthExceededField: string | undefined;
 
-  if (input.cwd !== undefined) {
+  if (safeInput.cwd !== undefined) {
     candidates.push({
-      raw: input.cwd,
+      raw: safeInput.cwd,
       source: 'cwd',
       strict: true,
       fieldPath: 'cwd',
       baseDirOverride: policy.explicitRequestBaseDir,
     });
   }
-  if (input.repoPath !== undefined) {
+  if (safeInput.repoPath !== undefined) {
     candidates.push({
-      raw: input.repoPath,
+      raw: safeInput.repoPath,
       source: 'repoPath',
       strict: true,
       fieldPath: 'repoPath',
       baseDirOverride: anchoredCwd ?? policy.explicitRequestBaseDir,
     });
   }
-  if (input.paths) {
-    for (let i = 0; i < input.paths.length; i++) {
+  if (safeInput.paths) {
+    for (let i = 0; i < safeInput.paths.length; i++) {
       candidates.push({
-        raw: input.paths[i]!,
+        raw: safeInput.paths[i]!,
         source: 'paths',
         strict: true,
         fieldPath: `paths[${i}]`,
@@ -3836,7 +4164,7 @@ function checkLaneIsolationCore(
     }
   }
 
-  if (input.payload !== undefined) {
+  if (safeInput.payload !== undefined) {
     const seenPlain = new WeakSet<object>();
     const seenUnderPathKey = new WeakSet<object>();
 
@@ -3897,7 +4225,7 @@ function checkLaneIsolationCore(
       }
     };
 
-    walk(input.payload, '', false, 0);
+    walk(safeInput.payload, '', false, 0);
   }
 
   if (maxDepthExceededField !== undefined) {
@@ -3918,7 +4246,7 @@ function checkLaneIsolationCore(
       return {
         allowed: false,
         code: 'LANE_ISOLATION_DENIED',
-        reason: `Payload field "${safeFieldPath}" references denied lane "${safeLaneLabel}" for restricted sink "${sink}"`,
+        reason: `Payload field "${safeFieldPath}" references denied lane "${safeLaneLabel}" for restricted sink "${safeSinkForReason}"`,
         sink,
         restrictedSink: true,
       };
@@ -3927,7 +4255,7 @@ function checkLaneIsolationCore(
       return {
         allowed: false,
         code: 'LANE_UNRESOLVED_FAIL_CLOSED',
-        reason: `Payload field "${safeFieldPath}" references unapproved lane "${safeLaneLabel}" for restricted sink "${sink}"`,
+        reason: `Payload field "${safeFieldPath}" references unapproved lane "${safeLaneLabel}" for restricted sink "${safeSinkForReason}"`,
         sink,
         restrictedSink: true,
       };
@@ -4007,7 +4335,7 @@ function checkLaneIsolationCore(
           return {
             allowed: false,
             code: 'LANE_ISOLATION_DENIED',
-            reason: `Path resolves inside denied lane root${laneHint} for restricted sink "${sink}"`,
+            reason: `Path resolves inside denied lane root${laneHint} for restricted sink "${safeSinkForReason}"`,
             sink,
             restrictedSink: true,
             matchedPath: sanitizePathForOutput(resolvedPath),
@@ -4037,7 +4365,7 @@ function checkLaneIsolationCore(
             return {
               allowed: false,
               code: 'LANE_ISOLATION_DENIED',
-              reason: `Git worktree or repository ancestry resolves inside denied lane root${laneHint} for restricted sink "${sink}"`,
+              reason: `Git worktree or repository ancestry resolves inside denied lane root${laneHint} for restricted sink "${safeSinkForReason}"`,
               sink,
               restrictedSink: true,
               matchedPath: sanitizePathForOutput(resolvedPath),
@@ -4051,7 +4379,7 @@ function checkLaneIsolationCore(
             return {
               allowed: false,
               code: 'LANE_ISOLATION_DENIED',
-              reason: `Git repository remote matches denied remote policy for restricted sink "${sink}"`,
+              reason: `Git repository remote matches denied remote policy for restricted sink "${safeSinkForReason}"`,
               sink,
               restrictedSink: true,
               matchedPath: sanitizePathForOutput(resolvedPath),
@@ -4097,7 +4425,7 @@ function checkLaneIsolationCore(
         return {
           allowed: false,
           code: 'LANE_UNRESOLVED_FAIL_CLOSED',
-          reason: `Git repository remote is not in allowedRemotes for restricted sink "${sink}"`,
+          reason: `Git repository remote is not in allowedRemotes for restricted sink "${safeSinkForReason}"`,
           sink,
           restrictedSink: true,
           matchedPath: sanitizePathForOutput(resolvedPath),
@@ -4123,7 +4451,7 @@ function checkLaneIsolationCore(
         return {
           allowed: false,
           code: 'LANE_UNRESOLVED_FAIL_CLOSED',
-          reason: `Path cannot be resolved into any explicitly allowed lane for restricted sink "${sink}"`,
+          reason: `Path cannot be resolved into any explicitly allowed lane for restricted sink "${safeSinkForReason}"`,
           sink,
           restrictedSink: true,
           matchedPath: sanitizePathForOutput(resolvedPath),
@@ -4142,7 +4470,7 @@ function checkLaneIsolationCore(
       return {
         allowed: false,
         code: 'LANE_UNRESOLVED_FAIL_CLOSED',
-        reason: `No verifiable path or repository lane context provided for restricted sink "${sink}"`,
+        reason: `No verifiable path or repository lane context provided for restricted sink "${safeSinkForReason}"`,
         sink,
         restrictedSink: true,
       };
@@ -4153,7 +4481,7 @@ function checkLaneIsolationCore(
     return {
       allowed: false,
       code: 'LANE_POLICY_INVALID_FAIL_CLOSED',
-      reason: `No allowed lane roots are configured for restricted sink "${sink}"`,
+      reason: `No allowed lane roots are configured for restricted sink "${safeSinkForReason}"`,
       sink,
       restrictedSink: true,
     };
@@ -4198,9 +4526,13 @@ export function resolveRequestSink(
 ): string | undefined {
   if (policy.resolveSink) {
     try {
-      const dynamicSink = policy.resolveSink(context);
-      if (typeof dynamicSink === 'string' && dynamicSink.trim().length > 0) {
-        return dynamicSink.trim();
+      const dynamicSink: unknown = policy.resolveSink(context);
+      if (dynamicSink !== undefined) {
+        if (typeof dynamicSink !== 'string') {
+          return '';
+        }
+        const trimmed = trimAsciiSpaces(dynamicSink);
+        return trimmed.length > 0 ? trimmed : '';
       }
     } catch {
       return '';

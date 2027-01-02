@@ -1303,7 +1303,7 @@ def _run_check_lane(argv: Sequence[str]) -> int:
         os.environ.get("MCP_CORDON_LANE_POLICY_FILE", "").strip()
     )
     if (
-        (sink is None or not sink.strip())
+        (sink is None or not sink.strip(" "))
         and policy_file_path is None
         and not has_env_policy_file
     ):

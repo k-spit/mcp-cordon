@@ -29,6 +29,7 @@ from mcp_cordon import (
     guard_tool,
     load_lane_policy,
 )
+from mcp_cordon.lanes import matches_sink_pattern
 
 CLI_CMD = [sys.executable, "-m", "mcp_cordon.cli"]
 RESTRICTED_SINKS = ["restricted-sink", "memory-vault", "external-llm"]
@@ -1150,3 +1151,225 @@ def test_nb3_nb4_and_nb6_underscore_redaction_file_uri_dotdot_shared_refs_and_mu
     )
     res_multi_allow = check_lane_isolation({"cwd": str(multi_repo)}, nb6_pol_allow)
     assert res_multi_allow.allowed is True
+
+
+def test_a6_sink_nfkc_invisible_obfuscation_parity_and_cli_fixtures(
+    lane_env: dict[str, Any],
+) -> None:
+    personal_root: Path = lane_env["personal_root"]
+    personal_repo: Path = lane_env["personal_repo"]
+    work_root: Path = lane_env["work_root"]
+    work_repo: Path = lane_env["work_repo"]
+    fake_home: Path = lane_env["fake_home"]
+
+    codex_policy = LaneIsolationPolicyOptions(
+        restricted_sinks=["codex", "ext-*"],
+        denied_lanes=["work"],
+        denied_lane_roots=[str(work_root)],
+        allowed_lane_roots=[str(personal_root)],
+        home_dir=str(fake_home),
+        use_env=False,
+    )
+
+    # 1. Legitimate case & leading/trailing ASCII space normalization
+    for valid_restricted in ("codex", "CODEX", "  codex  ", "  CoDeX  ", "EXT-LLM"):
+        assert matches_sink_pattern(valid_restricted, ["codex", "ext-*"]) is True
+        allow_personal = check_lane_isolation(
+            {"sink": valid_restricted, "cwd": str(personal_repo)},
+            codex_policy,
+        )
+        assert allow_personal.allowed is True
+        assert allow_personal.restricted_sink is True
+
+        deny_work = check_lane_isolation(
+            {"sink": valid_restricted, "cwd": str(work_repo)},
+            codex_policy,
+        )
+        assert deny_work.allowed is False
+        assert deny_work.code == "LANE_ISOLATION_DENIED"
+        assert deny_work.restricted_sink is True
+
+    safe_res = check_lane_isolation(
+        {"sink": "local-safe-tool", "cwd": str(work_repo)}, codex_policy
+    )
+    assert safe_res.allowed is True
+    assert safe_res.restricted_sink is False
+
+    # 2. Obfuscated sink vectors: MUST match in matches_sink_pattern AND fail closed in check_lane_isolation
+    obfuscated_vectors = [
+        ("NBSP leading/trailing", "\u00a0codex\u00a0"),
+        ("NBSP interior", "co\u00a0dex"),
+        ("BOM prefix", "\ufeffcodex"),
+        ("Unicode Tag-block U+E0001", "codex\U000e0001"),
+        ("Unicode Tag-block U+E0061 interior", "co\U000e0061dex"),
+        ("ZWSP U+200B", "codex\u200b"),
+        ("ZWNJ U+200C", "co\u200cdex"),
+        ("ZWJ U+200D", "co\u200ddex"),
+        ("Word Joiner U+2060", "co\u2060dex"),
+        ("Soft Hyphen U+00AD", "co\u00addex"),
+        ("Bidi RLO U+202E", "co\u202edex"),
+        ("Bidi LRI U+2066", "co\u2066dex"),
+        ("Bidi LRM U+200E", "co\u200edex"),
+        ("Arabic Letter Mark U+061C", "co\u061cdex"),
+        ("Mongolian Vowel Separator U+180E", "co\u180edex"),
+        ("Deprecated Cf U+206A", "co\u206adex"),
+        ("Deprecated Cf U+206F", "co\u206fdex"),
+        ("Variation Selector VS16 U+FE0F", "co\ufe0fdex"),
+        ("Variation Selector Supp U+E0100", "co\U000e0100dex"),
+        ("Combining Grapheme Joiner U+034F", "co\u034fdex"),
+        ("C0 NUL", "cod\x00ex"),
+        ("C0 LF", "codex\n"),
+        ("C0 TAB", "cod\tex"),
+        ("C0 ESC", "codex\x1b"),
+        ("DEL 0x7F", "codex\x7f"),
+        ("C1 NEL U+0085", "codex\u0085"),
+        ("C1 CSI U+009B", "codex\u009b"),
+        ("Interior ASCII space", "cod ex"),
+        ("Interior ideographic space U+3000", "cod\u3000ex"),
+        ("NFKC fullwidth", "\uff43\uff4f\uff44\uff45\uff58"),
+        ("NFKC math-bold", "\U0001d41c\U0001d428\U0001d41d\U0001d41e\U0001d431"),
+    ]
+
+    for label, obf_sink in obfuscated_vectors:
+        assert matches_sink_pattern(obf_sink, ["codex"]) is True, label
+
+        res_personal = check_lane_isolation(
+            {"sink": obf_sink, "cwd": str(personal_repo)},
+            codex_policy,
+        )
+        assert res_personal.allowed is False, label
+        assert res_personal.code == "LANE_ISOLATION_DENIED", label
+        assert res_personal.restricted_sink is True, label
+        assert res_personal.sink == "<invalid-sink>", label
+        assert res_personal.recovery_hint is not None
+
+        res_work = check_lane_isolation(
+            {"sink": obf_sink, "cwd": str(work_repo)},
+            codex_policy,
+        )
+        assert res_work.allowed is False, label
+        assert res_work.code == "LANE_ISOLATION_DENIED", label
+        assert res_work.sink == "<invalid-sink>", label
+
+    # 3. Obfuscated restricted_sinks config & env fail closed
+    obf_opt_res = check_lane_isolation(
+        {"sink": "codex", "cwd": str(personal_repo)},
+        LaneIsolationPolicyOptions(
+            restricted_sinks=["codex\u200b"],
+            allowed_lane_roots=[str(personal_root)],
+            use_env=False,
+        ),
+    )
+    assert obf_opt_res.allowed is False
+    assert obf_opt_res.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+
+    obf_env_res = check_lane_isolation(
+        {"sink": "codex", "cwd": str(personal_repo)},
+        LaneIsolationPolicyOptions(
+            allowed_lane_roots=[str(personal_root)],
+            use_env=True,
+            env={"MCP_CORDON_RESTRICTED_SINKS": "\uff43\uff4f\uff44\uff45\uff58"},
+        ),
+    )
+    assert obf_env_res.allowed is False
+    assert obf_env_res.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+
+    # 4. Zero-echo privacy: obfuscated secrets and ~/dev/work/<repo> paths NEVER echoed
+    fake_secret = "".join(["gh", "p_TESTONLYObfPySinkSecret0123456789ab"])
+    sec_res = check_lane_isolation(
+        {"sink": f"{fake_secret}\u200b", "cwd": str(personal_repo)},
+        codex_policy,
+    )
+    assert sec_res.allowed is False
+    assert sec_res.sink == "<invalid-sink>"
+    sec_json = json.dumps(sec_res.to_dict())
+    assert fake_secret not in sec_json
+    assert "\u200b" not in sec_json
+
+    work_path_res = check_lane_isolation(
+        {"sink": "~/dev/work/acme-secret-repo\u200b", "cwd": str(personal_repo)},
+        codex_policy,
+    )
+    assert work_path_res.allowed is False
+    assert work_path_res.sink == "<invalid-sink>"
+    work_path_json = json.dumps(work_path_res.to_dict())
+    assert "dev/work" not in work_path_json
+    assert "acme-secret-repo" not in work_path_json
+
+    # 5. Empty / None / non-string / huge sink inputs handled deterministically without throwing
+    for bad_sink in ("", "   ", None, 123, {}, []):
+        res_bad = check_lane_isolation(
+            {"sink": bad_sink, "cwd": str(personal_repo)},
+            codex_policy,
+        )
+        assert res_bad.allowed is False
+        assert res_bad.code == "LANE_POLICY_INVALID_FAIL_CLOSED"
+        assert res_bad.sink == ""
+
+    huge_res = check_lane_isolation(
+        {"sink": "a" * 100_000, "cwd": str(personal_repo)},
+        codex_policy,
+    )
+    assert huge_res.allowed is False
+    assert huge_res.code == "LANE_ISOLATION_DENIED"
+    assert huge_res.sink == "<invalid-sink>"
+    assert len(json.dumps(huge_res.to_dict())) < 1024
+
+    # 6. Strict O(N) linear scaling (4x input ratio) for matches_sink_pattern (zero ReDoS)
+    def measure_s(size: int) -> float:
+        payload = ("a\u200b\uff41" * size) + "c"
+        matches_sink_pattern(payload, ["*a*a*a*a*a*b"])
+        t0 = time.perf_counter()
+        for _ in range(5):
+            assert matches_sink_pattern(payload, ["*a*a*a*a*a*b"]) is False
+        return max(time.perf_counter() - t0, 1e-4)
+
+    t1 = measure_s(2_000)
+    t4 = measure_s(8_000)
+    assert (t4 / t1) < 12.0
+
+    # 7. CLI subprocess fixtures: --help and obfuscated sinks exit non-zero with zero-echo JSON
+    help_run = subprocess.run(
+        [*CLI_CMD, "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_run.returncode == 0
+    assert "check-lane" in help_run.stdout
+
+    for cli_sink in (
+        "codex\u200b",
+        "codex\U000e0001",
+        "\uff43\uff4f\uff44\uff45\uff58",
+        "~/dev/work/acme-secret-repo\u200b",
+    ):
+        cli_run = subprocess.run(
+            [
+                *CLI_CMD,
+                "check-lane",
+                "--sink",
+                cli_sink,
+                "--restricted-sink",
+                "codex",
+                "--allow-root",
+                str(personal_root),
+                "--deny-root",
+                str(work_root),
+                "--cwd",
+                str(personal_repo),
+                "--no-env",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_run.returncode == MCP_CORDON_LANE_DENIED_EXIT_CODE
+        parsed = json.loads(cli_run.stdout)
+        assert parsed["allowed"] is False
+        assert parsed["code"] == "LANE_ISOLATION_DENIED"
+        assert parsed["sink"] == "<invalid-sink>"
+        assert parsed["restrictedSink"] is True
+        assert cli_sink not in cli_run.stdout
+        assert "acme-secret-repo" not in cli_run.stdout

@@ -1441,7 +1441,7 @@ async function runCheckLane(argv: string[]): Promise<number> {
   }
 
   const hasEnvPolicyFile = useEnv && Boolean(process.env.MCP_CORDON_LANE_POLICY_FILE?.trim());
-  if ((!sink || sink.trim().length === 0) && !policyFilePath && !hasEnvPolicyFile) {
+  if ((!sink || sink.replace(/^ +| +$/g, '').length === 0) && !policyFilePath && !hasEnvPolicyFile) {
     throw new Error('Missing required option --sink <name>.');
   }
 
