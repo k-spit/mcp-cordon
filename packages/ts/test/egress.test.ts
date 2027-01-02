@@ -4,12 +4,18 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  assertCompiledOutboundPolicy,
   checkIpAddress,
   checkOutboundUrl,
+  compileOutboundPolicy,
   createPinnedHttpAgent,
   createPinnedHttpsAgent,
   createPinnedLookup,
   EgressBlockedError,
+  inspectValueUrls,
+  isHttpUrlString,
+  isUrlLikeKey,
+  OutboundPolicyCompileError,
   parseCidr,
   parseIpAddress,
   resolveAndValidateHost,
@@ -872,5 +878,249 @@ describe('adversarial egress & SSRF edge cases', () => {
       },
     });
     expect(ipLiteralSni).toBeUndefined();
+  });
+
+  it('Stryker security matrix: CIDR masks/zoneIds, percent/punycode edges, CNAME loops/skip, pinned lookup guards, and Host header canonicalization', async () => {
+    // 1. parseCidr boundaries: /0, /32, /128, IPv6 mask, zoneId & malformed prefix rejections
+    const allV4 = parseCidr('0.0.0.0/0');
+    expect(allV4.mask).toBe(0n);
+    expect(allV4.network).toBe(0n);
+    expect(allV4.raw).toBe('0.0.0.0/0');
+
+    const hostV4 = parseCidr('93.184.216.34');
+    expect(hostV4.prefixLength).toBe(32);
+    expect(hostV4.mask).toBe(0xffffffffn);
+
+    const v6Net = parseCidr('2001:db8::1/32');
+    expect(v6Net.version).toBe(6);
+    expect(v6Net.prefixLength).toBe(32);
+    expect(v6Net.raw).toBe('2001:db8::1/32');
+    expect(checkIpAddress('2001:db8::99', { blockedCidrs: ['2001:db8::/32'] }).allowed).toBe(false);
+    expect(checkIpAddress('2001:db9::1', { blockedCidrs: ['2001:db8::/32'] }).allowed).toBe(true);
+
+    for (const badCidr of [
+      'fe80::1%eth0/64',
+      '10.0.0.0/24a',
+      '10.0.0.0/a24',
+      '10.0.0.0/-1',
+      '10.0.0.0/1/2',
+    ]) {
+      expect(() => parseCidr(badCidr), `Expected bad CIDR ${badCidr} to throw`).toThrow();
+    }
+
+    // 2. Malformed percent-encoding, smuggled controls, raw maxUrlLength, invalid maxUrlLength, punycode boundaries
+    const basePol: OutboundUrlPolicy = { allowedDomains: ['*.example.com', 'api.example.com'] };
+    for (const badUrl of [
+      'https://api.example.com/%ZZ',
+      'https://api.example.com/%2',
+      'https://api.example.com/%01',
+      'https://api.example.com/%1f',
+      'https://api.example.com/%7f',
+    ]) {
+      expect(checkOutboundUrl(badUrl, basePol)).toMatchObject({
+        allowed: false,
+        reason: 'encoding_smuggling',
+      });
+    }
+
+    expect(
+      checkOutboundUrl('https://api.example.com/1234567890', {
+        ...basePol,
+        maxUrlLength: 20,
+      })
+    ).toMatchObject({ allowed: false, reason: 'invalid_url', ruleId: 'egress_url_too_long' });
+
+    for (const badMax of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        checkOutboundUrl('https://api.example.com/', { ...basePol, maxUrlLength: badMax })
+      ).toMatchObject({ allowed: false, reason: 'invalid_url' });
+    }
+
+    for (const badPuny of [
+      'https://xn--.example.com/',
+      `https://xn--${'a'.repeat(60)}.example.com/`,
+      'https://xn--onlyascii-.example.com/',
+    ]) {
+      expect(checkOutboundUrl(badPuny, basePol)).toMatchObject({
+        allowed: false,
+        reason: 'invalid_host',
+      });
+    }
+
+    // 3. EgressBlockedError fallback fields & pinned lookup/agent validation
+    const bareErr = new EgressBlockedError('blocked');
+    expect(bareErr.code).toBe('MCP_CORDON_EGRESS_BLOCKED');
+    expect(bareErr.recoveryHint).toBeDefined();
+
+    expect(() => createPinnedLookup([])).toThrow();
+    expect(() => createPinnedLookup('93.184.216.34' as unknown as string[])).toThrow();
+    expect(() => createPinnedLookup(['fe80::1%eth0'])).toThrow();
+    expect(() => createPinnedLookup(['2606:4700:4700::1111%eth0'])).toThrow();
+    expect(() => createPinnedHttpsAgent(['93.184.216.34'], '   ')).toThrow();
+
+    // Deduplication and keepAlive: false invariant on pinned agents
+    const dedupLookup = createPinnedLookup(['93.184.216.34', '93.184.216.34']);
+    const allAddrs = await new Promise<unknown>((resolvePromise, rejectPromise) => {
+      dedupLookup('api.example.com', { all: true }, (err, addrs) => {
+        if (err) rejectPromise(err);
+        else resolvePromise(addrs);
+      });
+    });
+    expect(Array.isArray(allAddrs) && allAddrs.length).toBe(1);
+
+    const httpAgent = createPinnedHttpAgent(['93.184.216.34']);
+    expect((httpAgent as unknown as { keepAlive: boolean }).keepAlive).toBe(false);
+    httpAgent.destroy();
+
+    const httpsAgent = createPinnedHttpsAgent(['93.184.216.34'], 'api.example.com');
+    expect((httpsAgent as unknown as { keepAlive: boolean }).keepAlive).toBe(false);
+    httpsAgent.destroy();
+
+    // 4. resolveAndValidateHost: CNAME loop, non-integer maxCnameDepth, resolveCnames: false, IP-literal fast-path, pre-check blocked CNAME
+    const netPol: OutboundUrlPolicy = {
+      allowedDomains: ['*.example.com', '93.184.216.34'],
+      allowedProtocols: ['https:', 'http:'],
+    };
+
+    const nonIntDepth = await resolveAndValidateHost('https://a.example.com/', netPol, {
+      maxCnameDepth: 1.5,
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        async resolveCname() {
+          return [];
+        },
+      },
+    });
+    expect(nonIntDepth.allowed).toBe(false);
+    expect(nonIntDepth.ruleId).toBe('egress_invalid_max_cname_depth');
+
+    const loopRes = await resolveAndValidateHost('https://a.example.com/', netPol, {
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        async resolveCname(host) {
+          return host === 'a.example.com' ? ['b.example.com'] : ['a.example.com'];
+        },
+      },
+    });
+    expect(loopRes.allowed).toBe(false);
+    expect(loopRes.ruleId).toBe('egress_cname_loop');
+
+    let cnameCalled = false;
+    const skipCnameRes = await resolveAndValidateHost('https://a.example.com/', netPol, {
+      resolveCnames: false,
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        async resolveCname() {
+          cnameCalled = true;
+          return ['localhost'];
+        },
+      },
+    });
+    expect(skipCnameRes.allowed).toBe(true);
+    expect(cnameCalled).toBe(false);
+
+    let ipLookupCalled = false;
+    const ipFastPath = await resolveAndValidateHost('https://93.184.216.34/ping', netPol, {
+      resolver: {
+        async lookup() {
+          ipLookupCalled = true;
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+      },
+    });
+    expect(ipFastPath.allowed).toBe(true);
+    expect(ipLookupCalled).toBe(false);
+
+    // 5. Host header integrity on HTTP :80, HTTPS :443, case-insensitivity, and array Host header rejection
+    const okHttpHost = await safeFetchWithPinnedDns('http://a.example.com/path', netPol, {
+      headers: { Host: 'A.EXAMPLE.COM:80' },
+      resolver: {
+        async lookup() {
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+      },
+      requestFn: async () => ({ statusCode: 200, headers: {}, body: Buffer.from('ok') }),
+    });
+    expect(okHttpHost.statusCode).toBe(200);
+
+    await expect(
+      safeFetchWithPinnedDns('https://a.example.com/path', netPol, {
+        headers: { Host: ['a.example.com'] },
+        resolver: {
+          async lookup() {
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+        },
+        requestFn: async () => ({ statusCode: 200, headers: {}, body: Buffer.from('ok') }),
+      })
+    ).rejects.toThrow(EgressBlockedError);
+
+    // 6. compileOutboundPolicy / assertCompiledOutboundPolicy / inspectValueUrls coverage
+    const compiledOk = compileOutboundPolicy({
+      allowedDomains: ['API.Example.com', '*.cdn.example.com', '93.184.216.34'],
+      allowedProtocols: ['HTTPS:'],
+      allowedPorts: [443, 8443],
+      blockedHosts: ['evil.other.com', '*.internal.corp'],
+      blockedCidrs: ['198.51.100.0/24'],
+      blockSensitiveTlds: true,
+      maxRedirects: 3,
+      maxUrlLength: 2048,
+    });
+    expect(compiledOk.ok).toBe(true);
+    expect(compiledOk.canonicalPolicyHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(compiledOk.errors).toEqual([]);
+    const compiledSame = assertCompiledOutboundPolicy({
+      allowedDomains: ['93.184.216.34', '*.cdn.example.com', 'api.example.com'],
+      allowedProtocols: ['https'],
+      allowedPorts: [8443, 443],
+      blockedHosts: ['*.internal.corp', 'evil.other.com'],
+      blockedCidrs: ['198.51.100.0/24'],
+      blockSensitiveTlds: true,
+      maxRedirects: 3,
+      maxUrlLength: 2048,
+    });
+    expect(compiledSame.canonicalPolicyHash).toBe(compiledOk.canonicalPolicyHash);
+
+    const invalidPolicies: Array<{ label: string; policy: OutboundUrlPolicy; code: string }> = [
+      { label: 'bad domain wildcard', policy: { allowedDomains: ['*'] }, code: 'malformed_domain_pattern' },
+      { label: 'bad blocked host', policy: { allowedDomains: ['api.example.com'], blockedHosts: ['bad host'] }, code: 'malformed_blocked_host' },
+      { label: 'bad cidr', policy: { allowedDomains: ['api.example.com'], blockedCidrs: ['999.0.0.1/24'] }, code: 'invalid_cidr' },
+      { label: 'bad protocol', policy: { allowedDomains: ['api.example.com'], allowedProtocols: ['123bad:'] }, code: 'invalid_protocol' },
+      { label: 'bad port', policy: { allowedDomains: ['api.example.com'], allowedPorts: [70000] }, code: 'invalid_port' },
+      { label: 'bad maxRedirects', policy: { allowedDomains: ['api.example.com'], maxRedirects: -1 }, code: 'invalid_max_redirects' },
+      { label: 'bad maxUrlLength', policy: { allowedDomains: ['api.example.com'], maxUrlLength: -1 }, code: 'invalid_max_url_length' },
+      { label: 'allow/deny conflict', policy: { allowedDomains: ['api.example.com'], blockedHosts: ['*.example.com'] }, code: 'allow_deny_conflict' },
+      { label: 'allow/private conflict', policy: { allowedDomains: ['127.0.0.1'] }, code: 'allow_private_conflict' },
+      { label: 'allow/sensitive TLD conflict', policy: { allowedDomains: ['data.gov'], blockSensitiveTlds: true }, code: 'allow_sensitive_tld_conflict' },
+    ];
+    for (const tc of invalidPolicies) {
+      const c = compileOutboundPolicy(tc.policy);
+      expect(c.ok, tc.label).toBe(false);
+      expect(c.errors.some((e) => e.code === tc.code), `${tc.label}: ${JSON.stringify(c.errors)}`).toBe(true);
+      expect(() => assertCompiledOutboundPolicy(tc.policy)).toThrow(OutboundPolicyCompileError);
+    }
+
+    expect(isUrlLikeKey('webhook_url')).toBe(true);
+    expect(isUrlLikeKey('curl')).toBe(false);
+    expect(isHttpUrlString('https://api.example.com/ok')).toBe(true);
+    expect(isHttpUrlString('plain text')).toBe(false);
+
+    const inspBlocked = inspectValueUrls(
+      { target_url: 'http://169.254.169.254/latest/meta-data' },
+      { allowedDomains: ['api.example.com'] }
+    );
+    expect(inspBlocked.length).toBeGreaterThan(0);
+
+    const inspOk = inspectValueUrls(
+      { target_url: 'https://api.example.com/v1', note: 'hello' },
+      { allowedDomains: ['api.example.com'] }
+    );
+    expect(inspOk).toEqual([]);
   });
 });
